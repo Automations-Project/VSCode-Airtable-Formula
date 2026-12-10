@@ -4,6 +4,8 @@ import {
   setInjectedCredentials,
   getInjectedCredentials,
   clearInjectedCredentials,
+  armPushGrace,
+  waitForPushGrace,
 } from '../src/daemon/cred-store.js';
 
 /**
@@ -75,5 +77,77 @@ describe('cred-store', () => {
     setInjectedCredentials({ authMode: 'byo', cookie: 'brw=1' });
     setInjectedCredentials('not-an-object');
     assert.equal(getInjectedCredentials(), null);
+  });
+});
+
+/**
+ * Push grace window: a freshly started daemon has no credentials for the ~1 s
+ * until the editor extension notices its lockfile and pushes them. A tool call
+ * landing in that gap waits for the push instead of failing.
+ */
+describe('cred-store push grace', () => {
+  afterEach(() => clearInjectedCredentials());
+
+  /** Resolves with elapsed ms once the promise settles. */
+  async function timed(promise) {
+    const t0 = Date.now();
+    await promise;
+    return Date.now() - t0;
+  }
+
+  it('never armed -> resolves immediately', async () => {
+    assert.ok(await timed(waitForPushGrace()) < 250);
+  });
+
+  it('armed 5 s, credentials injected after 50 ms -> resolves at the push, not at 5 s', async () => {
+    armPushGrace(5000);
+    setTimeout(() => setInjectedCredentials({ authMode: 'byo', cookie: 'brw=1' }), 50);
+    const ms = await timed(waitForPushGrace());
+    assert.ok(ms >= 30 && ms < 1000, `resolved after ${ms} ms`);
+  });
+
+  it('armed 150 ms, nothing injected -> resolves when the window ends', async () => {
+    armPushGrace(150);
+    const ms = await timed(waitForPushGrace());
+    assert.ok(ms >= 120 && ms < 1000, `resolved after ${ms} ms`);
+  });
+
+  it('armed, credentials already injected -> immediate', async () => {
+    armPushGrace(5000);
+    setInjectedCredentials({ authMode: 'byo', cookie: 'brw=1' });
+    assert.ok(await timed(waitForPushGrace()) < 250);
+  });
+
+  it('window already ended -> immediate', async () => {
+    armPushGrace(20);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(await timed(waitForPushGrace()) < 250);
+  });
+
+  it('several concurrent waiters all resolve on one push', async () => {
+    armPushGrace(5000);
+    setTimeout(() => setInjectedCredentials({ authMode: 'byo', cookie: 'brw=1' }), 50);
+    const ms = await timed(Promise.all([waitForPushGrace(), waitForPushGrace(), waitForPushGrace()]));
+    assert.ok(ms < 1000, `resolved after ${ms} ms`);
+  });
+
+  it('a set that clears the store (null) does not release waiters early', async () => {
+    armPushGrace(150);
+    setTimeout(() => setInjectedCredentials(null), 30);
+    const ms = await timed(waitForPushGrace());
+    assert.ok(ms >= 120, `resolved after ${ms} ms`);
+  });
+
+  it('clearInjectedCredentials also clears the grace state', async () => {
+    armPushGrace(5000);
+    clearInjectedCredentials();
+    assert.ok(await timed(waitForPushGrace()) < 250);
+  });
+
+  it('arming again replaces the window', async () => {
+    armPushGrace(5000);
+    armPushGrace(100);
+    const ms = await timed(waitForPushGrace());
+    assert.ok(ms < 1000, `resolved after ${ms} ms`);
   });
 });

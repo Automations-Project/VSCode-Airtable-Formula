@@ -2,7 +2,7 @@
   "name": "airtable-formula-workspace",
   "private": true,
   "scripts": {
-    "build": "node scripts/check-tool-sync.mjs && node scripts/check-mcp-clients.mjs && pnpm -F shared build && pnpm -F language-services build && node scripts/vendor-language-services.mjs --check && pnpm -F webview build && node scripts/check-bundle-size.mjs && node scripts/bundle-mcp.mjs && pnpm -F airtable-formula build && pnpm -F airtable-user-lsp build",
+    "build": "node scripts/check-tool-sync.mjs && node scripts/check-mcp-clients.mjs && pnpm -F shared build && pnpm -F language-services build && node scripts/vendor-language-services.mjs --check && pnpm -F webview build && node scripts/check-bundle-size.mjs && node scripts/bundle-mcp.mjs && node scripts/smoke-bundled-daemon.mjs && pnpm -F airtable-formula build && pnpm -F airtable-user-lsp build",
     "dev": "pnpm -F webview dev",
     "package": "pnpm -F airtable-formula package",
     "package:targets": "node scripts/package-targets.mjs",
@@ -15,6 +15,7 @@
     "record:mcp-clients": "node scripts/check-mcp-clients.mjs --upstream --record",
     "vendor:language-services": "node scripts/vendor-language-services.mjs",
     "check:vendor": "node scripts/vendor-language-services.mjs --check",
+    "smoke:bundled-daemon": "node scripts/smoke-bundled-daemon.mjs",
     "check:bundle-size": "node scripts/check-bundle-size.mjs",
     "bundle:record": "node scripts/check-bundle-size.mjs --record",
     "typecheck": "pnpm -F shared exec tsc --noEmit && pnpm -F language-services exec tsc --noEmit && pnpm -F webview exec tsc --noEmit",

@@ -1,8 +1,11 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { directLogin } from '../src/direct-login.js';
-import { setInjectedCredentials, clearInjectedCredentials } from '../src/daemon/cred-store.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { directLogin, resolveCredentialsWithGrace } from '../src/direct-login.js';
+import { setInjectedCredentials, clearInjectedCredentials, armPushGrace } from '../src/daemon/cred-store.js';
 
 /**
  * Phase B — browser-free direct login (impit + TOTP), replicating the
@@ -650,5 +653,60 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
       /DIRECT_LOGIN_2FA_REJECTED.*403/,
       'a rotating server would produce exactly the misleading error the Seer finding described',
     );
+  });
+});
+
+describe('resolveCredentialsWithGrace — fresh daemon waits for the editor push', () => {
+  const ENV = ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET', 'AIRTABLE_USER_MCP_HOME'];
+  const SENTENCE =
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+  let saved, tmpHome;
+  beforeEach(() => {
+    saved = {};
+    for (const k of ENV) { saved[k] = process.env[k]; delete process.env[k]; }
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-grace-'));
+    process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
+    clearInjectedCredentials();
+  });
+  afterEach(() => {
+    for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    clearInjectedCredentials();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  it('credentials injected inside the window -> returns them', async () => {
+    armPushGrace(5000);
+    setTimeout(() => setInjectedCredentials({
+      authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password',
+    }), 50);
+    const t0 = Date.now();
+    const out = await resolveCredentialsWithGrace({});
+    assert.equal(out.email, 'user@example.test');
+    assert.equal(out.password, 'not-a-real-password');
+    assert.ok(Date.now() - t0 < 1500);
+  });
+
+  it('nothing injected, 150 ms window -> rejects MISSING, message ends with the daemon hint', async () => {
+    armPushGrace(150);
+    const t0 = Date.now();
+    await assert.rejects(
+      () => resolveCredentialsWithGrace({}),
+      (err) => /DIRECT_LOGIN_CREDENTIALS_MISSING/.test(err.message) && err.message.endsWith(SENTENCE),
+    );
+    assert.ok(Date.now() - t0 >= 120);
+  });
+
+  it('grace never armed -> rejects without delay', async () => {
+    const t0 = Date.now();
+    await assert.rejects(() => resolveCredentialsWithGrace({}), /DIRECT_LOGIN_CREDENTIALS_MISSING/);
+    assert.ok(Date.now() - t0 < 250);
+  });
+
+  it('first resolution succeeds -> does not wait', async () => {
+    armPushGrace(5000);
+    const t0 = Date.now();
+    const out = await resolveCredentialsWithGrace({ email: 'user@example.test', password: 'not-a-real-password' });
+    assert.equal(out.email, 'user@example.test');
+    assert.ok(Date.now() - t0 < 250);
   });
 });
