@@ -84,7 +84,8 @@ and use airtable-user-mcp `query_records` to read/search data (especially when l
 - **NEVER** call any delete tool (`delete_field`, `delete_view`, `delete_table`, `delete_record_template`, `delete_view_section`, `remove_extension`, `delete_records`) without explicit user confirmation
 - **NEVER** call `sync_base` with `mode=apply` — especially with `policy=mirror` plus the confirmation flags — without explicit user confirmation; it mutates (and can delete from) the destination base
 - **NEVER** set `force: true` on `delete_field` before showing the user the returned dependencies
-- **NEVER** call `manage_daemon` with `action=stop`/`restart`/`token_rotate` without explicit user confirmation — you are turning off or re-keying the server carrying this conversation. `action=status` is read-only and always safe
+- **NEVER** call `manage_daemon` with `action=stop`/`restart`/`token_rotate` without explicit user confirmation — you are turning off or re-keying the server carrying this conversation. `action=status` and `action=doctor` are read-only and always safe
+- **NEVER** retry a call that fails with `CREDENTIALS_REJECTED`, `LOGIN_BLOCKED` or `LOGIN_BUDGET_EXHAUSTED` — each retry cannot succeed, and the message says what the user must do. Stop, quote the message to the user, and (if `manage_daemon` is available) call it with `action="doctor"` to see which check failed
 - **ALWAYS** validate formulas before creating or updating formula fields
 - **ALWAYS** use read tools to discover IDs — never guess or fabricate Airtable IDs
 - **PREFER** lightweight reads: `list_tables` over `get_base_schema` when only table names are needed

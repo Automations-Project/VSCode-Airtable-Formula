@@ -24,7 +24,7 @@ Two MCPs are available and designed to work together:
 | Manage **form metadata** and submission notifications | **airtable-user-mcp** |
 | Manage **extensions / blocks** | **airtable-user-mcp** |
 | Manage **record templates** | **airtable-user-mcp** |
-| **Diagnose why calls are failing** (daemon down? session dead? browser busy?) | **airtable-user-mcp** `manage_daemon` `action=status` |
+| **Diagnose why calls are failing** (daemon down? session dead? browser busy? credentials missing?) | **airtable-user-mcp** `manage_daemon` `action=doctor` (a verdict and a fix per check), or `action=status` (raw state) |
 
 ### Common combined workflow
 ```
@@ -355,7 +355,7 @@ Off unless the `full` profile is active.
 
 | Tool | When to Use |
 |------|-------------|
-| `manage_daemon` | **Reach for `action=status` FIRST when tools start failing.** It is read-only and reports whether a daemon is running and whether this process is it, the transport, uptime, version, tunnel URL, and the live session state — `sessionDead`, the last circuit-breaker trip *including Airtable's own response body*, and the browser/auth busy queue. That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing or retrying blindly. Control actions: `start`, `restart`, `stop` (answers first, exits after; writes a sentinel so the VS Code extension does not silently respawn it), `tunnel_enable`, `tunnel_disable`, `token_rotate`. Ask the user before `stop`/`restart` — you are turning off the server you are talking through. |
+| `manage_daemon` | **Reach for `action=status` FIRST when tools start failing.** It is read-only and reports whether a daemon is running and whether this process is it, the transport, uptime, version, tunnel URL, and the live session state — `sessionDead`, the last circuit-breaker trip *including Airtable's own response body*, and the browser/auth busy queue. That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing or retrying blindly. **`action="doctor"` is the interpreted version: when an Airtable call fails for an authentication or daemon reason (`SESSION_INVALID`, `*_CREDENTIALS_MISSING`, `DAEMON_STOPPED`, `LOGIN_*`, `CREDENTIALS_REJECTED`, a daemon that is not running), call `manage_daemon` with `action="doctor"` first.** It runs eight checks (`lockfile`, `daemon`, `spawn-entry`, `version`, `stop-sentinel`, `config`, `credentials`, `session`), each `pass` / `warn` / `fail` / `skip` with what to do; it is read-only and sends nothing to Airtable unless you also pass `probe=true`, which tests the login for real (in browser mode that can open a browser). **If a call fails with `CREDENTIALS_REJECTED`, `LOGIN_BLOCKED` or `LOGIN_BUDGET_EXHAUSTED`, stop retrying and tell the user:** the server has stopped sending the saved credentials to Airtable on purpose, retrying cannot help, and the message says what the user must do (usually save the credentials again in the extension or with `npx airtable-user-mcp credentials set`). `LOGIN_BACKOFF` and `LOGIN_CHALLENGED` say when the next automatic attempt is: wait, do not repeat the call in a loop. Control actions: `start`, `restart`, `stop` (answers first, exits after; writes a sentinel so the VS Code extension does not silently respawn it), `tunnel_enable`, `tunnel_disable`, `token_rotate`. Ask the user before `stop`/`restart` — you are turning off the server you are talking through. |
 
 ---
 
