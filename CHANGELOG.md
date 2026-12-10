@@ -6,6 +6,20 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — OpenCode duplicates and Cline overrides in Setup (2026-12-10)
+
+- **Setup no longer misses a hand-written `airtable-user-mcp` entry hiding behind ours in OpenCode, and a
+  confirmed Replace removes it.** OpenCode can read the entry from either layout and from a sibling config
+  file. Setup used to judge only the first entry it found, so our own entry could hide a hand-written copy
+  in the other layout or file, and Setup then neither asked nor cleaned it up. It now looks in every place
+  OpenCode reads and asks before replacing; only confirming Replace removes those copies. Setup all and
+  automatic updates still leave them alone.
+- **Cline setup follows Cline's own settings location.** The extension now uses `CLINE_MCP_SETTINGS_PATH`,
+  then `CLINE_DATA_DIR`, then `CLINE_DIR`, then `~/.cline`, as Cline does (values are trimmed and a blank one
+  counts as unset), and finds a Cline that exists only at one of those locations instead of reporting it as
+  not installed. A default settings file that sits beside such an override is a separate setup and is left
+  untouched.
+
 ### Fixed — external MCP clients lost their Airtable login, and a daemon that failed to start gave no reason (2026-12-10)
 
 - **Clients the extension configured for other tools authenticate again without manual steps.** Claude
