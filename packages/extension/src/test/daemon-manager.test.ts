@@ -31,7 +31,7 @@ vi.mock('vscode', () => ({
 
 // RED state — DaemonManager import will fail (module not yet created in 05-06-PLAN.md)
 // and createHttpDefinition is not yet exported from registration.ts (05-07-PLAN.md).
-import { DaemonManager, describeDaemonConfigMismatch } from '../mcp/daemon-manager.js';
+import { DaemonManager, describeDaemonConfigMismatch, isDaemonOlder } from '../mcp/daemon-manager.js';
 import { createHttpDefinition } from '../mcp/registration.js';
 
 // Test scaffolds for EXT-01 (HTTP definition duck-type) and EXT-03 (buildDaemonEnv)
@@ -1781,6 +1781,81 @@ describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
   it('never throws (a failing probe is a null warning)', async () => {
     (dm as any).getDaemonHealth = vi.fn().mockRejectedValue(new Error('boom'));
     await expect(dm.takeConfigMismatchWarning(editor)).resolves.toBeNull();
+  });
+});
+
+describe('isDaemonOlder', () => {
+  it.each([
+    ['2.5.1', '2.6.0', true],
+    ['2.2.3', '2.6.0', true], // a daemon from extension <= 2.2.3 reported the EXTENSION's version
+    ['2.6.0', '2.6.0', false],
+    ['2.7.0', '2.6.0', false],
+    ['2.6.0-beta.1', '2.6.0', false], // same triple: the suffix is ignored
+    ['2.6.0', '2.6.0+build.5', false],
+    ['2.5.9-rc.1', '2.6.0+build.5', true],
+    ['2.10.0', '2.9.0', false], // numeric, not string, comparison
+    ['2.9.0', '2.10.0', true],
+    ['1.99.99', '2.0.0', true],
+    ['unknown', '2.6.0', false],
+    [undefined, '2.6.0', false],
+    ['', '2.6.0', false],
+    ['2.6', '2.6.0', false],
+    ['2.5.1', 'unknown', false],
+    ['2.5.1', undefined, false],
+    ['2.5.1', '', false],
+    ['2.5.1', '2.6', false],
+    [260, '2.6.0', false],
+    [null, null, false],
+  ])('isDaemonOlder(%j, %j) -> %s', (daemon, bundled, expected) => {
+    expect(isDaemonOlder(daemon, bundled)).toBe(expected);
+  });
+});
+
+describe('DaemonManager.takeStaleDaemonRestart', () => {
+  let dm: InstanceType<typeof DaemonManager>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-10T10:00:00Z'));
+    // no lockfile is ever read: the method only looks at the health it is handed
+    dm = new DaemonManager(path.join(os.tmpdir(), 'test-daemon-stale-never-created'), '/tmp/test-ext-path');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is due once for an older daemon and returns that daemon\'s version', () => {
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u1', version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+  });
+
+  it('is not due again within 10 minutes, even for a different daemon uuid, and is due after the window', () => {
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u1', version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+    vi.advanceTimersByTime(10 * 60_000 - 1);
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u2', version: '2.5.1' }, '2.6.0')).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u2', version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+  });
+
+  it('is never due for an equal or newer daemon, and does not start the window for them', () => {
+    expect(dm.takeStaleDaemonRestart({ version: '2.6.0' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: '2.7.0' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: '2.6.0-beta.1' }, '2.6.0')).toBeNull();
+    // none of the above counted as a restart, so a genuinely older daemon is still due right away
+    expect(dm.takeStaleDaemonRestart({ version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+  });
+
+  it('is never due when the health has no usable version, or the bundled version is unknown', () => {
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u1' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: 'unknown' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart(null, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: '2.5.1' }, 'unknown')).toBeNull();
+  });
+
+  it('the loop guard: once the restarted daemon reports the bundled version nothing is due', () => {
+    expect(dm.takeStaleDaemonRestart({ version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+    // the lockfile watch fires again when the new daemon writes its lockfile
+    expect(dm.takeStaleDaemonRestart({ version: '2.6.0' }, '2.6.0')).toBeNull();
   });
 });
 

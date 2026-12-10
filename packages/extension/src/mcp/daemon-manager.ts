@@ -99,6 +99,28 @@ export function describeDaemonConfigMismatch(
   return out;
 }
 
+/** `MAJOR.MINOR.PATCH` of a version string (any `-prerelease` / `+build` suffix ignored), or null. */
+function parseVersionTriple(v: unknown): [number, number, number] | null {
+  if (typeof v !== 'string') return null;
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(v);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/**
+ * True only when BOTH versions are `MAJOR.MINOR.PATCH` and the daemon's is strictly lower than the one
+ * this extension bundles. Anything not comparable ('unknown', undefined, '', '2.6') is false: when we
+ * cannot tell, the daemon is left running.
+ */
+export function isDaemonOlder(daemonVersion: unknown, bundledVersion: unknown): boolean {
+  const d = parseVersionTriple(daemonVersion);
+  const b = parseVersionTriple(bundledVersion);
+  if (!d || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (d[i] !== b[i]) return d[i] < b[i];
+  }
+  return false;
+}
+
 export class DaemonManager implements vscode.Disposable {
   private readonly _onDidChange = new vscode.EventEmitter<DaemonStatus>();
   public readonly onDidChange = this._onDidChange.event;
@@ -189,6 +211,26 @@ export class DaemonManager implements vscode.Disposable {
       console.warn('[DaemonManager] config mismatch check failed:', e instanceof Error ? e.message : 'unknown error');
       return null;
     }
+  }
+
+  /** ms timestamp of the last time takeStaleDaemonRestart() said a restart was due (0 = never). */
+  private _lastStaleRestartAt = 0;
+  private static readonly STALE_RESTART_WINDOW_MS = 10 * 60_000;
+
+  /**
+   * After an extension update the detached daemon keeps running the OLD server. Returns the daemon's
+   * version when it is older than `bundledVersion` and this host has not asked for such a restart in the
+   * last 10 minutes (the guard against two windows, or two extension versions, restarting each other's
+   * daemon in turn); otherwise null. A NEWER daemon belongs to a newer editor or client and is never
+   * due. Claiming the slot is the only state change: the caller does the restart.
+   */
+  takeStaleDaemonRestart(health: Record<string, unknown> | null | undefined, bundledVersion: unknown): string | null {
+    const daemonVersion = health?.version;
+    if (typeof daemonVersion !== 'string' || !isDaemonOlder(daemonVersion, bundledVersion)) return null;
+    const now = Date.now();
+    if (this._lastStaleRestartAt !== 0 && now - this._lastStaleRestartAt < DaemonManager.STALE_RESTART_WINDOW_MS) return null;
+    this._lastStaleRestartAt = now;
+    return daemonVersion;
   }
 
   async getDaemonStatus(): Promise<DaemonStatus> {

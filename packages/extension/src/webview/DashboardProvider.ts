@@ -265,6 +265,8 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       const dm = this._daemonManager;
       const mcp = getSettings().mcp;
       if (!dm || !mcp.useDaemon) return;
+      // A daemon restarted onto the updated server makes the mismatch check moot (it matches by construction).
+      if (await this._restartStaleDaemon(dm, mcp.serverSource)) return;
       const message = await dm.takeConfigMismatchWarning({ authMode: mcp.authMode, httpClient: mcp.httpClient });
       if (!message) return;
       // Not awaited: the toast stays up until dismissed, and the callers chain more work behind us.
@@ -276,6 +278,45 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       });
     } catch (err) {
       console.warn('[DashboardProvider] daemon config check failed:', err instanceof Error ? err.message : 'unknown error');
+    }
+  }
+
+  /**
+   * The daemon is a detached process that outlives an extension update, so it keeps serving the OLD
+   * bundled server until something restarts it. When it reports an older server version than the one
+   * bundled here, restart it (once per 10 minutes, see DaemonManager.takeStaleDaemonRestart) and say so.
+   * Bundled source only: with `npx` the bundled version is not what the daemon should be running.
+   * Returns true when a restart was attempted. Never throws; a failed restart is not retried.
+   */
+  private async _restartStaleDaemon(dm: DaemonManager, serverSource: string): Promise<boolean> {
+    try {
+      if (serverSource !== 'bundled') return false;
+      const health = await dm.getDaemonHealth();
+      if (!health) return false;
+      const bundled = await this.readBundledMcpVersion();
+      const old = dm.takeStaleDaemonRestart(health, bundled);
+      if (!old) return false;
+      try {
+        await dm.restartDaemon();
+        void Promise.resolve(vscode.window.showInformationMessage(
+          `Restarted the Airtable MCP daemon so it runs the updated server (${old} → ${bundled}).`,
+        ));
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        void Promise.resolve(vscode.window.showWarningMessage(
+          `The Airtable MCP daemon is still running the older server (${old}, updated: ${bundled}) and could not be restarted: ${reason}`,
+          'Restart daemon',
+        )).then(async (choice) => {
+          if (choice !== 'Restart daemon') return;
+          try { await dm.restartDaemon(); } catch (e) {
+            vscode.window.showErrorMessage(`Daemon restart failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        });
+      }
+      return true;
+    } catch (err) {
+      console.warn('[DashboardProvider] stale daemon check failed:', err instanceof Error ? err.message : 'unknown error');
+      return false;
     }
   }
 
