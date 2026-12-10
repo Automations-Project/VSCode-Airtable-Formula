@@ -12,9 +12,9 @@
   macOS and Linux items are keyed by the config directory (account `default` for `~/.airtable-user-mcp`,
   otherwise `home-` plus 16 hex characters of a hash of its path), so a test home or a relocated home never
   touches the real item. On macOS a value is stored as pieces of at most 512 characters under accounts
-  `<key>.<i>`, with a head item `<key>` that holds `v2:<count>:<sha256 of the whole value>`, all written in one
+  `<key>.<i>`, with a head item `<key>` that holds `v3:<count>:<total length of the value>`, all written in one
   `security -i` session: the interactive line length of that tool is limited (and its size could not be
-  verified), so no line is longer than about 600 characters. An item written in the earlier single-item form still reads. It is opt-in: nothing is stored unless the user
+  verified), so no line is longer than about 600 characters. No digest of the stored value is kept anywhere (a fast hash of a secret must not be stored, and a length check is enough to detect a missing or truncated piece); a value over 4 MiB is refused. An item written in the earlier single-item form, or with a `v2:<count>:<sha256>` head, still reads. It is opt-in: nothing is stored unless the user
   turns on the extension setting `airtableFormula.mcp.persistCredentials` ("Keep credentials for the daemon",
   off by default) or runs `npx airtable-user-mcp credentials set`.
 - **What protects a saved secret, and what does not.** On Windows it is DPAPI ciphertext that only your Windows
@@ -51,6 +51,7 @@
   email and password`, `byo credentials need cookie`. Anyone who can read `daemon.lock` holds the bearer
   token, and a push with no credentials used to replace what the daemon held, lift the login guard and, with
   `persist`, overwrite the saved credentials.
+- **`POST /daemon/auth-credentials` is rate-limited.** At most 30 requests per 60 seconds (a fixed window, counted for every request that passed the bearer check, whatever its outcome); the 31st gets `429` with a `Retry-After` header, before the body is validated or anything changes. Each accepted push can start an OS tool through the secret store and resets the daemon's session, so whoever holds the bearer token must not be able to do that without bound.
 - **`GET /daemon/health` reports where the daemon's credentials stand.** `credentialsInjected` (boolean, true
   only when the injected set could log in: an email and a password, or a cookie) and `credentialStore`
   (`{ state, backend, reason }`, with `state` one of `not-read`, `loaded`, `empty`, `unavailable`,

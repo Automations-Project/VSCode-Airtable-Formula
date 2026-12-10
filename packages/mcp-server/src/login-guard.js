@@ -82,10 +82,17 @@ export const GUARD_ERROR_CODES = new Set([
 
 const MESSAGE_MAX = 200;
 
+// Random per-process secret for credentialKey(). Never exported, never written anywhere.
+const KEY_SECRET = crypto.randomBytes(32);
+
 /**
- * Identity of a credential set: sha256 over email, password and TOTP secret,
- * NUL-separated. The hash is a map key and nothing else: it is never logged and
- * never leaves this module's users.
+ * Identity of a credential set: HMAC-SHA256, keyed with a random 32-byte secret that exists
+ * only in this process's memory, over email, password and TOTP secret, NUL-separated. The
+ * result is a map key and nothing else: it is never logged and never leaves this module's
+ * users. Because the key is secret and per process, it is worthless outside the process: it
+ * cannot be used to test password guesses (a plain hash of a password would be exactly such a
+ * verifier if it ever leaked, in a heap dump or a future log line), and it cannot be compared
+ * across restarts, which nothing needs (the persisted budget holds no key).
  *
  * Normalised first so a trivial variant does not buy a fresh budget: the email is
  * trimmed and lowercased; spaces and dashes are removed from the TOTP secret and it
@@ -96,7 +103,7 @@ export function credentialKey({ email, password, totpSecret } = {}) {
   const e = String(email ?? '').trim().toLowerCase();
   const t = String(totpSecret ?? '').replace(/[\s-]/g, '').toUpperCase();
   return crypto
-    .createHash('sha256')
+    .createHmac('sha256', KEY_SECRET)
     .update(`${e}\0${password ?? ''}\0${t}`)
     .digest('hex');
 }

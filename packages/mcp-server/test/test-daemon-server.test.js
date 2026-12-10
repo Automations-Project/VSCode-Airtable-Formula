@@ -719,6 +719,138 @@ describe('POST /daemon/auth-credentials — secure store (persist / clear)', () 
   });
 });
 
+describe('POST /daemon/auth-credentials — rate limit', () => {
+  const DL = { authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password' };
+  const PRIOR = { authMode: 'direct-login', email: 'prior@example.test', password: 'prior-not-a-real-password' };
+  let dir, srv, auth, calls, noted, clockMs;
+
+  beforeEach(async () => {
+    clearInjectedCredentials();
+    resetStoredCredentialsForTest();
+    dir = join(tmpdir(), 'test-airtable-ratelimit-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2));
+    mkdirSync(dir, { recursive: true });
+    const { AirtableAuth } = await import('../src/auth.js');
+    auth = new AirtableAuth({
+      profileDir: join(dir, 'profile'),
+      idleParkMs: 0,
+      killBrowserTree: async () => ({ killed: false, pids: [] }),
+    });
+    noted = 0;
+    auth.noteUserSuppliedCredentials = () => { noted += 1; };
+    calls = [];
+    const fake = {
+      read: async () => { calls.push('read'); return null; },
+      write: async () => { calls.push('write'); return { backend: 'dpapi' }; },
+      delete: async () => { calls.push('delete'); return true; },
+      describe: async () => { calls.push('describe'); return { backend: 'dpapi', available: true, reason: null }; },
+    };
+    clockMs = 10_000_000;
+    srv = await startDaemonServer({
+      port: 0, configDir: dir, auth, secureStore: fake,
+      credentialRateLimit: { max: 3, windowMs: 60_000, now: () => clockMs },
+    });
+  });
+  afterEach(async () => {
+    if (srv) await srv.stop().catch(() => {});
+    srv = null;
+    rmSync(dir, { recursive: true, force: true });
+    clearInjectedCredentials();
+    resetStoredCredentialsForTest();
+  });
+
+  const url = () => `http://127.0.0.1:${srv.port}/daemon/auth-credentials`;
+  const post = (body, token) => fetch(url(), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token ?? srv.bearerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  it('the 4th request in a window gets 429 with Retry-After, and changes nothing', async () => {
+    for (let i = 0; i < 3; i += 1) assert.equal((await post(DL)).status, 200);
+    clockMs += 20_000;
+    // dirty the world so a reset or a replaced slot would be visible
+    setInjectedCredentials(PRIOR);
+    auth.isLoggedIn = true;
+    auth._credentials = { cookieHeader: 'brw=stale', csrfToken: 'STALE' };
+    auth._sessionDead = true;
+    calls.length = 0;
+    noted = 0;
+
+    const response = await post({ ...DL, persist: true, userInitiated: true });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '40');
+    assert.deepEqual(await response.json(), { error: 'rate_limited', message: 'Too many credential updates; retry later.' });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(getInjectedCredentials(), PRIOR);
+    assert.equal(auth._credentials?.csrfToken, 'STALE');
+    assert.equal(auth.isSessionDead(), true);
+    assert.equal(noted, 0);
+  });
+
+  it('is decided before the body is validated: an invalid body over the limit is a 429, not a 400', async () => {
+    for (let i = 0; i < 3; i += 1) await post(DL);
+    assert.equal((await post({ authMode: 'nonsense' })).status, 429);
+    assert.equal((await post({ clear: true })).status, 429);
+  });
+
+  it('every request that passed the bearer check counts, whatever its outcome', async () => {
+    assert.equal((await post({ authMode: 'nonsense' })).status, 400);
+    assert.equal((await post({ authMode: 'byo' })).status, 400);
+    assert.equal((await post({ clear: true })).status, 200);
+    assert.equal((await post(DL)).status, 429);
+  });
+
+  it('after the window the route accepts requests again (a fresh window starts)', async () => {
+    for (let i = 0; i < 3; i += 1) await post(DL);
+    assert.equal((await post(DL)).status, 429);
+    clockMs += 59_999;
+    assert.equal((await post(DL)).status, 429);
+    clockMs += 1;
+    assert.equal((await post(DL)).status, 200);
+    assert.equal((await post(DL)).status, 200);
+    assert.equal((await post(DL)).status, 200);
+    assert.equal((await post(DL)).status, 429);
+  });
+
+  it('a request rejected by the bearer check is not counted', async () => {
+    for (let i = 0; i < 10; i += 1) assert.equal((await post(DL, 'wrong-token')).status, 401);
+    for (let i = 0; i < 3; i += 1) assert.equal((await post(DL)).status, 200);
+    assert.equal((await post(DL)).status, 429);
+  });
+
+  it('other routes are unaffected, and do not count against this one', async () => {
+    for (let i = 0; i < 3; i += 1) await post(DL);
+    assert.equal((await post(DL)).status, 429);
+    const health = await fetch(`http://127.0.0.1:${srv.port}/daemon/health`, { headers: { Authorization: `Bearer ${srv.bearerToken}` } });
+    assert.equal(health.status, 200);
+    const release = await fetch(`http://127.0.0.1:${srv.port}/daemon/release-browser`, { method: 'POST', headers: { Authorization: `Bearer ${srv.bearerToken}` } });
+    assert.equal(release.status, 200);
+  });
+
+  it('the default is 30 requests per 60 seconds', async () => {
+    const dir2 = join(tmpdir(), 'test-airtable-ratelimit-default-' + process.pid + '-' + Date.now());
+    mkdirSync(dir2, { recursive: true });
+    let t = 1_000;
+    const s = await startDaemonServer({ port: 0, configDir: dir2, auth, secureStore: { delete: async () => false }, credentialRateLimit: { now: () => t } });
+    try {
+      const go = () => fetch(`http://127.0.0.1:${s.port}/daemon/auth-credentials`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${s.bearerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear: true }),
+      });
+      for (let i = 0; i < 30; i += 1) assert.equal((await go()).status, 200, `request ${i + 1}`);
+      const over = await go();
+      assert.equal(over.status, 429);
+      assert.equal(over.headers.get('retry-after'), '60');
+      t += 60_000;
+      assert.equal((await go()).status, 200);
+    } finally {
+      await s.stop().catch(() => {});
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('module-level rotateToken against a live server', () => {
   let s3;
   let tmp3;

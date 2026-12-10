@@ -202,7 +202,7 @@ describe('manage_daemon doctor: daemon', () => {
   it('healthy, this process is the daemon: pass with pid, port, uptime', async () => {
     const { check } = await doctor({ getDaemonStatus: async () => asHolder() });
     assert.equal(check('daemon').status, 'pass');
-    assert.match(check('daemon').detail, new RegExp(`pid ${process.pid}`));
+    assert.ok(check('daemon').detail.includes(`pid ${process.pid}`), check('daemon').detail);
     assert.match(check('daemon').detail, /port 8723/);
     assert.match(check('daemon').detail, /up (1m|90s|1 minute)/i);
     assert.match(check('daemon').detail, /this process is the daemon/i);
@@ -500,7 +500,7 @@ describe('manage_daemon doctor: credentials (direct-login and byo)', () => {
       assert.ok(check('credentials').fix.includes(
         'Save them once with "npx airtable-user-mcp credentials set", or turn on "Keep credentials for the daemon" in the Airtable Formula extension\'s settings, or open the editor so it can deliver them to the daemon.',
       ));
-      assert.match(check('credentials').detail, new RegExp(state));
+      assert.ok(check('credentials').detail.includes(state), check('credentials').detail);
     });
   }
 
@@ -897,7 +897,7 @@ describe('manage_daemon doctor: the session fix matches the cause', () => {
 
   it('the throttle fix says until when the breaker retries', async () => {
     const { check } = await doctor({ auth: breaker({ status: 429, reason: 'throttle', body: null }) });
-    assert.match(check('session').fix, new RegExp(RETRY_AT.replace(/\./g, '\\.')));
+    assert.ok(check('session').fix.includes(RETRY_AT), check('session').fix);
   });
 
   it('browser and byo get the same cause-specific fix (a network failure is not a login problem in any mode)', async () => {

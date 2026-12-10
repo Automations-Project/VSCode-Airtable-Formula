@@ -50,10 +50,29 @@ const transient = (code = 'DIRECT_LOGIN_NETWORK', message = 'DIRECT_LOGIN_NETWOR
 const transientSent = (code = 'DIRECT_LOGIN_RATE_LIMITED', message = 'DIRECT_LOGIN_RATE_LIMITED: Airtable rate-limited the login request (status 429).') => sent(failure('transient', code, message), true);
 
 describe('credentialKey', () => {
-  it('is the sha256 hex of the normalised email, the password and the normalised TOTP secret separated by NUL', () => {
-    const expected = crypto.createHash('sha256').update('a@example.test\0pw\0TOTP').digest('hex');
-    assert.equal(credentialKey({ email: 'a@example.test', password: 'pw', totpSecret: 'TOTP' }), expected);
+  it('is a 64-hex key, the same for the same input within the process', () => {
+    const input = { email: 'a@example.test', password: 'pw', totpSecret: 'TOTP' };
+    const key = credentialKey(input);
+    assert.match(key, /^[0-9a-f]{64}$/);
+    assert.equal(credentialKey({ ...input }), key);
+    assert.notEqual(credentialKey({ ...input, password: 'pw2' }), key);
   });
+
+  it('is NOT a plain sha256 of the input: a leaked key cannot be used to test password guesses', () => {
+    const plain = crypto.createHash('sha256').update('a@example.test\0pw\0TOTP').digest('hex');
+    assert.notEqual(credentialKey({ email: 'a@example.test', password: 'pw', totpSecret: 'TOTP' }), plain);
+  });
+
+  it('is keyed per process: a second instance of the module (a restart) derives a different key for the same input', async () => {
+    const input = { email: 'a@example.test', password: 'pw', totpSecret: 'TOTP' };
+    // A query string gives the loader a separate module instance, so a separate process secret.
+    const fresh = await import(`../src/login-guard.js?second-instance=${Date.now()}`);
+    assert.notEqual(fresh.credentialKey, credentialKey, 'really a second instance');
+    assert.match(fresh.credentialKey(input), /^[0-9a-f]{64}$/);
+    assert.notEqual(fresh.credentialKey(input), credentialKey(input));
+    assert.equal(fresh.credentialKey(input), fresh.credentialKey({ ...input }), 'but stable inside it');
+  });
+
   it('treats a missing TOTP secret as empty and distinguishes every field', () => {
     const base = { email: 'a@example.test', password: 'pw', totpSecret: null };
     assert.equal(credentialKey(base), credentialKey({ ...base, totpSecret: undefined }));

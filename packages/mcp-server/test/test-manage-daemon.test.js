@@ -387,7 +387,7 @@ describe('manage_daemon idempotency', () => {
       const out = await manageDaemon({ action: 'start' }, { configDir: dir, runtime: { uuid }, auth: fakeAuth() });
       assert.equal(out.started, false);
       assert.equal(out.noop, true);
-      assert.match(out.note, new RegExp(`pid ${process.pid}`));
+      assert.ok(out.note.includes(`pid ${process.pid}`), out.note);
     } finally {
       await srv.stop().catch(() => {});
     }

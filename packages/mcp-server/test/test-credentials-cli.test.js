@@ -483,7 +483,8 @@ describe('credentials status', () => {
     fs.writeFileSync(path.join(home, 'login.json'), '{}');
     fs.writeFileSync(path.join(home, 'credentials.json'), '{}');
     const r = await run(['status']);
-    assert.match(r.out, new RegExp(`Plaintext file: ${path.join(home, 'login.json').replace(/\\/g, '\\\\')} \\(plaintext file: move it with "credentials set" and delete it\\)`));
+    // A substring check, not a RegExp built from a path: a temp path can contain any regex metacharacter.
+    assert.ok(r.out.includes(`Plaintext file: ${path.join(home, 'login.json')} (plaintext file: move it with "credentials set" and delete it)`));
     assert.match(r.out, /credentials\.json \(plaintext file: move it with "credentials set" and delete it\)/);
   });
 

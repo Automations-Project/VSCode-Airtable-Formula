@@ -221,6 +221,10 @@ body{min-height:100vh;display:flex;flex-direction:column;align-items:center;just
 </html>`;
 }
 
+// POST /daemon/auth-credentials: at most this many requests per window (see credentialRateLimit below).
+const CREDENTIAL_RATE_LIMIT_MAX = 30;
+const CREDENTIAL_RATE_LIMIT_WINDOW_MS = 60_000;
+
 // How long stop() lets in-flight requests finish before dropping their sockets.
 const IN_FLIGHT_GRACE_MS = 2_000;
 
@@ -573,7 +577,39 @@ export async function startDaemonServer(options = {}) {
     return `${error?.code ?? 'SECURE_STORE_FAILED'}: ${line.slice(0, 200)}`;
   };
 
-  app.post('/daemon/auth-credentials', requireBearer, async (req, res) => {
+  // Rate limit for POST /daemon/auth-credentials. Each accepted request can start an OS
+  // tool (PowerShell / security / secret-tool) through the secret store and resets the
+  // daemon's session, so something that holds the bearer token must not be able to do it
+  // without bound. Fixed window: CREDENTIAL_RATE_LIMIT_MAX requests per
+  // CREDENTIAL_RATE_LIMIT_WINDOW_MS (`options.credentialRateLimit = { max, windowMs, now }`
+  // overrides them, for tests). It runs after requireBearer and counts EVERY request that
+  // passed it, whatever its outcome, and answers 429 before the body is validated or
+  // anything is changed. Hand-written on purpose (no new dependency): CodeQL's
+  // js/missing-rate-limiting only recognises library middlewares, so its alert on this
+  // route may stay open until it is dismissed or a recognised library is used.
+  const credentialLimit = options.credentialRateLimit ?? {};
+  const credentialLimitMax = credentialLimit.max ?? CREDENTIAL_RATE_LIMIT_MAX;
+  const credentialLimitWindowMs = credentialLimit.windowMs ?? CREDENTIAL_RATE_LIMIT_WINDOW_MS;
+  const credentialLimitNow = credentialLimit.now ?? Date.now;
+  let credentialWindowStart = 0;
+  let credentialWindowCount = 0;
+  const credentialRateLimit = (_req, res, next) => {
+    const at = credentialLimitNow();
+    if (credentialWindowCount === 0 || at - credentialWindowStart >= credentialLimitWindowMs) {
+      credentialWindowStart = at;
+      credentialWindowCount = 0;
+    }
+    if (credentialWindowCount >= credentialLimitMax) {
+      const retryAfterS = Math.max(1, Math.ceil((credentialWindowStart + credentialLimitWindowMs - at) / 1000));
+      res.setHeader('Retry-After', String(retryAfterS));
+      res.status(429).json({ error: 'rate_limited', message: 'Too many credential updates; retry later.' });
+      return;
+    }
+    credentialWindowCount += 1;
+    next();
+  };
+
+  app.post('/daemon/auth-credentials', requireBearer, credentialRateLimit, async (req, res) => {
     try {
       const body = req.body ?? {};
       const { authMode, persist, clear, userInitiated } = body;

@@ -14,6 +14,7 @@ import {
   deleteSecureCredentials,
   runCommand,
   POWERSHELL_SCRIPTS,
+  _internals,
 } from '../src/secure-store.js';
 
 /**
@@ -135,7 +136,7 @@ function makeFake(kind, configDir) {
         // The logical value this session meant to store (pieces joined, or a single legacy item).
         const sentHead = parsed.find(([a]) => a === headAccount);
         const sentPieces = parsed.filter(([a]) => a !== headAccount).map(([, v]) => v);
-        const logical = sentHead && /^v2:/.test(sentHead[1]) ? sentPieces.join('') : (sentHead ? sentHead[1] : sentPieces.join(''));
+        const logical = sentHead && /^v[23]:/.test(sentHead[1]) ? sentPieces.join('') : (sentHead ? sentHead[1] : sentPieces.join(''));
         f.sentB64s.push(logical);
         f.payloadB64 = logical;
         f.payloadJson = unb64(logical);
@@ -475,7 +476,8 @@ for (const { kind, backend } of BACKENDS) {
       const configDir = freshDir();
       const f = makeFake(kind, configDir);
       await writeSecureCredentials(CREDS, { configDir, deps: f.deps() });
-      const blob = f.raw().trim();
+      // macOS: the head is only a count and a length (not secret); the secret part is the stored piece.
+      const blob = kind === 'mac' ? f.items.get(`${secureStoreKey(configDir)}.0`) : f.raw().trim();
       f.failWith = () => ({ code: 7, stdout: '', stderr: `weird failure near ${blob}` });
       const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
       assert.ok(['SECURE_STORE_FAILED', 'SECURE_STORE_UNREADABLE'].includes(err.code), err.code);
@@ -609,11 +611,10 @@ describe('secure-store: macOS specifics', () => {
     assert.deepEqual(add.args, ['-i']);
     const account = secureStoreKey(configDir);
     // A small value is one piece, then the head: two lines, pieces first, head last.
-    const hash = createHash('sha256').update(f.payloadB64).digest('hex');
     assert.equal(
       add.input,
       `add-generic-password -a ${account}.0 -s airtable-user-mcp -U -w ${f.payloadB64}\n`
-      + `add-generic-password -a ${account} -s airtable-user-mcp -U -w v2:1:${hash}\n`,
+      + `add-generic-password -a ${account} -s airtable-user-mcp -U -w v3:1:${f.payloadB64.length}\n`,
     );
   });
 
@@ -1134,10 +1135,15 @@ describe('secure-store: macOS stores a long value as chunked items', () => {
     lines.slice(0, -1).forEach((line, i) => assert.ok(line.startsWith(`add-generic-password -a ${account}.${i} `), line.slice(0, 80)));
     const head = lines[lines.length - 1];
     assert.ok(head.startsWith(`add-generic-password -a ${account} `));
-    const m = /-w v2:(\d+):([0-9a-f]{64})$/.exec(head);
-    assert.ok(m, 'head is v2:<count>:<sha256>');
+    const m = /-w v3:(\d+):(\d+)$/.exec(head);
+    assert.ok(m, 'head is v3:<count>:<total length>');
     assert.equal(Number(m[1]), lines.length - 1);
-    assert.equal(m[2], createHash('sha256').update(f.payloadB64).digest('hex'));
+    assert.equal(Number(m[2]), f.payloadB64.length, 'the head carries the total length of the base64');
+    // No hash of the payload is stored anywhere: nothing in the keychain, nothing on a command line.
+    const HEX64 = /[0-9a-f]{64}/;
+    for (const v of [...f.items.values(), ...f.allPieces]) assert.ok(!HEX64.test(v) || v.length > 100, 'no 64-hex digest stored');
+    assert.ok(!f.items.get(account) || !HEX64.test(f.items.get(account)));
+    assert.ok(!HEX64.test(head));
     for (const v of f.allPieces.slice(0, -1)) assert.ok(v.length <= 512);
     assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), BIG);
   });
@@ -1180,20 +1186,86 @@ describe('secure-store: macOS stores a long value as chunked items', () => {
     assert.ok(!err.message.includes(BIG.cookie.slice(0, 40)));
   });
 
-  it('a hash mismatch is SECURE_STORE_UNREADABLE', async () => {
+  it('a total-length mismatch is SECURE_STORE_UNREADABLE', async () => {
     const configDir = freshDir();
     const f = makeFake('mac', configDir);
     await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
     const acct = `${key(configDir)}.2`;
     const piece = f.items.get(acct);
-    f.items.set(acct, (piece[0] === 'A' ? 'B' : 'A') + piece.slice(1)); // same length, still valid base64
+    f.items.set(acct, piece.slice(0, piece.length - 4)); // a truncated piece: the joined length no longer matches
     const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
     assert.equal(err.code, 'SECURE_STORE_UNREADABLE');
     assert.ok(!err.message.includes(piece));
+    // A piece that is too long is caught the same way.
+    f.items.set(acct, piece + 'AAAA');
+    const err2 = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err2.code, 'SECURE_STORE_UNREADABLE');
+  });
+
+  it('a damaged piece of the right length that no longer decodes to our JSON is SECURE_STORE_UNREADABLE', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials({ cookie: 'short-value-1234' }, { configDir, deps: f.deps() });
+    f.items.set(`${key(configDir)}.0`, '!'.repeat(f.items.get(`${key(configDir)}.0`).length));
+    const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_UNREADABLE');
+  });
+
+  const v2Items = (f, configDir, creds, hashField) => {
+    const whole = b64(JSON.stringify({ v: 1, savedAt: new Date().toISOString(), credentials: creds }));
+    const pieces = whole.match(/.{1,512}/g);
+    pieces.forEach((v, i) => f.items.set(`${key(configDir)}.${i}`, v));
+    f.value = `v2:${pieces.length}:${hashField}`;
+    return pieces;
+  };
+
+  it('still reads a v2 head (count and sha256) written by the earlier build; the hash field is ignored', async () => {
+    for (const hashField of [createHash('sha256').update('whatever').digest('hex'), '0'.repeat(64)]) {
+      const configDir = freshDir();
+      const f = makeFake('mac', configDir);
+      const pieces = v2Items(f, configDir, BIG, hashField);
+      assert.ok(pieces.length > 10);
+      assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), BIG);
+    }
+  });
+
+  it('a v2 head with a missing piece is SECURE_STORE_UNREADABLE', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    v2Items(f, configDir, BIG, '0'.repeat(64));
+    f.items.delete(`${key(configDir)}.4`);
+    await assert.rejects(() => readSecureCredentials({ configDir, deps: f.deps() }), { code: 'SECURE_STORE_UNREADABLE' });
+  });
+
+  it('a new write over a v2 value replaces it with v3 and leaves no stale piece', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    v2Items(f, configDir, BIG, '0'.repeat(64));
+    await writeSecureCredentials({ cookie: 'small' }, { configDir, deps: f.deps() });
+    assert.match(f.value, /^v3:1:\d+$/);
+    assert.deepEqual([...f.items.keys()].sort(), [key(configDir), `${key(configDir)}.0`].sort());
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), { cookie: 'small' });
+  });
+
+  it('a failed write restores a previous v2 value byte for byte, and delete removes it', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    v2Items(f, configDir, { cookie: longCookie(3000) }, createHash('sha256').update('x').digest('hex'));
+    const snapshot = new Map(f.items);
+    f.corruptNextAdd = true;
+    const err = await writeSecureCredentials(BIG, { configDir, deps: f.deps() }).catch((e) => e);
+    assert.match(err.message, /previous value was restored/);
+    assert.deepEqual(new Map([...f.items].sort()), new Map([...snapshot].sort()));
+    assert.equal(await deleteSecureCredentials({ configDir, deps: f.deps() }), true);
+    assert.equal(f.items.size, 0);
   });
 
   it('a malformed or oversized head is SECURE_STORE_UNREADABLE', async () => {
-    for (const head of ['v2:abc:' + 'a'.repeat(64), 'v2:0:' + 'a'.repeat(64), 'v2:999999:' + 'a'.repeat(64), 'v2:1:short', 'v3:1:' + 'a'.repeat(64)]) {
+    for (const head of [
+      'v3:abc:5', 'v3:0:5', 'v3:999999:5', 'v3:1:abc', 'v3:1:', 'v3:1:5:extra', 'v3:1:1234567890123',
+      'v2:abc:' + 'a'.repeat(64), 'v2:0:' + 'a'.repeat(64), 'v2:999999:' + 'a'.repeat(64), 'v2:1:short',
+      'v4:1:5',
+    ]) {
       const configDir = freshDir();
       const f = makeFake('mac', configDir);
       f.value = head;
@@ -1209,7 +1281,7 @@ describe('secure-store: macOS stores a long value as chunked items', () => {
     assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), CREDS);
     // And a new write over it leaves only the new format behind.
     await writeSecureCredentials({ cookie: 'replacement-value' }, { configDir, deps: f.deps() });
-    assert.match(f.value, /^v2:1:[0-9a-f]{64}$/);
+    assert.match(f.value, /^v3:1:\d+$/);
     assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), { cookie: 'replacement-value' });
   });
 
@@ -1291,7 +1363,7 @@ describe('secure-store: macOS stores a long value as chunked items', () => {
     const f = makeFake('mac', configDir);
     await writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: f.deps() });
     assert.deepEqual([...f.items.keys()].sort(), [key(configDir), `${key(configDir)}.0`].sort());
-    assert.match(f.value, /^v2:1:[0-9a-f]{64}$/);
+    assert.match(f.value, /^v3:1:\d+$/);
   });
 });
 
@@ -1361,6 +1433,239 @@ describe('secure-store: Windows temp files from a crashed writer are swept', () 
     old(dirLike, 3_600_000);
     await writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: f.deps() });
     assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), { a: 'bbbbbbbb' });
+  });
+});
+
+describe('secure-store: no pattern backtracks on adversarial text (code scanning)', () => {
+  const N = 200_000;
+  const LIMIT_MS = 1000;
+  async function within(label, fn) {
+    const t0 = process.hrtime.bigint();
+    const result = await fn();
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.ok(ms < LIMIT_MS, `${label} took ${ms.toFixed(0)} ms`);
+    return result;
+  }
+
+  const ADVERSARIAL = {
+    equalsThenX: '='.repeat(N) + 'x',
+    xThenEquals: 'x' + '='.repeat(N),
+    base64Class: 'A'.repeat(N - 1) + ' ',
+    almostBase64: ('A'.repeat(39) + ' ').repeat(N / 40),
+    spaces: ' '.repeat(N) + 'x',
+    dbus: 'd-'.repeat(N / 2),
+    noSuch: 'no such '.repeat(N / 8),
+    warnings: '(secret-tool:'.repeat(N / 13),
+    longWarningLine: `(secret-tool:1): GLib-WARNING **: ${'w'.repeat(N)}`,
+    digits: '1'.repeat(N),
+  };
+
+  it('a caller value that is a long run of "=" is stored, serialised and redacted in linear time', async () => {
+    for (const kind of ['windows', 'mac', 'linux']) {
+      for (const value of [ADVERSARIAL.equalsThenX, ADVERSARIAL.xThenEquals, ADVERSARIAL.base64Class]) {
+        const configDir = freshDir();
+        const f = makeFake(kind, configDir);
+        await within(`write ${kind}`, () => writeSecureCredentials({ cookie: value }, { configDir, deps: f.deps() }));
+        const back = await within(`read ${kind}`, () => readSecureCredentials({ configDir, deps: f.deps() }));
+        assert.equal(back.cookie, value);
+        await within(`delete ${kind}`, () => deleteSecureCredentials({ configDir, deps: f.deps() }));
+      }
+    }
+  });
+
+  for (const kind of ['windows', 'mac', 'linux']) {
+    it(`${kind}: huge tool stderr is cut before any pattern runs and redacts in linear time`, async () => {
+      for (const [name, stderr] of Object.entries(ADVERSARIAL)) {
+        const configDir = freshDir();
+        const f = makeFake(kind, configDir);
+        f.failWith = (spec) => (spec.input || kind === 'linux' ? { code: 1, stdout: '', stderr: `${stderr}\nsecond line` } : null);
+        const err = await within(`${kind} write with stderr ${name}`, () =>
+          writeSecureCredentials({ cookie: 'a-fake-cookie-value' }, { configDir, deps: f.deps() }).catch((e) => e));
+        assert.ok(err instanceof Error, name);
+        assert.ok(['SECURE_STORE_FAILED', 'SECURE_STORE_UNAVAILABLE'].includes(err.code), `${name}: ${err.code}`);
+        assert.ok(err.message.length < 500, `${name}: message ${err.message.length} chars`);
+      }
+    });
+  }
+
+  it('linux: warning and "no secret service" patterns on huge stderr, for read, delete and the probe', async () => {
+    for (const [name, stderr] of Object.entries(ADVERSARIAL)) {
+      const configDir = freshDir();
+      const f = makeFake('linux', configDir);
+      f.failWith = (spec) => (spec.args[0] === 'lookup' ? { code: 1, stdout: '', stderr } : null);
+      await within(`read ${name}`, () => readSecureCredentials({ configDir, deps: f.deps() }).catch(() => null));
+      await within(`delete ${name}`, () => deleteSecureCredentials({ configDir, deps: f.deps() }).catch(() => null));
+      const d = await within(`describe ${name}`, () => describeSecureStore({ configDir, deps: f.deps() }));
+      assert.equal(typeof d.available, 'boolean');
+      assert.ok(d.reason === null || d.reason.length <= 200, `${name}: reason length`);
+    }
+  });
+
+  it('warning noise past any size cap never turns a real error into "not found"', async () => {
+    const configDir = freshDir();
+    const f = makeFake('linux', configDir);
+    const noise = '(secret-tool:1): GLib-WARNING **: noise\n'.repeat(50_000);
+    f.failWith = (spec) => (spec.args[0] === 'lookup' ? { code: 1, stdout: '', stderr: `${noise}secret-tool: a real error\n` } : null);
+    const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_FAILED');
+    assert.match(err.message, /a real error/);
+  });
+
+  it('stored values: base64, v2/v3 head and legacy patterns on adversarial or oversized stored text', async () => {
+    for (const [name, value] of Object.entries(ADVERSARIAL)) {
+      for (const kind of ['mac', 'linux']) {
+        const configDir = freshDir();
+        const f = makeFake(kind, configDir);
+        f.value = value;
+        const err = await within(`${kind} read of ${name}`, () => readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e));
+        assert.ok(err === null || err instanceof Error || typeof err === 'object', name);
+        if (err instanceof Error) assert.ok(['SECURE_STORE_UNREADABLE', 'SECURE_STORE_FAILED'].includes(err.code), `${name}: ${err.code}`);
+      }
+    }
+    for (const head of ['v3:' + '1'.repeat(N) + ':5', 'v2:1:' + 'a'.repeat(N), 'v3:1:' + '9'.repeat(N), 'v2:' + ':'.repeat(N)]) {
+      const configDir = freshDir();
+      const f = makeFake('mac', configDir);
+      f.value = head;
+      const err = await within('mac head', () => readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e));
+      assert.equal(err.code, 'SECURE_STORE_UNREADABLE');
+      await within('mac delete', () => deleteSecureCredentials({ configDir, deps: f.deps() }));
+    }
+  });
+
+  it('a stored value beyond any real size is refused as unreadable, not scanned', async () => {
+    const configDir = freshDir();
+    const f = makeFake('linux', configDir);
+    f.value = 'A'.repeat(5 * 1024 * 1024);
+    const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_UNREADABLE');
+  });
+
+  it('windows: ciphertext and SystemRoot patterns on adversarial text', async () => {
+    const configDir = freshDir();
+    const f = makeFake('windows', configDir);
+    for (const root of [`C:\\${'.'.repeat(N)}`, `C:\\${'a\\'.repeat(N / 2)}..`, `C:\\${'\u0001'.repeat(N)}`]) {
+      const g = makeFake('windows', configDir);
+      await within('SystemRoot', () => writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: g.deps({ env: { SystemRoot: root } }) }));
+      assert.equal(g.calls[0].file, PS_EXE, 'an absurd SystemRoot falls back');
+    }
+    writeFileSync(path.join(configDir, 'credentials.secure'), ADVERSARIAL.equalsThenX);
+    const err = await within('blob', () => readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e));
+    assert.ok(err instanceof Error);
+    f.failWith = () => ({ code: 0, stdout: ADVERSARIAL.equalsThenX, stderr: '' });
+    const err2 = await within('ciphertext', () => writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: f.deps() }).catch((e) => e));
+    assert.equal(err2.code, 'SECURE_STORE_FAILED');
+  });
+});
+
+describe('secure-store: redaction cannot be defeated by a cut (a secret straddling a boundary)', () => {
+  const { makeContext, MAX_PATTERN_TEXT, MAX_REDACT_INPUT } = _internals;
+  const FILL = 'filler text, nothing secret in here. ';
+  const filler = (n) => FILL.repeat(Math.ceil(n / FILL.length)).slice(0, n);
+
+  const JSON_FORM = JSON.stringify({ v: 1, savedAt: '2026-12-10T10:00:00.000Z', credentials: CREDS });
+  const B64_FORM = b64(JSON_FORM);
+  const BLOB_FORM = b64('FAKEDPAPI:' + B64_FORM); // what a DPAPI blob looks like to the module: opaque base64
+  const SECRETS = { 'payload JSON': JSON_FORM, 'payload base64': B64_FORM, 'DPAPI blob': BLOB_FORM, 'a credential value': CREDS.note, 'the password': CREDS.password };
+
+  function contextFor() {
+    const ctx = makeContext();
+    ctx.add(JSON_FORM, B64_FORM, B64_FORM.replace(/=+$/, ''), BLOB_FORM);
+    ctx.addValues(CREDS);
+    return ctx;
+  }
+
+  /** No 8-character substring of the secret may survive. (The failure message never prints the secret.) */
+  function assertNoFragment(out, secret, label) {
+    for (let i = 0; i + 8 <= secret.length; i++) {
+      if (out.includes(secret.slice(i, i + 8))) assert.fail(`${label}: an 8-character fragment of the secret (offset ${i}) survived`);
+    }
+  }
+
+  for (const [cutName, cut] of [['8 KB pattern cut', MAX_PATTERN_TEXT], ['2 MiB memory bound', MAX_REDACT_INPUT]]) {
+    for (const [name, secret] of Object.entries(SECRETS)) {
+      it(`${cutName}: ${name} that starts just before the cut leaves no 8-character fragment`, () => {
+        const offsets = new Set([1, 10, 100, secret.length - 1].filter((o) => o >= 1 && o <= secret.length - 1));
+        assert.ok(offsets.size >= 2);
+        for (const offset of offsets) {
+          const text = filler(cut - offset) + secret + filler(300);
+          assert.ok(text.length > cut);
+          const out = contextFor().redact(text);
+          assertNoFragment(out, secret, `${name} at ${offset} chars before the cut`);
+          assert.ok(out.length <= MAX_PATTERN_TEXT, 'the result is cut for the pattern rules');
+        }
+      });
+    }
+  }
+
+  it('a secret that ends exactly at the 2 MiB bound, and one that lies entirely after it, are gone', () => {
+    for (const secret of [JSON_FORM, B64_FORM, BLOB_FORM]) {
+      const atBound = contextFor().redact(filler(MAX_REDACT_INPUT - secret.length) + secret + filler(50));
+      assertNoFragment(atBound, secret, 'ends at the bound');
+      const after = contextFor().redact(filler(MAX_REDACT_INPUT + 1000) + secret);
+      assertNoFragment(after, secret, 'entirely after the bound');
+      const afterPatternCut = contextFor().redact(filler(MAX_PATTERN_TEXT + 500) + secret);
+      assertNoFragment(afterPatternCut, secret, 'entirely after the 8 KB cut');
+      assert.ok(afterPatternCut.length <= MAX_PATTERN_TEXT);
+    }
+  });
+
+  it('a secret that is whole and early is still replaced, longest first, and short fragments are not touched', () => {
+    const ctx = makeContext();
+    ctx.add('abcdefghijklmnop', 'ZYXWVUTS');
+    assert.equal(ctx.redact('x abcdefghijklmnop y'), 'x [redacted] y');
+    assert.equal(ctx.redact('x abcdefg'), 'x abcdefg', 'a 7-character prefix is not a secret fragment');
+    assert.equal(ctx.redact('x ZYXWVUTS'), 'x [redacted]');
+    assert.equal(ctx.redact('ends with a prefix abcdefghijk'), 'ends with a prefix [redacted]');
+  });
+
+  for (const kind of ['windows', 'mac', 'linux']) {
+    it(`${kind}: through the real functions, a tool error that quotes the payload across the cut leaks nothing`, async () => {
+      const configDir = freshDir();
+      const f = makeFake(kind, configDir);
+      f.failWith = (spec) => {
+        if (!spec.input && kind !== 'linux') return null;
+        // The quoted input starts just before the 8 KB cut; the error's first line is the long one.
+        return { code: 1, stdout: '', stderr: `${filler(MAX_PATTERN_TEXT - 40)}${spec.input ?? ''}\nsecond line` };
+      };
+      const err = await writeSecureCredentials(CREDS, { configDir, deps: f.deps() }).catch((e) => e);
+      assert.equal(err.code.startsWith('SECURE_STORE_'), true);
+      assert.ok(err.message.length < 500);
+      for (const secret of [f.payloadJson, f.payloadB64, CREDS.password, CREDS.note].filter(Boolean)) {
+        assertNoFragment(err.message, secret, `${kind} write error`);
+      }
+    });
+  }
+
+  it('windows: a blob quoted across the cut by a failing read leaks nothing', async () => {
+    const configDir = freshDir();
+    const f = makeFake('windows', configDir);
+    await writeSecureCredentials(CREDS, { configDir, deps: f.deps() });
+    const blob = readFileSync(path.join(configDir, 'credentials.secure'), 'utf8').trim();
+    f.failWith = (spec) => (/Unprotect/.test(spec.args[spec.args.length - 1])
+      ? { code: 5, stdout: '', stderr: `${filler(MAX_PATTERN_TEXT - 30)}${blob}` } : null);
+    const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_FAILED');
+    assertNoFragment(err.message, blob, 'blob in a failing read');
+  });
+
+  it('linux: a multi-line secret value cut across lines by a flood of stderr leaves no fragment', async () => {
+    const configDir = freshDir();
+    const f = makeFake('linux', configDir);
+    f.failWith = (spec) => (spec.args[0] === 'store'
+      ? { code: 1, stdout: '', stderr: `${filler(MAX_PATTERN_TEXT - 20)}\n${CREDS.note}\n${filler(200)}` } : null);
+    const err = await writeSecureCredentials(CREDS, { configDir, deps: f.deps() }).catch((e) => e);
+    assertNoFragment(err.message, CREDS.note, 'multi-line value');
+  });
+
+  it('stays linear: a 200,000-character secret in a 3 MiB text of the same character', () => {
+    const ctx = makeContext();
+    const secret = 'a'.repeat(200_000);
+    ctx.add(secret, 'ab'.repeat(50_000));
+    const t0 = process.hrtime.bigint();
+    const out = ctx.redact('a'.repeat(3 * 1024 * 1024));
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.ok(ms < 1000, `took ${ms.toFixed(0)} ms`);
+    assert.ok(out.length <= MAX_PATTERN_TEXT);
   });
 });
 

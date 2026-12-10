@@ -39,12 +39,27 @@ const PROBE_ACCOUNT = 'availability-probe';
  * macOS keeps the base64 payload as CHUNKS: `security -i` reads its commands a line at a time and
  * the size of that line buffer is not something we can verify, so no line is ever longer than
  * about 600 characters. Piece i lives under account `<key>.<i>`; the head, under `<key>`, holds
- * `v2:<count>:<sha256 hex of the whole base64>` (short, not secret). A head that does not start
- * with `v2:` is the earlier single-item format: its value IS the whole base64.
+ * `v3:<count>:<total length of the base64>` (short, not secret; the length only has to catch a
+ * missing or truncated piece, so NO digest of the payload is ever stored). Two earlier forms are
+ * still read so nothing already stored is lost: `v2:<count>:<sha256>` (count checked, hash field
+ * ignored) and a head that is neither (the single-item form: its value IS the whole base64).
  */
 const CHUNK_CHARS = 512;
 const MAX_PIECES = 4096;
+const HEAD_V3_RE = /^v3:(\d{1,6}):(\d{1,9})$/;
 const HEAD_V2_RE = /^v2:(\d{1,6}):([0-9a-f]{64})$/;
+/** No stored or returned base64 is longer than this (MAX_PIECES pieces); anything beyond is refused before any pattern runs. */
+const MAX_B64_CHARS = 4 * 1024 * 1024;
+/** Tool output and error text are cut to this before a pattern is applied to them. */
+const MAX_PATTERN_TEXT = 8192;
+/**
+ * Memory bound for redaction: text longer than this is cut to it (after which a known secret that
+ * crosses the cut is scrubbed as a prefix). Literal replacement is linear, so this is not a
+ * regular-expression bound.
+ */
+const MAX_REDACT_INPUT = 2 * 1024 * 1024;
+/** A crossing prefix shorter than this is not treated as a secret fragment. */
+const MIN_CROSSING_PREFIX = 8;
 /** Windows temp files older than this are leftovers of a crashed writer. */
 const STALE_TEMP_MS = 60_000;
 
@@ -234,13 +249,50 @@ function sweepStaleTemps(dir, now = Date.now()) {
 }
 
 const b64encode = (text) => Buffer.from(text, 'utf8').toString('base64');
-const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/; // two disjoint classes: linear
+/** Bounded then matched: nothing longer than any real value ever reaches the pattern. */
+const isBase64 = (text) => typeof text === 'string' && text.length > 0 && text.length <= MAX_B64_CHARS && BASE64_RE.test(text);
+/** Remove trailing '=' without a regular expression. */
+function stripTrailingEquals(text) {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 61) end--;
+  return text.slice(0, end);
+}
 
 function backendNameFor(platform) {
   if (platform === 'win32') return 'dpapi';
   if (platform === 'darwin') return 'keychain';
   if (platform === 'linux') return 'secret-service';
   return null;
+}
+
+/**
+ * If the END of `text` is a prefix (MIN_CROSSING_PREFIX characters or more) of a known secret, the
+ * secret was cut off there: replace that fragment. Linear in the secret and the tail (a KMP
+ * automaton over the secret), so a hostile secret or text cannot make it slow.
+ */
+function scrubCrossingPrefix(text, orderedSecrets) {
+  let s = text;
+  for (const secret of orderedSecrets) {
+    if (secret.length <= MIN_CROSSING_PREFIX) continue;
+    const tail = s.length > secret.length ? s.slice(s.length - (secret.length - 1)) : s;
+    const n = secret.length;
+    const fail = new Int32Array(n);
+    for (let i = 1, k = 0; i < n; i++) {
+      while (k > 0 && secret[i] !== secret[k]) k = fail[k - 1];
+      if (secret[i] === secret[k]) k++;
+      fail[i] = k;
+    }
+    let state = 0;
+    for (let i = 0; i < tail.length; i++) {
+      if (state === n) state = fail[n - 1];
+      while (state > 0 && tail[i] !== secret[state]) state = fail[state - 1];
+      if (tail[i] === secret[state]) state++;
+    }
+    if (state === n) state = fail[n - 1];
+    if (state >= MIN_CROSSING_PREFIX) s = s.slice(0, s.length - state) + '[redacted]';
+  }
+  return s;
 }
 
 /** Per-call secrecy context: knows every secret this call has seen and scrubs text against them. */
@@ -266,10 +318,24 @@ function makeContext() {
         for (const v of Object.values(value)) ctx.addValues(v, depth + 1);
       }
     },
+    /**
+     * The ONE redaction every error path uses. Order matters:
+     *  1. every known secret is replaced literally on the WHOLE text (longest first). Literal
+     *     split/join is linear. Only for memory is text cut at MAX_REDACT_INPUT, and then any
+     *     prefix of a secret that ends exactly at that cut is replaced too;
+     *  2. only then is the text cut to MAX_PATTERN_TEXT for the pattern rules, with the same
+     *     crossing-prefix scrub (correct even if a later edit reorders step 1);
+     *  3. then the generic long-base64-run rule.
+     * Cutting first would let a secret that straddles the cut survive in part.
+     */
     redact(text) {
+      const ordered = [...secrets].sort((a, b) => b.length - a.length);
       let s = String(text ?? '');
-      for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
-        s = s.split(secret).join('[redacted]');
+      if (s.length > MAX_REDACT_INPUT) s = s.slice(0, MAX_REDACT_INPUT);
+      for (const secret of ordered) s = s.split(secret).join('[redacted]');
+      s = scrubCrossingPrefix(s, ordered);
+      if (s.length > MAX_PATTERN_TEXT) {
+        s = scrubCrossingPrefix(s.slice(0, MAX_PATTERN_TEXT), ordered);
       }
       // Defence in depth: a long unbroken base64-looking run is a blob, not a message.
       return s.replace(/[A-Za-z0-9+/=_-]{40,}/g, '[redacted]');
@@ -338,7 +404,7 @@ function buildPayload(credentials, ctx) {
     throw new TypeError('credentials must be JSON-serialisable');
   }
   const encoded = b64encode(json);
-  ctx.add(json, encoded, encoded.replace(/=+$/, ''));
+  ctx.add(json, encoded, stripTrailingEquals(encoded));
   ctx.addValues(credentials);
   return { json, b64: encoded };
 }
@@ -364,7 +430,7 @@ function parseEnvelope(text, ctx) {
 function decodeStored(text, ctx) {
   const blob = text.trim();
   ctx.add(blob);
-  if (!BASE64_RE.test(blob)) {
+  if (!isBase64(blob)) {
     throw ctx.error(UNREADABLE, 'the stored value is not valid base64');
   }
   const json = Buffer.from(blob, 'base64').toString('utf8');
@@ -399,7 +465,7 @@ const FALLBACK_SYSTEM_ROOT = 'C:\\Windows';
 /** SystemRoot decides which powershell.exe receives the plaintext: only an absolute drive path without `..` is believed. */
 function trustedSystemRoot(env) {
   const raw = env.SystemRoot || env.SYSTEMROOT || env.systemroot;
-  if (typeof raw !== 'string') return FALLBACK_SYSTEM_ROOT;
+  if (typeof raw !== 'string' || raw.length > 260) return FALLBACK_SYSTEM_ROOT;
   if (!/^[A-Za-z]:\\/.test(raw)) return FALLBACK_SYSTEM_ROOT;
   if (/[\u0000-\u001f"<>|?*]/.test(raw)) return FALLBACK_SYSTEM_ROOT;
   if (raw.split(/[\\/]+/).includes('..')) return FALLBACK_SYSTEM_ROOT;
@@ -490,7 +556,7 @@ export async function writeSecureCredentials(credentials, { configDir, deps } = 
       throw ctx.error(FAILED, `Windows DPAPI could not encrypt the credentials: ${ctx.reason(res.stderr) || `exit ${res.code}`}`);
     }
     const blob = res.stdout.trim();
-    if (!BASE64_RE.test(blob)) {
+    if (!isBase64(blob)) {
       throw ctx.error(FAILED, 'Windows DPAPI returned no usable ciphertext');
     }
     ctx.add(blob);
@@ -513,7 +579,7 @@ export async function writeSecureCredentials(credentials, { configDir, deps } = 
     ctx.add(prior.head, ...prior.pieces);
 
     const chunks = chunkBase64(payload.b64);
-    const head = `v2:${chunks.length}:${createHash('sha256').update(payload.b64).digest('hex')}`;
+    const head = `v3:${chunks.length}:${payload.b64.length}`;
     ctx.add(...chunks);
     // ONE `security -i` session, pieces first and the head last: nothing but base64, the fixed
     // account pattern and the hash goes into a line, and every line stays short.
@@ -553,10 +619,22 @@ export async function writeSecureCredentials(credentials, { configDir, deps } = 
 }
 
 /** GLib/Gtk noise some secret-tool builds print on every call; it says nothing about the outcome. */
-const LINUX_WARNING_RE = /^\s*(?:\(secret-tool:|(?:Gtk|GLib|Gdk)-)/;
+const LINUX_WARNING_RE = /^(?:\(secret-tool:|(?:Gtk|GLib|Gdk)-)/;
 
+/**
+ * stderr without GLib/Gtk noise. Every line is tested on its first 32 characters only (the pattern
+ * is anchored), so no pattern ever sees more than a few characters. The text is NOT cut here:
+ * `reason()` redacts it whole before anything is cut, and an unbounded flood of noise can never
+ * hide a real error behind "nothing stored".
+ */
 function realStderr(text) {
-  return String(text ?? '').split(/\r?\n/).filter((l) => l.trim() && !LINUX_WARNING_RE.test(l)).join('\n');
+  const kept = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const head = line.trimStart();
+    if (head === '' || LINUX_WARNING_RE.test(head.slice(0, 32))) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
 }
 
 function addLine(account, b64) {
@@ -571,6 +649,12 @@ function chunkBase64(b64) {
 
 function sameKeychainState(a, b) {
   return a.head === b.head && a.pieces.length === b.pieces.length && a.pieces.every((v, i) => v === b.pieces[i]);
+}
+
+/** The piece count a v2 or v3 head promises; 0 for anything else. */
+function headCount(value) {
+  const m = HEAD_V3_RE.exec(value) || HEAD_V2_RE.exec(value);
+  return m ? Number(m[1]) : 0;
 }
 
 /** The macOS Keychain operations for one account: the head item and its pieces. */
@@ -600,8 +684,7 @@ function keychain(ctx, d, file, account) {
     async snapshot() {
       const head = await get(account);
       if (!head.found) return { head: null, pieces: [] };
-      const m = HEAD_V2_RE.exec(head.value);
-      const count = m ? Number(m[1]) : 0;
+      const count = headCount(head.value);
       const pieces = [];
       if (count >= 1 && count <= MAX_PIECES) {
         for (let i = 0; i < count; i++) {
@@ -636,8 +719,8 @@ function keychain(ctx, d, file, account) {
           await this.removePieces(0, bound);
         } else {
           // Values go into command lines: only pure base64 / the v2 head are safe to splice in.
-          const okHead = HEAD_V2_RE.test(before.head) || BASE64_RE.test(before.head);
-          if (!okHead || !before.pieces.every((v) => v === null || BASE64_RE.test(v))) return false;
+          const okHead = HEAD_V3_RE.test(before.head) || HEAD_V2_RE.test(before.head) || isBase64(before.head);
+          if (!okHead || !before.pieces.every((v) => v === null || isBase64(v))) return false;
           const lines = [];
           before.pieces.forEach((v, i) => { if (v !== null) lines.push(addLine(pieceAccount(i), v)); });
           lines.push(addLine(account, before.head));
@@ -656,17 +739,17 @@ function keychain(ctx, d, file, account) {
   };
 }
 
-/** Read and verify the stored base64: head, then the pieces, then the hash. null when nothing is stored. */
+/** Read and verify the stored base64: head, then the pieces, then the count and total length. null when nothing is stored. */
 async function loadKeychainBase64(ctx, kc) {
   const head = await kc.get(kc.account);
   if (!head.found) return null;
   const value = head.value;
-  if (!value.startsWith('v2:')) {
-    // The earlier single-item format: the head's value is the whole base64.
+  if (!value.startsWith('v2:') && !value.startsWith('v3:')) {
+    // The earliest single-item format: the head's value is the whole base64.
     if (!value) throw ctx.error(UNREADABLE, 'the stored Keychain item is empty');
     return value;
   }
-  const m = HEAD_V2_RE.exec(value);
+  const m = value.startsWith('v3:') ? HEAD_V3_RE.exec(value) : HEAD_V2_RE.exec(value);
   const count = m ? Number(m[1]) : 0;
   if (!m || count < 1 || count > MAX_PIECES) {
     throw ctx.error(UNREADABLE, 'the stored Keychain item has an unsupported header');
@@ -681,8 +764,9 @@ async function loadKeychainBase64(ctx, kc) {
   }
   const joined = parts.join('');
   ctx.add(joined);
-  if (createHash('sha256').update(joined).digest('hex') !== m[2]) {
-    throw ctx.error(UNREADABLE, 'the stored credentials failed their integrity check');
+  // v3 carries the total length; v2's hash field is ignored (the count was checked above).
+  if (value.startsWith('v3:') && joined.length !== Number(m[2])) {
+    throw ctx.error(UNREADABLE, 'the stored credentials are incomplete or damaged (length mismatch)');
   }
   return joined;
 }
@@ -690,7 +774,7 @@ async function loadKeychainBase64(ctx, kc) {
 function linuxError(ctx, res, prefix) {
   const stderr = realStderr(res.stderr);
   const reason = ctx.reason(stderr) || (res.code < 0 ? 'secret-tool terminated abnormally' : `exit ${res.code}`);
-  const code = NO_SERVICE_RE.test(stderr) ? UNAVAILABLE : FAILED;
+  const code = NO_SERVICE_RE.test(stderr.slice(0, MAX_PATTERN_TEXT)) ? UNAVAILABLE : FAILED;
   return ctx.error(code, `${prefix}: ${reason}`);
 }
 
@@ -793,8 +877,7 @@ export async function deleteSecureCredentials({ configDir, deps } = {}) {
     let bound = 0;
     try {
       const head = await kc.get(account);
-      const m = head.found ? HEAD_V2_RE.exec(head.value) : null;
-      if (m) bound = Math.min(Number(m[1]), MAX_PIECES);
+      if (head.found) bound = Math.min(headCount(head.value), MAX_PIECES);
     } catch { /* the delete reports the real problem */ }
     const res = await invoke(ctx, d, loc.file, ['delete-generic-password', '-a', account, '-s', SERVICE]);
     if (res.code !== 0 && res.code !== 44) {
@@ -814,3 +897,6 @@ export async function deleteSecureCredentials({ configDir, deps } = {}) {
   if (res.code !== 0) throw linuxError(ctx, res, 'secret-tool could not delete the item');
   return true;
 }
+
+/** Internals exported for the tests only (the redaction order is a security property worth testing directly). */
+export const _internals = Object.freeze({ makeContext, MAX_PATTERN_TEXT, MAX_REDACT_INPUT });
