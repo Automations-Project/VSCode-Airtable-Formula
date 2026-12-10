@@ -3,8 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadByoCredentials, scrapeCsrf, getCredentialsPath } from '../src/byo-credentials.js';
-import { setInjectedCredentials, clearInjectedCredentials, armPushGrace } from '../src/daemon/cred-store.js';
+import { loadByoCredentials, scrapeCsrf, getCredentialsPath, resetPlaintextNoticeForTest } from '../src/byo-credentials.js';
+import {
+  setInjectedCredentials,
+  clearInjectedCredentials,
+  armPushGrace,
+  setStoredCredentials,
+  resetStoredCredentialsForTest,
+} from '../src/daemon/cred-store.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
 keepEventLoopAlive();
@@ -55,8 +61,10 @@ describe('loadByoCredentials', () => {
     for (const k of ENV_KEYS) delete process.env[k];
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'byo-'));
     process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
+    resetStoredCredentialsForTest({ read: async () => null }); // never the real secret store
   });
   afterEach(() => {
+    resetStoredCredentialsForTest();
     restoreEnv(env);
     fs.rmSync(tmpHome, { recursive: true, force: true });
   });
@@ -159,8 +167,10 @@ describe('loadByoCredentials — injected in-memory store (daemon runtime channe
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'byo-inj-'));
     process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
     clearInjectedCredentials();
+    resetStoredCredentialsForTest({ read: async () => null }); // never the real secret store
   });
   afterEach(() => {
+    resetStoredCredentialsForTest();
     restoreEnv(env);
     fs.rmSync(tmpHome, { recursive: true, force: true });
     clearInjectedCredentials();
@@ -212,7 +222,7 @@ describe('loadByoCredentials — injected in-memory store (daemon runtime channe
 
 describe('loadByoCredentials — fresh daemon waits for the editor push', () => {
   const SENTENCE =
-    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
   let env, tmpHome;
   beforeEach(() => {
     env = snapshotEnv();
@@ -220,8 +230,10 @@ describe('loadByoCredentials — fresh daemon waits for the editor push', () => 
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'byo-grace-'));
     process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
     clearInjectedCredentials();
+    resetStoredCredentialsForTest({ read: async () => null }); // never the real secret store
   });
   afterEach(() => {
+    resetStoredCredentialsForTest();
     restoreEnv(env);
     fs.rmSync(tmpHome, { recursive: true, force: true });
     clearInjectedCredentials();
@@ -251,5 +263,242 @@ describe('loadByoCredentials — fresh daemon waits for the editor push', () => 
     const t0 = Date.now();
     await assert.rejects(() => loadByoCredentials(), /BYO_CREDENTIALS_MISSING/);
     assert.ok(Date.now() - t0 < 250);
+  });
+});
+
+// ── The operating system's secret store as a source (task D) ───────────────────
+
+describe('loadByoCredentials — the secure-store slot', () => {
+  const HINT =
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
+  const MISSING =
+    'BYO_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=byo requires a session cookie, but none was found. ' +
+    'Save it once with `npx airtable-user-mcp credentials set --mode byo` (kept in the operating system\'s secret store), ' +
+    'or turn on "Keep credentials for the daemon" in the Airtable Formula extension\'s settings, ' +
+    'or set AIRTABLE_COOKIE to a raw Cookie header string in this process\'s environment.' +
+    HINT;
+  const STORED = { authMode: 'byo', cookie: 'brw=stored; sess=stored', csrf: 'STORED-CSRF' };
+  const noFetch = async () => { throw new Error('should not fetch'); };
+  let env, tmpHome, reads, stderrLines, realWrite;
+
+  const countingReader = (impl) => async () => { reads.push(1); return impl(); };
+
+  beforeEach(() => {
+    env = snapshotEnv();
+    for (const k of ENV_KEYS) delete process.env[k];
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'byo-store-'));
+    process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
+    clearInjectedCredentials();
+    reads = [];
+    resetStoredCredentialsForTest({ read: countingReader(async () => null) });
+    resetPlaintextNoticeForTest();
+    stderrLines = [];
+    realWrite = process.stderr.write;
+    process.stderr.write = (chunk) => { stderrLines.push(String(chunk)); return true; };
+  });
+  afterEach(() => {
+    process.stderr.write = realWrite;
+    restoreEnv(env);
+    clearInjectedCredentials();
+    resetStoredCredentialsForTest();
+    resetPlaintextNoticeForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  describe('order: injected > env > stored slot > credentials.json', () => {
+    it('stored slot beats credentials.json', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file', csrf: 'FILE-CSRF' }));
+      setStoredCredentials(STORED);
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, STORED.cookie);
+      assert.equal(creds.csrfToken, STORED.csrf);
+    });
+
+    it('env beats the stored slot', async () => {
+      process.env.AIRTABLE_COOKIE = 'brw=env';
+      process.env.AIRTABLE_CSRF = 'ENV-CSRF';
+      setStoredCredentials(STORED);
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, 'brw=env');
+      assert.equal(creds.csrfToken, 'ENV-CSRF');
+    });
+
+    it('the injected slot beats env and the stored slot', async () => {
+      process.env.AIRTABLE_COOKIE = 'brw=env';
+      setStoredCredentials(STORED);
+      setInjectedCredentials({ authMode: 'byo', cookie: 'brw=injected', csrf: 'INJ-CSRF' });
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, 'brw=injected');
+      assert.equal(creds.csrfToken, 'INJ-CSRF');
+    });
+
+    it('sources are not merged: a stored cookie without csrf scrapes, it does not borrow the file csrf', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file', csrf: 'FILE-CSRF' }));
+      setStoredCredentials({ authMode: 'byo', cookie: 'brw=stored-no-csrf' });
+      const creds = await loadByoCredentials({ fetchImpl: async () => ({ text: async () => HTML_WITH_CSRF }) });
+      assert.equal(creds.cookieHeader, 'brw=stored-no-csrf');
+      assert.equal(creds.csrfToken, 'SCRAPED-CSRF-42');
+    });
+
+    it('a stored direct-login set (no cookie) is ignored by byo and falls through to the file', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file', csrf: 'FILE-CSRF' }));
+      setStoredCredentials({ authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password' });
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, 'brw=file');
+    });
+  });
+
+  describe('the asynchronous entry point', () => {
+    it('a cold process with the cookie only in the secure store: ONE read, and no wait for the push grace', async () => {
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      armPushGrace(5000);
+      const t0 = Date.now();
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms: it waited for the grace window`);
+      assert.equal(creds.cookieHeader, STORED.cookie);
+      assert.equal(reads.length, 1);
+      await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(reads.length, 1);
+    });
+
+    it('the first resolution succeeding reads nothing and waits for nothing', async () => {
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      armPushGrace(5000);
+      process.env.AIRTABLE_COOKIE = 'brw=env';
+      process.env.AIRTABLE_CSRF = 'ENV-CSRF';
+      const t0 = Date.now();
+      await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(reads.length, 0);
+      assert.ok(Date.now() - t0 < 250);
+    });
+
+    it('an empty secure store falls through to the push grace, which still works', async () => {
+      armPushGrace(5000);
+      setTimeout(() => setInjectedCredentials({ authMode: 'byo', cookie: 'brw=pushed', csrf: 'PUSHED-CSRF' }), 50);
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, 'brw=pushed');
+      assert.equal(reads.length, 1);
+    });
+
+    it('a malformed credentials.json does not stop the secure store from being read first', async () => {
+      fs.writeFileSync(getCredentialsPath(), '{not json');
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, STORED.cookie);
+      assert.equal(reads.length, 1);
+    });
+
+    it('a malformed credentials.json with nothing stored still throws its own error, without waiting for the grace', async () => {
+      fs.writeFileSync(getCredentialsPath(), '{not json');
+      armPushGrace(5000);
+      const t0 = Date.now();
+      await assert.rejects(() => loadByoCredentials(), /BYO credentials file .* is not valid JSON/);
+      assert.ok(Date.now() - t0 < 1000);
+    });
+  });
+
+  describe('phases: environment first, then the secret store, then the plaintext file', () => {
+    it('cold process with BOTH a plaintext file and a stored cookie: the stored one wins and no file notice is printed', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file', csrf: 'FILE-CSRF' }));
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, STORED.cookie);
+      assert.equal(reads.length, 1);
+      assert.deepEqual(stderrLines, []);
+    });
+
+    it('cold process with only the file: one store read (nothing), then the file, with the notice', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file', csrf: 'FILE-CSRF' }));
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, 'brw=file');
+      assert.equal(reads.length, 1);
+      assert.equal(stderrLines.length, 1);
+      assert.match(stderrLines[0], /plaintext file .*credentials\.json/);
+    });
+
+    it('a cookie from the environment: zero store reads, file not read', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file', csrf: 'FILE-CSRF' }));
+      process.env.AIRTABLE_COOKIE = 'brw=env';
+      process.env.AIRTABLE_CSRF = 'ENV-CSRF';
+      armPushGrace(5000);
+      const t0 = Date.now();
+      await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(reads.length, 0);
+      assert.deepEqual(stderrLines, []);
+      assert.ok(Date.now() - t0 < 250);
+    });
+
+    it('nothing anywhere: the store is read once, the grace is waited out once, then MISSING', async () => {
+      armPushGrace(150);
+      const t0 = Date.now();
+      await assert.rejects(() => loadByoCredentials(), (err) => err.message === MISSING);
+      assert.equal(reads.length, 1);
+      assert.ok(Date.now() - t0 >= 120);
+    });
+
+    it('a process that found nothing notices a cookie saved later, after the re-read interval, without a restart', async () => {
+      let t = 5_000_000;
+      let answer = null;
+      resetStoredCredentialsForTest({ read: countingReader(async () => answer), now: () => t });
+      await assert.rejects(() => loadByoCredentials(), /BYO_CREDENTIALS_MISSING/);
+      answer = STORED;
+      await assert.rejects(() => loadByoCredentials(), /BYO_CREDENTIALS_MISSING/);
+      assert.equal(reads.length, 1);
+      t += 30_000;
+      const creds = await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(creds.cookieHeader, STORED.cookie);
+      assert.equal(reads.length, 2);
+    });
+  });
+
+  describe('messages', () => {
+    it('BYO_CREDENTIALS_MISSING is exactly the new text, followed by the daemon hint', async () => {
+      await assert.rejects(() => loadByoCredentials(), (err) => err.message === MISSING);
+    });
+
+    it('the secure store holds credentials that cannot be decrypted -> the extra clause names the reason', async () => {
+      resetStoredCredentialsForTest({ read: async () => { throw Object.assign(new Error('the stored credentials cannot be decrypted\nsecond line'), { code: 'SECURE_STORE_UNREADABLE' }); } });
+      await assert.rejects(
+        () => loadByoCredentials(),
+        (err) => err.message === MISSING + " The operating system's secret store holds saved credentials that could not be decrypted (the stored credentials cannot be decrypted); save them again.",
+      );
+    });
+
+    it('an unavailable or failed secure store adds no clause', async () => {
+      resetStoredCredentialsForTest({ read: async () => { throw Object.assign(new Error('secret-tool is not installed'), { code: 'SECURE_STORE_UNAVAILABLE' }); } });
+      await assert.rejects(() => loadByoCredentials(), (err) => err.message === MISSING);
+    });
+
+    it('a credentials.json that parses but holds no cookie adds no clause', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ csrf: 'ONLY-CSRF' }));
+      await assert.rejects(() => loadByoCredentials(), (err) => err.message === MISSING);
+    });
+
+    it('the message never names credentials.json as the place to put a cookie', async () => {
+      await assert.rejects(() => loadByoCredentials(), (err) => !/credentials\.json/.test(err.message));
+    });
+  });
+
+  describe('the plaintext credentials.json', () => {
+    it('is still read, and says so on stderr exactly once per process, without a credential value', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=plaintext-cookie', csrf: 'PLAINTEXT-CSRF' }));
+      const file = getCredentialsPath();
+      const first = await loadByoCredentials({ fetchImpl: noFetch });
+      await loadByoCredentials({ fetchImpl: noFetch });
+      await loadByoCredentials({ fetchImpl: noFetch });
+      assert.equal(first.cookieHeader, 'brw=plaintext-cookie');
+      assert.deepEqual(stderrLines, [
+        `[airtable-mcp] credentials were read from the plaintext file ${file}. Move them to the operating system's secret store with \`npx airtable-user-mcp credentials set\` and delete the file.\n`,
+      ]);
+      const all = stderrLines.join('');
+      assert.ok(!all.includes('plaintext-cookie') && !all.includes('PLAINTEXT-CSRF'));
+    });
+
+    it('stays silent when the cookie comes from anywhere else', async () => {
+      fs.writeFileSync(getCredentialsPath(), JSON.stringify({ cookie: 'brw=file' }));
+      setStoredCredentials(STORED);
+      await loadByoCredentials({ fetchImpl: noFetch });
+      assert.deepEqual(stderrLines, []);
+    });
   });
 });

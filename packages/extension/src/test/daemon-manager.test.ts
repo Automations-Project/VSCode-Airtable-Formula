@@ -15,8 +15,11 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...actual, execFileSync: execFileSyncMock };
 });
 
+const { showWarningMessage } = vi.hoisted(() => ({ showWarningMessage: vi.fn() }));
+
 // Mock vscode before importing modules that depend on it
 vi.mock('vscode', () => ({
+  window: { showWarningMessage },
   EventEmitter: vi.fn(function () { return { event: vi.fn(), fire: vi.fn(), dispose: vi.fn() }; }),
   Disposable: vi.fn(),
   McpHttpServerDefinition: undefined,
@@ -31,7 +34,7 @@ vi.mock('vscode', () => ({
 
 // RED state — DaemonManager import will fail (module not yet created in 05-06-PLAN.md)
 // and createHttpDefinition is not yet exported from registration.ts (05-07-PLAN.md).
-import { DaemonManager, describeDaemonConfigMismatch } from '../mcp/daemon-manager.js';
+import { DaemonManager, DAEMON_TOO_OLD_FOR_STORE, describeDaemonConfigMismatch, isDaemonOlder } from '../mcp/daemon-manager.js';
 import { createHttpDefinition } from '../mcp/registration.js';
 
 // Test scaffolds for EXT-01 (HTTP definition duck-type) and EXT-03 (buildDaemonEnv)
@@ -1557,15 +1560,16 @@ describe('DaemonManager stop sentinel', () => {
  * ephemeral ports and no wall-clock aborts (the product gives each request 2-3 s): a loaded machine
  * cannot turn "the request reached the daemon" into "the request timed out and the stop was reclaimed".
  */
-type FakeDaemonRequest = { method: string; path: string; authorization: string | undefined };
+type FakeDaemonRequest = { method: string; path: string; authorization: string | undefined; body: string | undefined };
 type FakeDaemonReply = { status: number; body?: string; contentType?: string };
 function stubDaemonFetch(handler: (req: FakeDaemonRequest) => FakeDaemonReply) {
   const calls: FakeDaemonRequest[] = [];
-  vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { method?: string; headers?: Record<string, string> }) => {
+  vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
     const req: FakeDaemonRequest = {
       method: init?.method ?? 'GET',
       path: new URL(String(input)).pathname,
       authorization: init?.headers?.Authorization,
+      body: init?.body,
     };
     calls.push(req);
     const reply = handler(req);
@@ -1784,6 +1788,171 @@ describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
   });
 });
 
+describe('isDaemonOlder', () => {
+  it.each([
+    ['2.5.1', '2.6.0', true],
+    ['2.2.3', '2.6.0', true], // a daemon from extension <= 2.2.3 reported the EXTENSION's version
+    ['2.6.0', '2.6.0', false],
+    ['2.7.0', '2.6.0', false],
+    ['2.6.0-beta.1', '2.6.0', false], // same triple: the suffix is ignored
+    ['2.6.0', '2.6.0+build.5', false],
+    ['2.5.9-rc.1', '2.6.0+build.5', true],
+    ['2.10.0', '2.9.0', false], // numeric, not string, comparison
+    ['2.9.0', '2.10.0', true],
+    ['1.99.99', '2.0.0', true],
+    ['unknown', '2.6.0', false],
+    [undefined, '2.6.0', false],
+    ['', '2.6.0', false],
+    ['2.6', '2.6.0', false],
+    ['2.5.1', 'unknown', false],
+    ['2.5.1', undefined, false],
+    ['2.5.1', '', false],
+    ['2.5.1', '2.6', false],
+    [260, '2.6.0', false],
+    [null, null, false],
+  ])('isDaemonOlder(%j, %j) -> %s', (daemon, bundled, expected) => {
+    expect(isDaemonOlder(daemon, bundled)).toBe(expected);
+  });
+});
+
+describe('DaemonManager.takeStaleDaemonRestart', () => {
+  let dm: InstanceType<typeof DaemonManager>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-10T10:00:00Z'));
+    // no lockfile is ever read: the method only looks at the health it is handed
+    dm = new DaemonManager(path.join(os.tmpdir(), 'test-daemon-stale-never-created'), '/tmp/test-ext-path');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is due once for an older daemon and returns that daemon\'s version', () => {
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u1', version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+  });
+
+  it('is not due again within 10 minutes, even for a different daemon uuid, and is due after the window', () => {
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u1', version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+    vi.advanceTimersByTime(10 * 60_000 - 1);
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u2', version: '2.5.1' }, '2.6.0')).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u2', version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+  });
+
+  it('is never due for an equal or newer daemon, and does not start the window for them', () => {
+    expect(dm.takeStaleDaemonRestart({ version: '2.6.0' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: '2.7.0' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: '2.6.0-beta.1' }, '2.6.0')).toBeNull();
+    // none of the above counted as a restart, so a genuinely older daemon is still due right away
+    expect(dm.takeStaleDaemonRestart({ version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+  });
+
+  it('is never due when the health has no usable version, or the bundled version is unknown', () => {
+    expect(dm.takeStaleDaemonRestart({ uuid: 'u1' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: 'unknown' }, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart(null, '2.6.0')).toBeNull();
+    expect(dm.takeStaleDaemonRestart({ version: '2.5.1' }, 'unknown')).toBeNull();
+  });
+
+  it('the loop guard: once the restarted daemon reports the bundled version nothing is due', () => {
+    expect(dm.takeStaleDaemonRestart({ version: '2.5.1' }, '2.6.0')).toBe('2.5.1');
+    // the lockfile watch fires again when the new daemon writes its lockfile
+    expect(dm.takeStaleDaemonRestart({ version: '2.6.0' }, '2.6.0')).toBeNull();
+  });
+});
+
+describe('DaemonManager.takeStaleDaemonAction: only the editor\'s own kind of daemon is restarted on its own', () => {
+  // A daemon started by a standalone client (Claude Desktop, Cursor via npx) runs under THAT client's
+  // environment. Replacing it from the editor would silently drop that client's configuration, so an
+  // older daemon is restarted automatically only when it is evidently ours; otherwise the user is told.
+  const configDir = path.join(os.tmpdir(), 'test-daemon-stale-action-never-created');
+  const editor = { authMode: 'byo', httpClient: 'fetch' };
+  const ours = { uuid: 'u1', version: '2.5.1', authMode: 'byo', httpClient: 'fetch', configDir };
+  let dm: InstanceType<typeof DaemonManager>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-10T10:00:00Z'));
+    dm = new DaemonManager(configDir, '/tmp/test-ext-path');
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('same authMode, httpClient and configDir: restart, reporting the daemon\'s own version', () => {
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)).toEqual({ action: 'restart', daemonVersion: '2.5.1' });
+  });
+
+  it('a trailing separator on the configDir is the same directory', () => {
+    expect(dm.takeStaleDaemonAction({ ...ours, configDir: configDir + path.sep }, '2.6.0', editor))
+      .toEqual({ action: 'restart', daemonVersion: '2.5.1' });
+  });
+
+  it.each([
+    ['authMode differs', { authMode: 'direct-login' }],
+    ['httpClient differs', { httpClient: 'impit' }],
+    ['configDir differs', { configDir: path.join(os.tmpdir(), 'somebody-elses-dir') }],
+    ['authMode unknown', { authMode: undefined }],
+    ['httpClient unknown', { httpClient: undefined }],
+    ['configDir unknown', { configDir: undefined }],
+    ['configDir null', { configDir: null }],
+  ])('%s: warn, no restart', (_name, change) => {
+    expect(dm.takeStaleDaemonAction({ ...ours, ...change }, '2.6.0', editor))
+      .toEqual({ action: 'warn', daemonVersion: '2.5.1' });
+  });
+
+  it('warns once per daemon uuid, then stays quiet (and says it handled it), and warns again for a new daemon', () => {
+    const foreign = { ...ours, authMode: 'direct-login' };
+    expect(dm.takeStaleDaemonAction(foreign, '2.6.0', editor)?.action).toBe('warn');
+    expect(dm.takeStaleDaemonAction(foreign, '2.6.0', editor)).toEqual({ action: 'quiet', daemonVersion: '2.5.1' });
+    expect(dm.takeStaleDaemonAction({ ...foreign, uuid: 'u2' }, '2.6.0', editor)?.action).toBe('warn');
+  });
+
+  it('a foreign daemon never uses up the restart window of the editor\'s own', () => {
+    dm.takeStaleDaemonAction({ ...ours, authMode: 'direct-login' }, '2.6.0', editor);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+  });
+
+  it('an own daemon keeps the 10-minute restart window', () => {
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+    vi.advanceTimersByTime(10 * 60_000 - 1);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+  });
+
+  it('is never due for an equal or newer daemon, or when a version is unknown, whoever started it', () => {
+    for (const health of [{ ...ours, version: '2.6.0' }, { ...ours, version: '2.7.0' }, { ...ours, authMode: 'x', version: '2.6.0' }, { uuid: 'u1' }, null]) {
+      expect(dm.takeStaleDaemonAction(health, '2.6.0', editor)).toBeNull();
+    }
+    expect(dm.takeStaleDaemonAction(ours, 'unknown', editor)).toBeNull();
+  });
+
+  it('giving up (a restart that left the daemon old) stops automatic attempts for the whole session, not for 10 minutes', () => {
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+    dm.giveUpStaleRestart('u1');
+    vi.advanceTimersByTime(24 * 60 * 60_000);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)).toBeNull();
+    expect(dm.takeStaleDaemonAction({ ...ours, uuid: 'u7' }, '2.6.0', editor)).toBeNull();
+  });
+
+  it('staleRestartPending: an older daemon is covered by the update path until a restart has been given up on', () => {
+    expect(dm.staleRestartPending(ours, '2.6.0')).toBe(true);
+    expect(dm.staleRestartPending({ ...ours, authMode: 'direct-login' }, '2.6.0')).toBe(true);   // the "restart it" warning covers it
+    expect(dm.staleRestartPending({ ...ours, version: '2.6.0' }, '2.6.0')).toBe(false);
+    expect(dm.staleRestartPending({ uuid: 'u1' }, '2.6.0')).toBe(false);
+    expect(dm.staleRestartPending(null, '2.6.0')).toBe(false);
+    dm.giveUpStaleRestart('u1');
+    expect(dm.staleRestartPending(ours, '2.6.0')).toBe(false);
+  });
+
+  it('giving up marks that daemon as already warned about; a different foreign daemon still warns', () => {
+    dm.giveUpStaleRestart('u1');
+    expect(dm.takeStaleDaemonAction({ ...ours, authMode: 'direct-login' }, '2.6.0', editor)?.action).toBe('quiet');
+    expect(dm.takeStaleDaemonAction({ ...ours, uuid: 'u2', authMode: 'direct-login' }, '2.6.0', editor)?.action).toBe('warn');
+  });
+});
+
 describe('DaemonManager.restartDaemon', () => {
   let tmpDir: string;
   let dm: InstanceType<typeof DaemonManager>;
@@ -1986,5 +2155,240 @@ describe('createHttpDefinition', () => {
     );
 
     delete (vscodeModule as unknown as Record<string, unknown>).McpHttpServerDefinition;
+  });
+});
+
+describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS secret store', () => {
+  // The extension asks the daemon to keep a copy only when the user opted in (persist:true), to delete it
+  // when they opted out (persist:false), and says nothing at all otherwise (no `persist` key: the store is
+  // left exactly as it is, so a copy saved with the server's own CLI is never deleted by the extension).
+  let tmpDir: string;
+  let dm: InstanceType<typeof DaemonManager>;
+  let calls: FakeDaemonRequest[];
+  const cookie = { authMode: 'byo' as const, cookie: 'COOKIE-VALUE' };
+  const bodies = () => calls.filter(c => c.path === '/daemon/auth-credentials').map(c => JSON.parse(c.body ?? '{}'));
+  const daemonReplies = (reply: Record<string, unknown>) => {
+    calls = stubDaemonFetch(() => ({ status: 200, body: JSON.stringify(reply) }));
+  };
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-persist-'));
+    fs.writeFileSync(path.join(tmpDir, 'daemon.lock'), JSON.stringify({
+      pid: process.pid, uuid: 'uuid-1', port: 4321, port_lsp: null, bearerToken: 'test-token',
+      version: '0.0.0', startedAt: new Date().toISOString(), tunnelUrl: null,
+    }));
+    dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    showWarningMessage.mockReset();
+    calls = [];
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('sends persist:true when asked to, and the secret only in the body of the authenticated request', async () => {
+    daemonReplies({ ok: true, persisted: true, store: 'dpapi' });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(bodies()).toEqual([{ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true }]);
+    expect(calls[0].authorization).toBe('Bearer test-token');
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('sends NO persist key at all when not asked (what every older extension sends)', async () => {
+    daemonReplies({ ok: true });
+    expect(await dm.pushAuthCredentials(cookie)).toBe(true);
+    expect(bodies()).toHaveLength(1);
+    expect('persist' in bodies()[0]).toBe(false);
+  });
+
+  it('sends persist:false when asked to delete the stored copy', async () => {
+    daemonReplies({ ok: true, persisted: false, storeCleared: true });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: false })).toBe(true);
+    expect(bodies()[0].persist).toBe(false);
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('warns once per session when the daemon could not save the copy, naming the reason; the push still counts as delivered', async () => {
+    daemonReplies({ ok: true, persisted: false, persistError: 'STORE_UNAVAILABLE: no secret service' });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(showWarningMessage).toHaveBeenCalledTimes(1);
+    expect(showWarningMessage).toHaveBeenCalledWith(
+      "Could not save your Airtable credentials to the operating system's secret store (STORE_UNAVAILABLE: no secret service). They were still delivered to the running daemon.",
+    );
+  });
+
+  it('a new DaemonManager (a new extension-host session) may warn again', async () => {
+    daemonReplies({ ok: true, persisted: false, persistError: 'X: y' });
+    await dm.pushAuthCredentials({ ...cookie, persist: true });
+    await new DaemonManager(tmpDir, '/tmp/test-ext-path').pushAuthCredentials({ ...cookie, persist: true });
+    expect(showWarningMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('an older daemon (reply {ok:true}, no persisted field) is silent even when persist was asked for', async () => {
+    daemonReplies({ ok: true });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('never warns about the store on a push that did not ask for persistence', async () => {
+    daemonReplies({ ok: true, persisted: false, persistError: 'X: y' });
+    await dm.pushAuthCredentials(cookie);
+    await dm.pushAuthCredentials({ ...cookie, persist: false });
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  describe('userInitiated: only a person saving credentials may lift the server\'s login-attempt limit', () => {
+    beforeEach(() => daemonReplies({ ok: true }));
+
+    it('is sent as true when the option says a person did it', async () => {
+      await dm.pushAuthCredentials(cookie, { userInitiated: true });
+      expect(bodies()).toEqual([{ authMode: 'byo', cookie: 'COOKIE-VALUE', userInitiated: true }]);
+    });
+
+    it('is never sent by default, with an empty option object, or with false (a new caller cannot enable it by accident)', async () => {
+      await dm.pushAuthCredentials(cookie);
+      await dm.pushAuthCredentials(cookie, {});
+      await dm.pushAuthCredentials(cookie, { userInitiated: false });
+      expect(bodies()).toHaveLength(3);
+      for (const body of bodies()) expect('userInitiated' in body).toBe(false);
+    });
+
+    it.each([
+      [true, { persist: true }],
+      [true, { persist: false }],
+      [true, {}],
+      [false, { persist: true }],
+      [false, { persist: false }],
+      [false, {}],
+    ] as const)('userInitiated=%s combines with %j without changing it', async (userInitiated, persistPart) => {
+      await dm.pushAuthCredentials({ ...cookie, ...persistPart }, { userInitiated });
+      const body = bodies()[0];
+      expect(body.userInitiated).toBe(userInitiated ? true : undefined);
+      expect(body.persist).toBe('persist' in persistPart ? persistPart.persist : undefined);
+      expect('persist' in body).toBe('persist' in persistPart);
+    });
+  });
+
+  describe('pushAuthCredentialsDetailed: whether the stored copy really went away', () => {
+    it('persist:false with a persistError says the stored copy may still be there (the push itself still counts as delivered)', async () => {
+      daemonReplies({ ok: true, persisted: false, persistError: 'STORE_DELETE_FAILED: access denied' });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false }))
+        .toEqual({ delivered: true, storeError: 'STORE_DELETE_FAILED: access denied' });
+      expect(showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('storeCleared:false just means nothing was stored: no error', async () => {
+      daemonReplies({ ok: true, persisted: false, storeCleared: false });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: true });
+    });
+
+    it.each([true, false])('a daemon that predates the feature (plain {ok:true}) after persist:%s says it cannot manage its stored copy', async (persist) => {
+      daemonReplies({ ok: true });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist }))
+        .toEqual({ delivered: true, storeError: DAEMON_TOO_OLD_FOR_STORE });
+      expect(DAEMON_TOO_OLD_FOR_STORE).toBe('daemon too old to manage its stored copy');
+      expect(showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('a push that carried no persist asks nothing of the store, so a plain {ok:true} is just delivered', async () => {
+      daemonReplies({ ok: true });
+      expect(await dm.pushAuthCredentialsDetailed(cookie)).toEqual({ delivered: true });
+    });
+
+    it('a daemon that answers persisted:true is fine for persist:true', async () => {
+      daemonReplies({ ok: true, persisted: true, store: 'dpapi' });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: true })).toEqual({ delivered: true });
+    });
+
+    it('persist:true with a persistError keeps its one-time warning and is not reported as a cleanup failure', async () => {
+      daemonReplies({ ok: true, persisted: false, persistError: 'X: y' });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: true })).toEqual({ delivered: true });
+      expect(showWarningMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('a rejected push is not delivered', async () => {
+      calls = stubDaemonFetch(() => ({ status: 401, body: '{"error":"Unauthorized"}' }));
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: false });
+    });
+  });
+
+  describe('how long a push may take', () => {
+    // A push that asks the daemon to use the OS secret store can legitimately take longer (an OS tool
+    // start, a keyring unlock: the daemon allows itself 15 s); giving up at 5 s reported "the running
+    // daemon could not be updated" although it had been.
+    const timersUsedBy = async (payload: Parameters<typeof dm.pushAuthCredentials>[0]) => {
+      daemonReplies({ ok: true, persisted: true });
+      const spy = vi.spyOn(globalThis, 'setTimeout');
+      try {
+        await dm.pushAuthCredentials(payload);
+        return spy.mock.calls.map(c => c[1]).filter((ms): ms is number => typeof ms === 'number');
+      } finally { spy.mockRestore(); }
+    };
+
+    it.each([true, false])('persist:%s waits up to 20 s', async (persist) => {
+      const delays = await timersUsedBy({ ...cookie, persist });
+      expect(delays).toContain(20_000);
+      expect(delays).not.toContain(5_000);
+    });
+
+    it('a push without persist keeps the 5 s limit', async () => {
+      const delays = await timersUsedBy(cookie);
+      expect(delays).toContain(5_000);
+      expect(delays).not.toContain(20_000);
+    });
+  });
+
+  describe('a push is a complete set or no push at all', () => {
+    // The daemon answers 400 to a non-clear push that lacks what its mode needs, as non-blank strings
+    // (direct-login: email AND password; byo: cookie). The extension never sends such a push.
+    const authCalls = () => calls.filter(c => c.path === '/daemon/auth-credentials');
+
+    it.each([
+      ['direct-login with only an email', { authMode: 'direct-login' as const, email: 'a@b.test' }],
+      ['direct-login with only a password', { authMode: 'direct-login' as const, password: 'PW' }],
+      ['direct-login with a blank email', { authMode: 'direct-login' as const, email: '  ', password: 'PW' }],
+      ['direct-login with a blank password', { authMode: 'direct-login' as const, email: 'a@b.test', password: ' ' }],
+      ['byo with no cookie', { authMode: 'byo' as const }],
+      ['byo with a blank cookie', { authMode: 'byo' as const, cookie: '   ' }],
+      ['byo carrying direct-login fields instead of a cookie', { authMode: 'byo' as const, email: 'a@b.test', password: 'PW' }],
+      ['direct-login carrying a cookie instead of email and password', { authMode: 'direct-login' as const, cookie: 'COOKIE-VALUE' }],
+    ])('%s: nothing is sent', async (_name, payload) => {
+      daemonReplies({ ok: true });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(await dm.pushAuthCredentialsDetailed({ ...payload, persist: true })).toEqual({ delivered: false });
+        expect(await dm.pushAuthCredentials(payload)).toBe(false);
+        expect(authCalls()).toHaveLength(0);
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/COOKIE-VALUE|a@b\.test|PW/);
+      } finally { warn.mockRestore(); }
+    });
+
+    it('a complete direct-login set, with or without a TOTP secret, and a complete cookie are sent', async () => {
+      daemonReplies({ ok: true });
+      expect(await dm.pushAuthCredentials({ authMode: 'direct-login', email: 'a@b.test', password: 'PW' })).toBe(true);
+      expect(await dm.pushAuthCredentials({ authMode: 'direct-login', email: 'a@b.test', password: 'PW', totpSecret: 'T' })).toBe(true);
+      expect(await dm.pushAuthCredentials(cookie)).toBe(true);
+      expect(authCalls()).toHaveLength(3);
+    });
+
+    it('a 400 reply is one ordinary failed push: no retry, no notification, no secret or reply body in the log', async () => {
+      calls = stubDaemonFetch(() => ({ status: 400, body: JSON.stringify({ error: 'byo credentials need cookie COOKIE-VALUE' }) }));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(await dm.pushAuthCredentials({ ...cookie, persist: true }, { userInitiated: true })).toBe(false);
+        expect(authCalls()).toHaveLength(1);
+        expect(showWarningMessage).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toContain('HTTP 400');
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('COOKIE-VALUE');
+      } finally { warn.mockRestore(); }
+    });
+  });
+
+  it('a rejected push is still false, with no store warning', async () => {
+    calls = stubDaemonFetch(() => ({ status: 401, body: '{"error":"Unauthorized"}' }));
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(false);
+    expect(showWarningMessage).not.toHaveBeenCalled();
   });
 });

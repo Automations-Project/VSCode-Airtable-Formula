@@ -126,13 +126,13 @@ This is a coverage map, not a "pick one" decision — the two servers are comple
 | **Form metadata (description, redirect, attribution, branding)** | ❌ | ✅ |
 | **Extension / block management (install, enable, rename, duplicate, remove)** | ❌ | ✅ |
 | **Create dashboard pages** | ❌ | ✅ |
-| **Daemon self-diagnosis (session dead? browser busy? daemon gone?)** | ❌ | ✅ `manage_daemon` `action=status`, plus start / restart / stop / tunnel / token rotation |
+| **Daemon self-diagnosis (session dead? browser busy? daemon gone?)** | ❌ | ✅ `manage_daemon` `action=status`, `action=doctor` (a verdict and a fix per check), plus start / restart / stop / tunnel / token rotation |
 | **Tool profiles & per-tool toggles** | ❌ | ✅ read-only (11) / safe-write (55) / full (73) / custom |
 | **Destructive-action safety guards** | Relies on token scopes | ✅ `expectedName` match, dependency summary, `force` flag |
 | **Batch record create limit** | 10 / request | Uses the same Airtable limit; no added restriction |
 | **One-click install for 23 AI clients (Cursor, Windsurf, Claude Desktop, Claude Code, Cline, Amp, Codex, Gemini CLI and more)** | Manual JSON edit per IDE | ✅ One click via the companion extension |
 | **Formula editor with IntelliSense** | ❌ | ✅ (VS Code extension) |
-| **Credentials storage** | You manage the PAT | OS keychain, auto-refresh |
+| **Credentials storage** | You manage the PAT | OS keychain, auto-refresh; optionally also the OS secret store for the daemon (off by default) |
 | **Plan requirement** | Airtable plan with API access + token scopes | Any plan you can log into |
 | **Price** | Free | Free, MIT |
 
@@ -144,8 +144,10 @@ This is a coverage map, not a "pick one" decision — the two servers are comple
 
 ```bash
 npx -y airtable-user-mcp login          # one-time browser login
-claude mcp add airtable --scope user -- npx -y airtable-user-mcp   # Claude Code
+claude mcp add airtable --scope user -- npx -y airtable-user-mcp@latest   # Claude Code
 ```
+
+Without a version, `npx` accepts any copy of the package it already has, so it keeps running the one it downloaded the first time and never receives an update. The examples here therefore use `@latest`, which makes `npx` ask the registry for the newest release each time the client starts the server (the client needs network access at that moment). To pin a release instead, write an exact version (`airtable-user-mcp@<version>`). A global install is updated with `npm i -g airtable-user-mcp@latest`. The one-off commands in this document (`npx airtable-user-mcp login`, `credentials set`, `daemon stop`, …) take `@latest` the same way.
 
 `airtable-user-mcp` is additive. Register the official Airtable MCP following [Airtable's setup guide](https://support.airtable.com/docs/using-the-airtable-mcp-server), then add this one alongside it in the same `mcpServers` block:
 
@@ -154,7 +156,7 @@ claude mcp add airtable --scope user -- npx -y airtable-user-mcp   # Claude Code
   "mcpServers": {
     "airtable-user-mcp": {
       "command": "npx",
-      "args": ["-y", "airtable-user-mcp"]
+      "args": ["-y", "airtable-user-mcp@latest"]
     }
   }
 }
@@ -173,8 +175,8 @@ This monorepo ships **three products** from one source tree:
 | | Product | Install |
 |:-:|:--------|:--------|
 | <img src="https://raw.githubusercontent.com/Automations-Project/VSCode-Airtable-Formula/main/packages/extension/images/icon.png" width="24" /> | **Airtable Formulas, Scripts, Automation, MCP & LSP** — VS Code extension | [Marketplace](https://marketplace.visualstudio.com/items?itemName=Nskha.airtable-formula) |
-| <img src="https://raw.githubusercontent.com/Automations-Project/VSCode-Airtable-Formula/main/packages/mcp-server/assets/icon.png" width="24" /> | **airtable-user-mcp** — Standalone MCP server | `npx airtable-user-mcp` |
-| <img src="https://raw.githubusercontent.com/Automations-Project/VSCode-Airtable-Formula/main/packages/mcp-server/assets/icon.png" width="24" /> | **airtable-user-lsp** — Airtable language server | `npx airtable-user-lsp` |
+| <img src="https://raw.githubusercontent.com/Automations-Project/VSCode-Airtable-Formula/main/packages/mcp-server/assets/icon.png" width="24" /> | **airtable-user-mcp** — Standalone MCP server | `npx airtable-user-mcp@latest` |
+| <img src="https://raw.githubusercontent.com/Automations-Project/VSCode-Airtable-Formula/main/packages/mcp-server/assets/icon.png" width="24" /> | **airtable-user-lsp** — Airtable language server | `npx airtable-user-lsp@latest` |
 
 </div>
 
@@ -212,7 +214,7 @@ Manage Airtable bases with capabilities **not available through the official RES
 | **Extension Management** | 7 | Create, install, enable/disable, rename, duplicate, remove extensions |
 | **Tool Management** | 1 | List profiles, switch profile, toggle tools/categories (meta-tool, always enabled — not part of any profile) |
 | **Base Sync** | 1 | `sync_base` — copy a base's schema, views, and records to another base. `mode=plan`/`diff`/`status` are read-only; `mode=apply` mutates the destination and, with `policy=mirror` plus the confirmation flags, can delete tables, fields, views, sections and records; `mode=reconcile` updates local mapping state. Drift-guarded and resumable via journal. |
-| **Daemon Control** | 1 | `manage_daemon` — `action=status` is read-only self-diagnosis: daemon liveness, transport, uptime, tunnel URL, and the live session state (dead session, last breaker trip with Airtable's own response body, browser busy queue) that tells "daemon gone" from "session dead" from "browser busy". Also `start` / `restart` / `stop` / `tunnel_enable` / `tunnel_disable` / `token_rotate`. `full` profile only. |
+| **Daemon Control** | 1 | `manage_daemon` — `action=status` is read-only self-diagnosis (and `action=doctor` interprets it, one verdict and one fix per check): daemon liveness, transport, uptime, tunnel URL, and the live session state (dead session, last breaker trip with Airtable's own response body, browser busy queue) that tells "daemon gone" from "session dead" from "browser busy". `action=status` and `action=doctor` work in every tool profile (a profile without the `daemon` category lists the tool with only those two actions). Also `start` / `restart` / `stop` / `tunnel_enable` / `tunnel_disable` / `token_rotate`, which need the `daemon` category: `full` profile only, off by default for `custom`. |
 
 See the full tool reference in [`packages/mcp-server/README.md`](packages/mcp-server/README.md).
 
@@ -228,13 +230,27 @@ attach to it and therefore run under **its** auth mode and HTTP client rather th
 two browsers on one Airtable profile crash. Each such client prints one stderr line saying so. See
 [Sharing one daemon across clients](packages/mcp-server/README.md#sharing-one-daemon-across-clients).
 
+The daemon is a separate process that outlives an extension update; when the extension finds one that runs an
+older server than the one it bundles, it restarts it (at most once every 10 minutes) when it is the editor's own, that is, it reports the same auth mode, HTTP client and config directory; a daemon another app started gets a warning with a **Restart daemon** button instead.
+
+#### Credentials while the editor is closed
+
+With the `byo` and `direct-login` authentication modes your credentials live in VS Code's SecretStorage and are
+handed only to a running daemon, in memory. If an AI client restarts the daemon while the editor is closed, it has
+nothing to log in with. The setting **Keep credentials for the daemon** (`airtableFormula.mcp.persistCredentials`,
+**off by default**) also keeps them in your operating system's secret store (Windows DPAPI, macOS Keychain, Linux
+Secret Service); `npx airtable-user-mcp credentials set` does the same without the editor. A saved copy can be
+read by any program running as your user, as with the editor's own storage. Turning the setting off or signing out
+removes it. See [Authentication](packages/mcp-server/README.md#authentication) for the order credentials are read
+in and the limits on login attempts.
+
 ### LSP Server
 
 **`airtable-user-lsp`** is a standalone language server for Airtable formula, script, and automation files — works in any LSP-capable editor, not just VS Code.
 
 ```bash
 # stdio mode — works standalone, no daemon needed
-npx airtable-user-lsp --stdio
+npx airtable-user-lsp@latest --stdio
 ```
 
 Features: diagnostics, completions, hover documentation, and signature help for `.formula`, `.ats`, and `.ata` files.
@@ -264,7 +280,7 @@ VS Code itself needs no config file, because the extension registers the server 
 **Don't use VS Code?** Use the standalone MCP server directly:
 
 ```bash
-npx airtable-user-mcp
+npx airtable-user-mcp@latest
 ```
 
 ---

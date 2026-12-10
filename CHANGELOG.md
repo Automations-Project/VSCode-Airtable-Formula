@@ -6,6 +6,96 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Added — keep credentials for the daemon, restart an outdated daemon (2026-12-10)
+
+- **A new setting, "Keep credentials for the daemon" (`airtableFormula.mcp.persistCredentials`), lets the
+  daemon log in while the editor is closed. It is off by default.** With the `byo` and `direct-login`
+  authentication modes the extension keeps your credentials in VS Code's SecretStorage and hands them only to
+  a running daemon, in memory, so a daemon restarted by an AI client with the editor closed has nothing to log
+  in with. Turn the setting on (Settings tab, next to the authentication mode) and the credentials you save
+  are also kept in your operating system's secret store: Windows DPAPI, the macOS Keychain or the Linux Secret
+  Service. A saved copy is readable by any program running as your user, which is also true of the editor's
+  own storage. Turning the setting off removes the saved copy, and so does signing out (clearing your
+  credentials or cookie), whatever the setting says. If the copy cannot be removed the extension warns you and
+  names the command that does it: `npx airtable-user-mcp credentials clear`. A daemon that predates the setting
+  ignores it: turning the setting off then removes the copy with that same command, and turning it on shows a
+  warning with a **Restart daemon** button instead of silently saving nothing (unless the update restart above is
+  already about to replace that daemon). The same store is available
+  without the editor through `npx airtable-user-mcp credentials set`. Nothing is stored unless you turn the
+  setting on. The setting does nothing in `browser` mode. A push that asks for the secret store waits up to
+  20 seconds for the daemon (an OS tool may start or a keyring may unlock), and the extension never sends an
+  incomplete set (`direct-login` needs email and password, `byo` a cookie); the daemon refuses one too.
+- **The server limits failed logins, and saving your credentials again does not reset that limit.** After the
+  password has been sent, at most five failed attempts are allowed in any rolling hour for the whole machine
+  (the same count applies to every kind of failure, survives daemon restarts and is shared by every
+  process), and the server says so (`CREDENTIALS_REJECTED`, `LOGIN_BLOCKED`, `LOGIN_BUDGET_EXHAUSTED`); see the
+  server changelog for the numbers. **Five wrong tries within an hour, including wrong passwords typed into
+  the editor, stop all login attempts from that machine until the oldest of them is an hour old.** Saving the
+  credentials again in the dashboard only clears the daemon's in-memory latches, so the server may try again,
+  but always within that limit. The extension's own automatic pushes (start-up, a restarted daemon, a changed
+  setting) do not do even that.
+- **An outdated daemon is restarted after an extension update, when it is yours.** The daemon is a detached
+  process that outlives an update, so it kept running the old server until you restarted it by hand. When the
+  extension finds a daemon whose server version is lower than the one it bundles, **and the daemon reports the
+  same authentication mode, HTTP client and config directory as this editor**, it restarts it, reads the
+  daemon's version back, and only if that is now the bundled version shows `Restarted the Airtable MCP daemon so
+  it runs the updated server (<old> → <new>)`. If another app started the daemon (a standalone client runs it
+  under its own environment and credentials), the extension does not restart it: it shows one warning per
+  daemon with a **Restart daemon** button, and says that the restart applies this editor's settings. If the
+  restart leaves an older daemon running (something else brought its own back in the gap), the extension warns
+  the same way and does not try again in that session. It restarts on its own at most once every 10 minutes, so
+  two windows cannot restart each other's daemon in turn, never touches a daemon that is newer than the bundled
+  server, and only when the server source is `bundled` and the daemon setting `airtableFormula.mcp.useDaemon`
+  is on.
+- **A calmer failing login.** The bundled server now tells a wrong password, a blocked account and a bot
+  challenge apart; its dead-session breaker tries again by itself after a cooldown instead of staying tripped
+  until a restart; a server that runs in its own process picks up credentials saved later after a rejected
+  login; and `manage_daemon` `action="doctor"` (`full` profile) checks the lockfile, the daemon, versions, the
+  stop marker, configuration, credentials and the session in one call. Details are in the server's changelog.
+
+### Changed — `airtableFormula.mcp.*` and `airtableFormula.auth.*` are user settings only (2026-12-10)
+
+- **A repository's `.vscode/settings.json` can no longer change these settings.** They configure one
+  machine-wide daemon, one set of client configs and the tools an AI agent may call, and a setting with no
+  declared scope can be set by any workspace you open. All 33 now declare a scope, so VS Code ignores them in
+  workspace and folder settings: `application` (user settings only) for the rest, and `machine` (this
+  computer only) for `airtableFormula.mcp.persistCredentials`, `airtableFormula.mcp.daemonPort`,
+  `airtableFormula.mcp.serverPathOverride` and `airtableFormula.auth.browserChoice`. **If you had one of them in
+  a workspace settings file, move it to your user settings** (Settings, User tab, or the user
+  `settings.json`); the workspace value is ignored from now on. `airtableFormula.formula.*`, `script.*` and
+  `debug.*` are unchanged and can still be set per project, and so are `airtableFormula.ai.autoInstallFiles`
+  and `airtableFormula.ai.installScope`, by design: a repository can therefore make the extension install its
+  own skill folder, but nothing else.
+- **Changing a setting twice in quick succession no longer leaves the first change's result in place.** The
+  work a setting triggers (restarting the daemon, applying "Keep credentials for the daemon", the debug
+  options) is run again whenever the setting's value differs from the one it just acted on. Before, switching
+  "Keep credentials" on and quickly off could leave the credentials in the secret store while the setting read
+  off, and an authentication mode changed during a daemon restart was never applied.
+- **The text of the `byo` and `direct-login` authentication modes no longer sends you to a plaintext file.**
+  It names saving the credentials in the extension, `npx airtable-user-mcp credentials set`, or the
+  `AIRTABLE_*` environment variables. `login.json` and `credentials.json` are still read, as a last resort,
+  and the server writes one stderr line the first time it takes credentials from one.
+
+### Changed — `manage_daemon` `status` and `doctor` work in every tool profile (2026-12-10)
+
+- **The `daemon` tool category now gates only the control actions.** `status` and `doctor` can be called in
+  every profile (`read-only`, `safe-write`, `custom`, `full`); `start`, `restart`, `stop`,
+  `tunnel_enable`, `tunnel_disable` and `token_rotate` still need the category, which is on only in `full`
+  and off by default for `custom`. In the other profiles the server lists `manage_daemon` with only those two
+  actions and refuses the rest with a text that says why. The tool counts (11 / 55 / 73) are unchanged: they
+  count category-enabled tools. The description of `airtableFormula.mcp.categories.daemon` and the "Daemon
+  Control" row in the Settings tab now say this. An explicit `manage_daemon` `start` or `restart` from a
+  client also no longer lifts a deliberate Stop when the profile does not allow it, and the "stopped on purpose"
+  message names the Start button and `npx airtable-user-mcp daemon start` as ways to start it in any profile.
+
+### Docs — `@latest` in the `npx` examples (2026-12-10)
+
+- **The README examples that launch the server or the language server through `npx` use
+  `airtable-user-mcp@latest` / `airtable-user-lsp@latest`.** With no version `npx` accepts any copy of the
+  package it already has, so it keeps running the one it downloaded the first time and never receives an
+  update. A client entry that names the package without a version keeps the copy it has until you change the
+  entry. Each README says how to pin an exact version and how to update a global install.
+
 ### Fixed — OpenCode duplicates and Cline overrides in Setup (2026-12-10)
 
 - **Setup no longer misses a hand-written `airtable-user-mcp` entry hiding behind ours in OpenCode, and a
@@ -51,8 +141,12 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
   daemon with a **Restart daemon** button. It never restarts the daemon by itself. Nothing is shown when the
   daemon setting `airtableFormula.mcp.useDaemon` is off.
 - Known limit: with the editor closed, a `direct-login` or `byo` daemon cannot receive your saved
-  credentials, so calls still report missing credentials (the message now says why) unless you also provide
-  `login.json` / `credentials.json` or the `AIRTABLE_*` environment variables.
+  credentials, so calls still report missing credentials (the message now says why) unless you turned on
+  "Keep credentials for the daemon", ran `npx airtable-user-mcp credentials set`, or provide the
+  `AIRTABLE_*` environment variables (or, discouraged, `login.json` / `credentials.json`).
+- Known limit: an extension older than this feature, used with a new daemon, restarts the daemon when you sign
+  out, and that daemon then loads a copy saved earlier by the CLI or a newer extension, so you stay signed in
+  until you run `npx airtable-user-mcp credentials clear`.
 
 ### Added — MCP clients from add-mcp (2026-11-07)
 

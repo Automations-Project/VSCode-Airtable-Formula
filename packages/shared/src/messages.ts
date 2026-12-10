@@ -22,6 +22,7 @@ export type WebviewSettingChange =
   | { key: 'auth.loginMode'; value: 'manual' | 'auto' }
   | { key: 'mcp.autoConfigureOnInstall'; value: boolean }
   | { key: 'mcp.notifyOnUpdates'; value: boolean }
+  | { key: 'mcp.persistCredentials'; value: boolean }
   | { key: 'mcp.authMode'; value: 'browser' | 'byo' | 'direct-login' }
   | { key: 'mcp.httpClient'; value: 'fetch' | 'impit' }
   | { key: 'mcp.serverSource'; value: 'bundled' | 'npx' }

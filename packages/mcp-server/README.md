@@ -58,8 +58,10 @@
 
 ```bash
 npx -y airtable-user-mcp login          # one browser login
-claude mcp add airtable --scope user -- npx -y airtable-user-mcp
+claude mcp add airtable --scope user -- npx -y airtable-user-mcp@latest
 ```
+
+Without a version, `npx` accepts any copy of the package it already has, so it keeps running the one it downloaded the first time and never receives an update. The examples here therefore use `@latest`, which makes `npx` ask the registry for the newest release each time the client starts the server (the client needs network access at that moment). To pin a release instead, write an exact version (`airtable-user-mcp@<version>`). A global install is updated with `npm i -g airtable-user-mcp@latest`. The one-off commands in this document (`npx airtable-user-mcp login`, `credentials set`, `daemon stop`, …) take `@latest` the same way.
 
 Done. Your AI assistant can now do things like:
 
@@ -110,7 +112,7 @@ The official Airtable MCP is a thin wrapper over the public Web API. That API �
 | Record templates (create, pre-fill, duplicate, apply, delete) | ❌ | ✅ |
 | Form metadata (description, redirect, attribution, branding) | ❌ | ✅ |
 | Extension & dashboard page management | ❌ | ✅ install, enable, rename, duplicate, remove |
-| Daemon self-diagnosis (is the session dead, the browser busy, or the daemon gone?) | ❌ | ✅ `manage_daemon` `action=status` — plus start / restart / stop / tunnel / token rotation |
+| Daemon self-diagnosis (is the session dead, the browser busy, or the daemon gone?) | ❌ | ✅ `manage_daemon` `action=status`, and `action=doctor` for a verdict and a fix per check — plus start / restart / stop / tunnel / token rotation |
 | Tool profiles & per-tool toggles | ❌ | ✅ `read-only` (11 tools) / `safe-write` (55 tools) / `full` (73 tools) / `custom` |
 | Install effort | Manual PAT + JSON edit per client | Single `claude mcp add` or JSON snippet |
 | Price | Free | Free, MIT |
@@ -134,7 +136,7 @@ The official Airtable MCP is a thin wrapper over the public Web API. That API �
 ## Quick Start
 
 ```bash
-npx airtable-user-mcp
+npx airtable-user-mcp@latest
 ```
 
 That's it. Your MCP client connects via **stdio** and gets access to all 74 tools (73 Airtable tools + `manage_tools`).
@@ -150,7 +152,7 @@ not have completed" and is never run a second time for you.
 Two things keep a client from starting or using the daemon, and make it serve in-process instead:
 `AIRTABLE_NO_DAEMON=1 npx airtable-user-mcp`, and a daemon that was stopped on purpose (`manage_daemon`
 `action=stop`, `npx airtable-user-mcp daemon stop`, or Stop in the VS Code extension; nothing starts one again
-until you start it with `manage_daemon` `action=start`, `npx airtable-user-mcp daemon start` or Start in the
+until you start it with `manage_daemon` `action=start` (needs the `daemon` tool category), `npx airtable-user-mcp daemon start` or Start in the
 extension). Each of those stops leaves `daemon.stopped` in the config directory, written before the daemon is asked to
 shut down (and removed again if the stop fails), because otherwise the next client to find no daemon would
 start a new one; a restart, `logout` and a stop that failed do not leave it.
@@ -190,6 +192,61 @@ daemon and let it restart from the environment you want.
 
 ---
 
+## Authentication
+
+`AIRTABLE_AUTH_MODE` chooses how the server signs in to Airtable. API calls always go over direct HTTP; the mode only decides how the session cookie is obtained.
+
+| Mode | How it signs in | What it needs from you |
+|:--|:--|:--|
+| `browser` (default) | A headless Chrome logs in once and mints the cookie (`npx airtable-user-mcp login`) | Nothing saved: the session lives in `~/.airtable-user-mcp/.chrome-profile/` |
+| `direct-login` | Replays Airtable's email + password login over HTTP, with no browser. Not for SSO / Google accounts | Email, password and, for a 2FA account, the TOTP secret (the base32 text code shown when 2FA was set up, not a 6-digit code) |
+| `byo` | Uses a session cookie you copy from a signed-in browser, with no browser; the CSRF token is scraped for you | The `Cookie` header string, and optionally the CSRF token |
+
+### Where credentials come from
+
+For `direct-login` and `byo` the server looks in these places, in this order, and uses the first that has what it needs (`direct-login` decides field by field):
+
+1. **What the editor extension pushed to the running daemon**, held in the daemon's memory only.
+2. **The environment of the process that runs the server**: `AIRTABLE_EMAIL`, `AIRTABLE_PASSWORD` and `AIRTABLE_TOTP_SECRET` for `direct-login`; `AIRTABLE_COOKIE` (and optionally `AIRTABLE_CSRF`) for `byo`.
+3. **The operating system's secret store**, if you saved credentials there (below).
+4. **`login.json` (`direct-login`) or `credentials.json` (`byo`)** in the config directory. These plaintext files are still read so that existing setups keep working, but they are discouraged: the first time the server takes credentials from one it writes a line to stderr naming the file. Move the credentials to the secret store and delete the file.
+
+A process that already has what it needs from 1 or 2 never touches the secret store. A daemon that has just started waits up to 10 seconds for the editor's push before it reports the credentials missing. A server that runs in its own process (no daemon) reads the store again, at most every 30 seconds, after a login it came from was rejected or its byo cookie was refused, so credentials you save afterwards are picked up without restarting it.
+
+### Keeping credentials without the editor
+
+The editor extension keeps your credentials in VS Code's SecretStorage and gives them only to a running daemon. When the editor is closed and an AI client restarts the daemon, there is nobody to give them again. The server can therefore keep a copy in your operating system's secret store, using only programs the OS provides (no extra package): **Windows DPAPI** (the encrypted copy is the file `credentials.secure` in the config directory), the **macOS login Keychain**, or the **Linux Secret Service** (`secret-tool` must be installed and a Secret Service must be running). **Nothing is stored unless you ask.** There are two ways to ask:
+
+- In the extension, turn on the setting **Keep credentials for the daemon** (`airtableFormula.mcp.persistCredentials`, off by default). Turning it off, or signing out, removes the copy.
+- Without the extension, run:
+
+```bash
+npx airtable-user-mcp credentials set                     # asks at a prompt that does not echo
+npx airtable-user-mcp credentials set --mode byo          # save a cookie instead (default mode: AIRTABLE_AUTH_MODE if it is direct-login or byo, else direct-login)
+npx airtable-user-mcp credentials set --stdin-json < airtable-login.json   # no terminal: one JSON object on stdin (delete the file afterwards)
+npx airtable-user-mcp credentials status                  # what is saved and where (never a value); add --json for scripts
+npx airtable-user-mcp credentials clear                   # remove the saved copy and tell a running daemon to forget
+npx airtable-user-mcp logout                              # also removes the saved copy
+```
+
+The JSON object is `{ "email": "…", "password": "…", "totpSecret": "…" }` for `direct-login` (`totpSecret` only for 2FA accounts) or `{ "cookie": "…", "csrf": "…" }` for `byo` (`csrf` optional). Credentials are never accepted as command-line arguments (other processes can read a command line and your shell saves it), so do not put the password in the command that feeds stdin either: read it from a file you delete afterwards, or from the output of your secret manager. If a daemon is running, `set` hands it the new credentials in the same call, so they take effect at once (if the daemon refuses them with HTTP 400, nothing is saved; a daemon older than this feature takes them into memory only, and `set` says so). Every successful `set` ends with a reminder that saving does not reset the login limit below. `credentials status` also prints `login attempts: N failed in the last hour`, and the time before which none will be made when that applies. If this machine has no usable secret store, `set` says why, writes nothing and exits with 1; use the `AIRTABLE_*` environment variables instead.
+
+**What this protects, and what it does not.** On Windows the copy is DPAPI ciphertext that only your Windows account on that machine can decrypt, so a copy of `credentials.secure` taken to another machine or user account decrypts to nothing. On macOS the login Keychain protects it, and on Linux whatever your Secret Service (GNOME Keyring, KWallet) provides. On all three, **any process running as your user can read the saved credentials** by asking the same OS tool for them. That is the same exposure as the editor's own SecretStorage, not a smaller one: the store keeps other user accounts out, not software you run. The password never appears on a command line, in an environment variable or in a log; it reaches the OS tool only on its stdin. On macOS the value is stored as several short Keychain items plus a head item, because the interactive line length of `security -i` is limited; an item written in the earlier single-item form still reads. The macOS and Linux backends are exercised on CI only; nobody has run them by hand yet.
+
+### Limits on login attempts
+
+In `direct-login` mode every tool call that finds no session runs a full login, and a login sends your password to Airtable. To keep a wrong password from locking the account, the server limits how often it sends it:
+
+- **The limit that always holds:** at most **5 failed password submissions in any rolling hour** for the whole config directory, whatever the kind of failure, as long as the password was sent. It is kept in `login-guard.json` (timestamps and one cooldown time, no credential), shared by every process and kept across restarts. **Nothing clears it: not a successful login, not saving the credentials again, not the CLI.** Only time does. So **five wrong tries within an hour, including wrong passwords typed into the editor, stop all login attempts from that machine until the oldest of them is an hour old** (`LOGIN_BUDGET_EXHAUSTED`). After a rate limit, an Airtable error or a challenge the file also stores a cooldown, so a new process continues that wait instead of starting fresh.
+- **Rejected** (wrong email, password or TOTP code): a second attempt after 15 seconds, a third after 2 minutes, then no more with those credentials in that process (`CREDENTIALS_REJECTED`).
+- **Blocked** (SSO account, 2FA with no TOTP secret saved, a TOTP secret that is not valid base32): no second attempt (`LOGIN_BLOCKED`).
+- **Challenged** (Airtable's bot protection answered): wait 15 minutes, doubling up to 2 hours, and stop after 5 challenges with no successful login in between (`LOGIN_CHALLENGED`).
+- **Temporary** (network, rate limit, a 5xx, a changed page): before the password was sent, wait 2 seconds, doubling up to 30 minutes; once it was sent, wait 30 seconds, then 2 minutes, 8 minutes and 30 minutes. It never stops for good, but each attempt that sent the password counts against the hour (`LOGIN_BACKOFF`).
+
+Saving the credentials again (in the extension's dashboard, or with `credentials set`) clears only the in-memory counters of the daemon it reaches, so the server may try again, but always inside the hourly limit. The per-credential counters are kept in memory by the process that runs the logins and a restart forgets them; the hourly count and the cooldown are what carry over. The codes are explained in [Troubleshooting](#troubleshooting).
+
+---
+
 ## Run alongside the official Airtable MCP
 
 `airtable-user-mcp` is designed to **add** capabilities, not replace anything. The official Airtable MCP handles records over HTTP with PAT/OAuth; this one handles schema, formulas, views, and extensions locally via Airtable's internal API. Register **both** in your MCP client so your AI assistant sees the union of their tool sets.
@@ -201,7 +258,7 @@ Add this entry to your `mcpServers` block:
   "mcpServers": {
     "airtable-user-mcp": {
       "command": "npx",
-      "args": ["-y", "airtable-user-mcp"]
+      "args": ["-y", "airtable-user-mcp@latest"]
     }
   }
 }
@@ -299,7 +356,7 @@ Add the `airtable` entry to `mcpServers`:
   "mcpServers": {
     "airtable": {
       "command": "npx",
-      "args": ["-y", "airtable-user-mcp"]
+      "args": ["-y", "airtable-user-mcp@latest"]
     }
   }
 }
@@ -316,10 +373,10 @@ Use the built-in `claude mcp add` command:
 
 ```bash
 # Add for all projects on this machine:
-claude mcp add airtable --scope user -- npx -y airtable-user-mcp
+claude mcp add airtable --scope user -- npx -y airtable-user-mcp@latest
 
 # OR — add to the current project only (creates .mcp.json, safe to commit):
-claude mcp add airtable --scope project -- npx -y airtable-user-mcp
+claude mcp add airtable --scope project -- npx -y airtable-user-mcp@latest
 ```
 
 Verify:
@@ -328,7 +385,7 @@ Verify:
 claude mcp list
 ```
 
-You should see `airtable: npx -y airtable-user-mcp - ✓ Connected`. Start a Claude Code session in that directory and all 74 tools are available.
+You should see `airtable: npx -y airtable-user-mcp@latest - ✓ Connected`. Start a Claude Code session in that directory and all 74 tools are available.
 
 </details>
 
@@ -352,10 +409,28 @@ It will call `list_tables` and return the names and IDs.
 | `DIRECT_LOGIN_NO_CSRF` (auth mode `direct-login`) | `GET /login` did not contain a `csrfToken`. Since 2026-11 Airtable fronts its HTML routes with PerimeterX bot protection; the message says whether the response was a "Verify it’s you" challenge page. The server now sends Chrome-like page headers, so this should be rare — if it persists, retry with `AIRTABLE_HTTP_CLIENT=impit` (Chrome TLS impersonation) or use `AIRTABLE_AUTH_MODE=browser` |
 | `[airtable-mcp] attached to the daemon already running at pid …` on stderr | Not an error — this client attached to a daemon started by another app (usually VS Code) and **that daemon's** auth mode / HTTP client apply, not this client's. See [Sharing one daemon across clients](#sharing-one-daemon-across-clients) |
 | Your configured `AIRTABLE_AUTH_MODE` / `AIRTABLE_HTTP_CLIENT` seems ignored | Same cause as above — you are attached to someone else's daemon. `AIRTABLE_NO_DAEMON=1` runs under your own settings; `manage_daemon action=status` or `/daemon/health` reports whose settings are actually in force |
-| `DIRECT_LOGIN_CREDENTIALS_MISSING` / `BYO_CREDENTIALS_MISSING` although your login is saved in the editor extension | The extension hands saved credentials only to a **running shared daemon**, in memory; a client serving in-process never receives them. Open the editor, then call `manage_daemon` with `action="status"` (or `action="start"`); a client without `AIRTABLE_NO_DAEMON` now starts the daemon itself and forwards the call to it. With the editor closed nothing can deliver them: put them in `login.json` / `credentials.json` or the `AIRTABLE_*` variables |
+| `DIRECT_LOGIN_CREDENTIALS_MISSING` / `BYO_CREDENTIALS_MISSING` although your login is saved in the editor extension | The extension hands saved credentials only to a **running shared daemon**, in memory; a client serving in-process never receives them. Open the editor, then call `manage_daemon` with `action="status"` (or, with the `daemon` tool category, `action="start"`); a client without `AIRTABLE_NO_DAEMON` now starts the daemon itself and forwards the call to it. With the editor closed nothing can deliver them unless you saved them in the operating system's secret store: run `npx airtable-user-mcp credentials set` (or turn on **Keep credentials for the daemon** in the extension), or set the `AIRTABLE_*` variables in the client's `env`. `npx airtable-user-mcp credentials status` shows what is saved. If the message adds that the stored credentials could not be decrypted, save them again |
 | `Daemon failed to start in … (exit code N). Last output: …` | The detached daemon process exited at start-up and the message quotes its last output. The full stderr of the latest spawn is in `daemon-spawn.log` in the config directory (`~/.airtable-user-mcp`, or `$AIRTABLE_USER_MCP_HOME`); each spawn adds one marker line to it, and it is emptied only once it passes 256 KiB. The message quotes only what the failed child wrote after its own marker, and says `Last output: (none)` when it wrote nothing. `Timed out waiting for daemon startup` quotes the same output when there is any, and `Cannot find the daemon entry point` (`DAEMON_ENTRY_NOT_FOUND`) means the install is incomplete |
-| `the shared daemon was stopped on purpose (from the editor extension \| with the CLI (daemon stop) \| with manage_daemon action="stop"). Ask the user before starting it again; …` | A person stopped the shared daemon, and the message names how (from the stop sentinel `daemon.stopped`). Nothing restarts it, and restarting this MCP server does not either. **Ask the user first**; if they want it back: call `manage_daemon` with `action="start"`, run `npx airtable-user-mcp daemon start`, or press Start in the extension |
-| `the shared daemon is unavailable (…)` | The proxy could not reach or start a daemon, and the text names the cause (`daemon-spawn.log` has the daemon's own output). When a daemon vanishes under an attached client, the proxy waits up to five seconds for another process, normally the editor, to bring a restarting daemon back before it starts one itself (a stop on record is refused at once, and `manage_daemon` `start` / `restart` does not wait). A daemon that is shutting down refuses new calls with HTTP 503 `daemon_shutting_down` and the proxy resends them to the replacement. Call `manage_daemon` with `action="start"`, or run under `AIRTABLE_NO_DAEMON=1` to bypass the daemon entirely |
+| `the shared daemon was stopped on purpose (from the editor extension \| with the CLI (daemon stop) \| with manage_daemon action="stop", at <time>). Ask the user before starting it again. To start it: …` | A person stopped the shared daemon, and the message names how and when (from the stop sentinel `daemon.stopped`; `manage_daemon` `action="doctor"` adds the reason when one was given). When it comes back as the answer to a call this server forwarded to the daemon, it ends `(This server found no credentials of its own either.)`: this server could not log in by itself either, so saving credentials in the secret store (`npx airtable-user-mcp credentials set`) would make it work without the daemon. Nothing restarts the daemon, and restarting this MCP server does not either. **Ask the user first**; if they want it back: press Start in the extension's Airtable dashboard, run `npx airtable-user-mcp daemon start`, or call `manage_daemon` with `action="start"`, which needs the `daemon` tool category. In a profile without it the call is refused, and a refused `start` / `restart` does not lift the stop |
+| `Action "<action>" of manage_daemon is not available in the active profile ("<profile>"): only status and doctor are. The other actions need the "daemon" tool category, which is off. Ask the user before enabling it with manage_tools.` | The active tool profile does not include the `daemon` category (it is on only in `full`, and off by default for `custom`), so `start`, `restart`, `stop`, `tunnel_enable`, `tunnel_disable` and `token_rotate` are refused; `status` and `doctor` work in every profile. Any other `action`, or none (shown as `Action "(none)"`), is refused the same way. Tell the user: Start / Stop in the extension's Airtable dashboard and `npx airtable-user-mcp daemon start` / `daemon stop` do the same and do not depend on the profile; or they can enable the category themselves. Do not enable it on your own |
+| `CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3 times …` | The email, password or TOTP code was refused three times (15 s, then 2 min apart), so the server stopped sending them to protect the account from a lockout. The message ends `Do not retry: ask the user to check their Airtable email, password and 2FA secret, and to save them again in the Airtable Formula extension or with the airtable-user-mcp credentials command.` Retrying cannot help, and it does not reset the hourly limit (see `LOGIN_BUDGET_EXHAUSTED`) |
+| `LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials (<code> at <time>): …` | This account cannot log in this way, and the message names the cause: `DIRECT_LOGIN_SSO_UNSUPPORTED` (use `AIRTABLE_AUTH_MODE=browser`), `DIRECT_LOGIN_2FA_REQUIRED` (save the account's TOTP secret) or `DIRECT_LOGIN_TOTP_SECRET_INVALID`. It ends `Do not retry: ask the user to fix that and save the credentials again.` Adding a TOTP secret is a different credential set and is tried at once |
+| `LOGIN_BACKOFF: the last Airtable login attempt was rejected (<code>). Next automatic attempt in N s; no request was sent now.` | The previous login with these credentials was rejected a moment ago, so nothing was sent. Do not repeat the call in a loop. Wait the N seconds, or correct the credentials and save them again |
+| `LOGIN_BACKOFF: could not complete the Airtable login (<code>: <cause>). This looks temporary …` | Network, rate limit or an Airtable error. Nothing was sent now; the next automatic attempt is in N s (2 s doubling up to 30 min before the password was sent; 30 s, 2 min, 8 min, 30 min once it was). Wait; check the network or proxy if the cause says so |
+| `LOGIN_BACKOFF: an earlier Airtable login attempt from this machine did not succeed (a rate limit, a server error or a challenge). Next automatic attempt after <time> …` | Another process on this config directory hit a rate limit, an Airtable error or a challenge, and the wait it stored applies here too. Nothing was sent now. Wait until the time in the message; do not repeat the call in a loop |
+| `LOGIN_CHALLENGED: Airtable is challenging automated logins from this machine (<code>) …` | Airtable's bot protection answered instead of the sign-in. It is about this machine, not the password. While waiting, the message names the time of the next attempt (15 min, doubling up to 2 h) and suggests `AIRTABLE_HTTP_CLIENT=impit` or `AIRTABLE_AUTH_MODE=browser`. After 5 challenges with no successful login in between the server stops in that process, and the message ends `Do not retry: tell the user that Airtable is challenging logins from this machine; signing in to Airtable in a browser on the same network, or switching to AIRTABLE_AUTH_MODE=browser, usually clears it.` |
+| `LOGIN_BUDGET_EXHAUSTED: <N> Airtable login attempts from this machine failed in the last hour. …` | Five failed password submissions in a rolling hour, counted for every kind of failure, across processes and daemon restarts. No attempt is made before the time in the message, and `nothing lifts this earlier`: saving the credentials again, a restart and the CLI do not. The message ends `Do not retry: tell the user, and ask them to check their saved credentials in the meantime.` Wrong passwords typed into the editor count too |
+| `DIRECT_LOGIN_CHALLENGED: Airtable's bot protection answered the login request (status N) …` | The login POST got a bot-protection answer. Retry later, set `AIRTABLE_HTTP_CLIENT=impit`, or use `AIRTABLE_AUTH_MODE=browser` |
+| `DIRECT_LOGIN_RATE_LIMITED` / `DIRECT_LOGIN_UPSTREAM_ERROR` | Airtable answered the login with HTTP 429, or with a 5xx. Neither says anything about your credentials, but the password was sent, so each counts against the hour. Wait: the next attempt is allowed after 30 s, then 2 min, 8 min, 30 min, and calls made sooner get `LOGIN_BACKOFF` without a request being sent |
+| `DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (<cause>).` | The login request never got an answer. Check the network; behind a proxy set `HTTPS_PROXY` / `NO_PROXY`, behind a TLS-inspecting one `NODE_EXTRA_CA_CERTS` |
+| `DIRECT_LOGIN_TOTP_SECRET_INVALID: the saved TOTP secret is not a valid base32 secret.` | Checked before anything is sent. Save the secret again: it is the text code shown when 2FA was set up, not a 6-digit code |
+| `SECURE_STORE_UNAVAILABLE: …` | This machine has no usable secret store (no Windows PowerShell 5.1, `/usr/bin/security` or `secret-tool`, or no running Secret Service). Nothing was saved. Use the `AIRTABLE_*` environment variables (on Linux, installing `secret-tool` and starting a Secret Service also works) |
+| `SECURE_STORE_FAILED: …` | The OS tool failed, timed out or could not write. The first line says why; try again. `npx airtable-user-mcp credentials status` shows what the store reports |
+| `SECURE_STORE_UNREADABLE: …` | The saved copy is damaged or belongs to another user or machine (a copied `credentials.secure`). Run `npx airtable-user-mcp credentials set` to replace it, or `credentials clear` to remove it |
+| `SESSION_INVALID: Airtable rejected repeated requests even after re-authentication …` | The dead-session breaker latched after repeated failures. It is no longer permanent: the message ends with `An automatic retry will be attempted after <time>`, when one call is let through as a probe (cooldown 5 min, doubling per failed probe up to 30 min). The message says how to re-authenticate in your mode, and `manage_daemon` `action="doctor"` shows why |
+| `BYO_CREDENTIALS_EXPIRED: cookie no longer valid …` | Airtable stopped accepting the saved cookie. Save a fresh one with `npx airtable-user-mcp credentials set --mode byo` (or paste it in the extension, or set `AIRTABLE_COOKIE`) |
+| A tool call fails for an authentication or daemon reason and you are not sure which | Call `manage_daemon` with `action="doctor"` first: it checks the lockfile, the daemon, the file a daemon starts from, versions, the stop marker, configuration, credentials and the session, and gives each a status and a fix |
+| `the shared daemon is unavailable (…)` | The proxy could not reach or start a daemon, and the text names the cause (`daemon-spawn.log` has the daemon's own output). When a daemon vanishes under an attached client, the proxy waits up to five seconds for another process, normally the editor, to bring a restarting daemon back before it starts one itself (a stop on record is refused at once, and `manage_daemon` `start` / `restart`, where the profile allows it, does not wait). A daemon that is shutting down refuses new calls with HTTP 503 `daemon_shutting_down` and the proxy resends them to the replacement. Restart this MCP server, or call `manage_daemon` with `action="start"` (needs the `daemon` tool category), or run under `AIRTABLE_NO_DAEMON=1` to bypass the daemon entirely |
 | `the shared daemon went away while "<tool>" was running, so it may or may not have completed` (also `the connection to the daemon dropped while <tool> was running …`) | The daemon stopped, restarted or crashed while that call was running. The call is deliberately **not** run again for you, because a write (`create_records`, `update_records`, a sync apply) could be applied twice. Check the result first (read the records or the schema), then retry only what is missing. The connection is restored for the next call; if the text says it could not be restored, it also says why |
 | The editor warns `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: authMode=… (this editor: …)` | A client other than the editor started the daemon, and a daemon runs under the environment of the process that started it, so the editor's auth mode / HTTP client settings and the credentials it pushes do not apply. Press **Restart daemon** in the warning, or Restart in the dashboard; the editor never restarts it on its own. Shown once per daemon, and not at all when `airtableFormula.mcp.useDaemon` is off |
 | Login window never loads | Check network / firewall, then `doctor` |
@@ -393,7 +468,7 @@ $env:AIRTABLE_BROWSER_PATH = "C:\Program Files\Google\Chrome\Application\chrome.
 
 ### Via npx (recommended)
 
-Already covered above — the `claude mcp add` command or the `mcpServers` JSON entry both use `npx -y airtable-user-mcp` under the hood.
+Already covered above — the `claude mcp add` command or the `mcpServers` JSON entry both use `npx -y airtable-user-mcp@latest` under the hood.
 
 ### Via VS Code / Windsurf / Cursor
 
@@ -432,7 +507,13 @@ Then reference the binary directly in any MCP config:
 ```
 npx airtable-user-mcp                  Start MCP server (stdio)   ← what your Claude client runs
 npx airtable-user-mcp login            Log in to Airtable via browser
-npx airtable-user-mcp logout           Clear saved session
+npx airtable-user-mcp logout           Clear saved session and saved credentials
+npx airtable-user-mcp credentials set [--mode direct-login|byo] [--stdin-json]
+                                       Save credentials in the OS secret store (typed at a hidden prompt)
+npx airtable-user-mcp credentials status [--json]
+                                       Show what is saved, where, and what the daemon holds (no values)
+npx airtable-user-mcp credentials clear
+                                       Remove the saved credentials (and tell a running daemon)
 npx airtable-user-mcp status           Show what's on disk (makes no session claim)
 npx airtable-user-mcp doctor           Run diagnostics + probe whether you're signed in
 npx airtable-user-mcp install-browser  Download Chromium (~170 MB)
@@ -444,13 +525,13 @@ npx airtable-user-mcp daemon status    Show daemon status and port (JSON)
 ```
 
 `daemon stop` also leaves `~/.airtable-user-mcp/daemon.stopped`, which tells every stdio client that this stop was
-deliberate so none of them starts a new daemon; `daemon start` (or `manage_daemon` `action=start`) removes it.
+deliberate so none of them starts a new daemon; `daemon start` (or `manage_daemon` `action=start`, in a profile with the `daemon` category) removes it.
 
 ---
 
 ## Tools (73 + `manage_tools`)
 
-73 tools are gated by the active [tool profile](#coverage-map) (`read-only` / `safe-write` / `full` / `custom`) and grouped by category below. `manage_tools` — list profiles, switch the active profile, toggle individual tools/categories — is a meta-tool always available regardless of profile, so a connected client's `tools/list` returns 74 tools total under the default `full` profile.
+73 tools are gated by the active [tool profile](#coverage-map) (`read-only` / `safe-write` / `full` / `custom`) and grouped by category below. `manage_tools` — list profiles, switch the active profile, toggle individual tools/categories — is a meta-tool always available regardless of profile, so a connected client's `tools/list` returns 74 tools total under the default `full` profile. In a profile without the `daemon` category, `tools/list` also returns `manage_daemon`, restricted to `action=status` and `action=doctor`; the counts here are counts of category-enabled tools and do not change.
 
 ### Schema Read (10)
 
@@ -615,12 +696,11 @@ Saved row scaffolds Airtable surfaces under "+ Add record" and the row-create ex
 
 ### Daemon Control (1)
 
-Administers this server's own process — no Airtable API surface. `full` profile only, and
-the `daemon` category defaults to **off** for existing `custom` profiles.
+Administers this server's own process — no Airtable API surface. The `daemon` category gates the control actions (`start`, `restart`, `stop`, `tunnel_enable`, `tunnel_disable`, `token_rotate`): it is on only in the `full` profile and defaults to **off** for existing `custom` profiles. `action=status` and `action=doctor` are read-only and work in every profile, `read-only` and `safe-write` included; there the tool is listed with only those two actions, and any other action is refused with a message that says so.
 
 | Tool | Description |
 |:-----|:------------|
-| `manage_daemon` | Inspect and control the MCP daemon this server runs in. `action=status` is read-only (it never launches a browser or rewrites the lockfile) and is the first thing to check when tools start failing: daemon running / am-I-the-holder, transport, port, uptime, version and build provenance, tunnel URL, plus the live session state — `sessionDead`, the last circuit-breaker trip **including Airtable's own response body** (a bare `403` hides whether it was permission, CSRF or rate limiting), and the browser/auth busy queue. Control actions: `start` (idempotent — reuses a healthy daemon rather than starting a second one), `restart`, `stop`, `tunnel_enable`, `tunnel_disable`, `token_rotate`. `stop`/`restart` answer first and exit afterwards, so the call returns normally; `stop` writes `~/.airtable-user-mcp/daemon.stopped` so the VS Code extension does not silently respawn what you just stopped. `token_rotate` and `tunnel_*` are loopback-only and are refused for callers arriving over the tunnel; `status` is answered for them with host-identifying fields blanked. The bearer token is never returned to anyone. Interactive tunnel setup (`cloudflared login`, creating a named tunnel) is deliberately **not** here — use `daemon setup-tunnel named` on the CLI or the VS Code dashboard. |
+| `manage_daemon` | Inspect and control the MCP daemon this server runs in. `action=status` is read-only (it never launches a browser or rewrites the lockfile) and is the first thing to check when tools start failing: daemon running / am-I-the-holder, transport, port, uptime, version and build provenance, tunnel URL, plus the live session state — `sessionDead`, the last circuit-breaker trip **including Airtable's own response body** (a bare `403` hides whether it was permission, CSRF or rate limiting), and the browser/auth busy queue, and in `direct-login` mode the login guard's state (`session.login`) and when a latched breaker retries (`session.breakerRetryAt`). `action=doctor` is the interpreted version: one call runs eight checks (`lockfile`, `daemon`, `spawn-entry`, `version`, `stop-sentinel`, `config`, `credentials`, `session`), each answered `pass` / `warn` / `fail` / `skip` with what to do about it, chosen by cause (a network problem says to check the proxy and certificates, not to re-enter credentials). The summary says `All checks passed.` only when every check passed; otherwise it names the problems, the warnings and `Not tested: …`. It is read-only and sends nothing to Airtable unless you pass `probe: true`, which tests the login for real (in browser mode that can open a browser; without `probe` a browser profile that merely exists is a warning, because it exists after any browser launch). In `direct-login` mode it also reports the persisted login limit, and a plaintext credentials file counts only if it parses and is complete. With `AIRTABLE_NO_DAEMON` set, the daemon-related checks are skipped by configuration. Control actions (they need the `daemon` category): `start` (idempotent — reuses a healthy daemon rather than starting a second one), `restart`, `stop`, `tunnel_enable`, `tunnel_disable`, `token_rotate`. `stop`/`restart` answer first and exit afterwards, so the call returns normally; `stop` writes `~/.airtable-user-mcp/daemon.stopped` so the VS Code extension does not silently respawn what you just stopped. `token_rotate` and `tunnel_*` are loopback-only and are refused for callers arriving over the tunnel; `status` is answered for them with host-identifying fields blanked. The bearer token is never returned to anyone. Interactive tunnel setup (`cloudflared login`, creating a named tunnel) is deliberately **not** here — use `daemon setup-tunnel named` on the CLI or the VS Code dashboard. |
 
 ---
 
@@ -710,8 +790,8 @@ do not need to change their configuration whether or not a daemon is already run
 
 | Mode | How to use | When to use |
 |:-----|:-----------|:------------|
-| **stdio standalone** | `AIRTABLE_NO_DAEMON=1 npx airtable-user-mcp` | Backwards-compatible; one process per client; no daemon |
-| **stdio-proxy** | `npx airtable-user-mcp` (default; starts the daemon if none is running, unless `AIRTABLE_NO_DAEMON=1` or the daemon was stopped on purpose) | Transparent; stdin/stdout bridged to the daemon, reconnecting if it restarts |
+| **stdio standalone** | `AIRTABLE_NO_DAEMON=1 npx airtable-user-mcp@latest` | Backwards-compatible; one process per client; no daemon |
+| **stdio-proxy** | `npx airtable-user-mcp@latest` (default; starts the daemon if none is running, unless `AIRTABLE_NO_DAEMON=1` or the daemon was stopped on purpose) | Transparent; stdin/stdout bridged to the daemon, reconnecting if it restarts |
 | **HTTP (daemon direct)** | `http://127.0.0.1:{port}/mcp` with `Authorization: Bearer {token}` | VS Code extension and other HTTP-capable clients |
 
 The daemon stores its port and bearer token in `~/.airtable-user-mcp/daemon.lock`.
@@ -719,7 +799,7 @@ The daemon stores its port and bearer token in `~/.airtable-user-mcp/daemon.lock
 Clients that cannot send an `Authorization` header — e.g. claude.ai custom connectors, which
 only support OAuth or no-auth — can pass the token in the URL instead:
 `https://<tunnel-host>/mcp?token={token}`. The URL then IS the secret: share it only with the
-client, and rotate via `manage_daemon action=token_rotate` if it leaks.
+client, and rotate via `manage_daemon action=token_rotate` if it leaks (that action needs the `daemon` tool category; see Daemon Control below).
 
 ## Protocol
 

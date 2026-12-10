@@ -383,6 +383,7 @@ function isSettingsSnapshot(input: unknown): input is SettingsSnapshot {
         'authMode',
         'httpClient',
         'useDaemon',
+        'persistCredentials',
         'browserIdleParkMinutes',
       ],
     )
@@ -394,6 +395,7 @@ function isSettingsSnapshot(input: unknown): input is SettingsSnapshot {
     || !isOneOf(input.mcp.authMode, ['browser', 'byo', 'direct-login'])
     || !isOneOf(input.mcp.httpClient, ['fetch', 'impit'])
     || typeof input.mcp.useDaemon !== 'boolean'
+    || typeof input.mcp.persistCredentials !== 'boolean'
     || !isIntegerInRange(input.mcp.browserIdleParkMinutes, 0, 525_600)
   ) {
     return false;
@@ -639,6 +641,7 @@ function isWebviewSettingChange(input: unknown): input is WebviewSettingChange {
     case 'auth.autoRefresh':
     case 'mcp.autoConfigureOnInstall':
     case 'mcp.notifyOnUpdates':
+    case 'mcp.persistCredentials':
     case 'ai.autoInstallFiles':
     case 'debug.enabled':
     case 'debug.verboseHttp':

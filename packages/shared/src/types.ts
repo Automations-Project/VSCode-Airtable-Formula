@@ -172,6 +172,7 @@ export interface SettingsSnapshot {
     authMode:               'browser' | 'byo' | 'direct-login';
     httpClient:             'fetch' | 'impit';
     useDaemon:              boolean;
+    persistCredentials:     boolean;
     browserIdleParkMinutes: number;
   };
   ai:      { autoInstallFiles: boolean; installScope: SkillScope };

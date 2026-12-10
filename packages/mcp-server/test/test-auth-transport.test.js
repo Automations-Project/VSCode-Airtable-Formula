@@ -2,6 +2,11 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { AirtableAuth } from '../src/auth.js';
 import { AirtableClient } from '../src/client.js';
+import { isolateCredentials } from './isolate-credentials.js';
+
+// Several suites below run the real login / cookie loading in byo and direct-login mode:
+// never against the developer's environment, secret store, login.json or login-guard.json.
+isolateCredentials();
 
 /**
  * Phase 1 transport core — auth side.

@@ -5,10 +5,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { directLogin, resolveCredentialsWithGrace } from '../src/direct-login.js';
-import { setInjectedCredentials, clearInjectedCredentials, armPushGrace } from '../src/daemon/cred-store.js';
+import {
+  setInjectedCredentials,
+  clearInjectedCredentials,
+  armPushGrace,
+  setStoredCredentials,
+  resetStoredCredentialsForTest,
+} from '../src/daemon/cred-store.js';
+import { resetPlaintextNoticeForTest } from '../src/byo-credentials.js';
+import { AirtableAuth } from '../src/auth.js';
 import { keepEventLoopAlive } from './keep-alive.js';
+import { isolateCredentials } from './isolate-credentials.js';
 
 keepEventLoopAlive();
+// Every test below runs against a temp home, no credential variables and a secret store
+// that finds nothing (the suites that need something else set it up themselves).
+isolateCredentials();
 
 /**
  * Phase B — browser-free direct login (impit + TOTP), replicating the
@@ -338,9 +350,11 @@ describe('directLogin — credential resolution', () => {
     for (const k of ENV) { saved[k] = process.env[k]; delete process.env[k]; }
     // Point HOME at a dir with no login.json so the file fallback misses.
     process.env.AIRTABLE_USER_MCP_HOME = '/nonexistent-airtable-home-xyz';
+    resetStoredCredentialsForTest({ read: async () => null }); // never the real secret store
   });
   afterEach(() => {
     for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    resetStoredCredentialsForTest();
   });
 
   it('throws DIRECT_LOGIN_CREDENTIALS_MISSING when no email/password anywhere', async () => {
@@ -638,7 +652,7 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
     assert.equal(out.csrfToken, airtable.tokens.home);
   });
 
-  it('negative control: if Airtable DID rotate csrfSecret at password auth, the reused /login token is rejected and surfaces as DIRECT_LOGIN_2FA_REJECTED', async () => {
+  it('negative control: if Airtable DID rotate csrfSecret at password auth, the reused /login token is rejected and the 403 now surfaces as DIRECT_LOGIN_CHALLENGED (a 403 on the 2FA POST is classified as a challenge)', async () => {
     const airtable = makeCsrfAwareAirtable({ rotateSecretAtPasswordAuth: true });
 
     // Sanity: the failure below must be caused by token staleness, not a broken
@@ -653,8 +667,12 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
         impitFactory: () => airtable,
         otpFactory: () => '654321',
       }),
-      /DIRECT_LOGIN_2FA_REJECTED.*403/,
-      'a rotating server would produce exactly the misleading error the Seer finding described',
+      // Changed with the login-failure classification (task F): a 403 answering the 2FA POST
+      // is Airtable's protection speaking, so it is DIRECT_LOGIN_CHALLENGED, not
+      // DIRECT_LOGIN_2FA_REJECTED. The control still proves what it is for: a server that
+      // rotated the secret would fail the 2FA step with the reused token.
+      /DIRECT_LOGIN_CHALLENGED.*\(status 403\)/,
+      'a rotating server would fail the 2FA step with the reused token',
     );
   });
 });
@@ -662,7 +680,7 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
 describe('resolveCredentialsWithGrace — fresh daemon waits for the editor push', () => {
   const ENV = ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET', 'AIRTABLE_USER_MCP_HOME'];
   const SENTENCE =
-    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
   let saved, tmpHome;
   beforeEach(() => {
     saved = {};
@@ -670,10 +688,12 @@ describe('resolveCredentialsWithGrace — fresh daemon waits for the editor push
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-grace-'));
     process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
     clearInjectedCredentials();
+    resetStoredCredentialsForTest({ read: async () => null }); // never the real secret store
   });
   afterEach(() => {
     for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
     clearInjectedCredentials();
+    resetStoredCredentialsForTest();
     fs.rmSync(tmpHome, { recursive: true, force: true });
   });
 
@@ -711,5 +731,312 @@ describe('resolveCredentialsWithGrace — fresh daemon waits for the editor push
     const out = await resolveCredentialsWithGrace({ email: 'user@example.test', password: 'not-a-real-password' });
     assert.equal(out.email, 'user@example.test');
     assert.ok(Date.now() - t0 < 250);
+  });
+});
+
+// ── The operating system's secret store as a source (task D) ───────────────────
+
+describe('direct-login credentials — the secure-store slot', () => {
+  const ENV = ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET', 'AIRTABLE_USER_MCP_HOME', 'AIRTABLE_AUTH_MODE'];
+  const HINT =
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
+  const MISSING =
+    'DIRECT_LOGIN_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=direct-login needs an email + password, and none was found. ' +
+    'Save them once with `npx airtable-user-mcp credentials set` (kept in the operating system\'s secret store), ' +
+    'or turn on "Keep credentials for the daemon" in the Airtable Formula extension\'s settings, ' +
+    'or set AIRTABLE_EMAIL and AIRTABLE_PASSWORD (and AIRTABLE_TOTP_SECRET for 2FA accounts) in this process\'s environment.' +
+    HINT;
+  const STORED = { authMode: 'direct-login', email: 'stored@example.test', password: 'stored-not-a-real-password', totpSecret: 'STOREDTOTPSECRET234' };
+  const FILE = { email: 'file@example.test', password: 'file-not-a-real-password', totpSecret: 'FILETOTPSECRET234' };
+  let saved, tmpHome, reads, stderrLines, realWrite;
+
+  const countingReader = (impl) => async () => { reads.push(1); return impl(); };
+  const writeLogin = (obj) => fs.writeFileSync(path.join(tmpHome, 'login.json'), typeof obj === 'string' ? obj : JSON.stringify(obj));
+
+  beforeEach(() => {
+    saved = {};
+    for (const k of ENV) { saved[k] = process.env[k]; delete process.env[k]; }
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-store-'));
+    process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
+    clearInjectedCredentials();
+    reads = [];
+    resetStoredCredentialsForTest({ read: countingReader(async () => null) });
+    resetPlaintextNoticeForTest();
+    stderrLines = [];
+    realWrite = process.stderr.write;
+    process.stderr.write = (chunk, ...rest) => { stderrLines.push(String(chunk)); return true; };
+  });
+  afterEach(() => {
+    process.stderr.write = realWrite;
+    for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    clearInjectedCredentials();
+    resetStoredCredentialsForTest();
+    resetPlaintextNoticeForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  describe('order, per field: injected > params > env > stored slot > login.json', () => {
+    it('stored slot beats login.json', async () => {
+      writeLogin(FILE);
+      setStoredCredentials(STORED);
+      assert.deepEqual(await resolveCredentialsWithGrace({}), { email: STORED.email, password: STORED.password, totpSecret: STORED.totpSecret });
+    });
+
+    it('env beats the stored slot', async () => {
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      process.env.AIRTABLE_PASSWORD = 'env-not-a-real-password';
+      process.env.AIRTABLE_TOTP_SECRET = 'ENVTOTPSECRET234';
+      setStoredCredentials(STORED);
+      assert.deepEqual(await resolveCredentialsWithGrace({}), { email: 'env@example.test', password: 'env-not-a-real-password', totpSecret: 'ENVTOTPSECRET234' });
+    });
+
+    it('explicit params beat env and the stored slot', async () => {
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      setStoredCredentials(STORED);
+      const out = await resolveCredentialsWithGrace({ email: 'param@example.test', password: 'param-pw', totpSecret: 'PARAMTOTP234' });
+      assert.deepEqual(out, { email: 'param@example.test', password: 'param-pw', totpSecret: 'PARAMTOTP234' });
+    });
+
+    it('the injected slot beats params, env and the stored slot', async () => {
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      setStoredCredentials(STORED);
+      setInjectedCredentials({ authMode: 'direct-login', email: 'inj@example.test', password: 'inj-pw', totpSecret: 'INJTOTP234' });
+      const out = await resolveCredentialsWithGrace({ email: 'param@example.test', password: 'param-pw' });
+      assert.deepEqual(out, { email: 'inj@example.test', password: 'inj-pw', totpSecret: 'INJTOTP234' });
+    });
+
+    it('is decided per field: email from env, password and TOTP from the stored slot', async () => {
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      setStoredCredentials(STORED);
+      assert.deepEqual(await resolveCredentialsWithGrace({}), { email: 'env@example.test', password: STORED.password, totpSecret: STORED.totpSecret });
+    });
+
+    it('a stored slot with only an email and password, plus a TOTP secret in login.json: the file is not consulted (as before)', async () => {
+      writeLogin(FILE);
+      setStoredCredentials({ email: STORED.email, password: STORED.password });
+      assert.deepEqual(await resolveCredentialsWithGrace({}), { email: STORED.email, password: STORED.password, totpSecret: null });
+    });
+
+    it('a stored byo cookie set is ignored by direct-login (fields it does not understand)', async () => {
+      setStoredCredentials({ authMode: 'byo', cookie: 'brw=1', csrf: 'C' });
+      await assert.rejects(() => resolveCredentialsWithGrace({}), /DIRECT_LOGIN_CREDENTIALS_MISSING/);
+    });
+  });
+
+  describe('the asynchronous entry point', () => {
+    it('a cold process with credentials only in the secure store: ONE read, and no wait for the push grace', async () => {
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      armPushGrace(5000);
+      const t0 = Date.now();
+      const out = await resolveCredentialsWithGrace({});
+      assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms: it waited for the grace window`);
+      assert.deepEqual(out, { email: STORED.email, password: STORED.password, totpSecret: STORED.totpSecret });
+      assert.equal(reads.length, 1);
+      await resolveCredentialsWithGrace({});
+      assert.equal(reads.length, 1, 'a second resolution must not read again');
+    });
+
+    it('the first resolution succeeding reads nothing and waits for nothing', async () => {
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      armPushGrace(5000);
+      const t0 = Date.now();
+      await resolveCredentialsWithGrace({ email: 'user@example.test', password: 'not-a-real-password' });
+      process.env.AIRTABLE_EMAIL = 'e@example.test';
+      process.env.AIRTABLE_PASSWORD = 'p';
+      await resolveCredentialsWithGrace({});
+      assert.equal(reads.length, 0);
+      assert.ok(Date.now() - t0 < 250);
+    });
+
+    it('an empty secure store falls through to the push grace, which still works', async () => {
+      armPushGrace(5000);
+      setTimeout(() => setInjectedCredentials({ authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password' }), 50);
+      const out = await resolveCredentialsWithGrace({});
+      assert.equal(out.email, 'user@example.test');
+      assert.equal(reads.length, 1);
+    });
+
+    it('an unavailable secure store is not an error: the MISSING message is thrown after the grace', async () => {
+      resetStoredCredentialsForTest({ read: async () => { throw Object.assign(new Error('secret-tool is not installed'), { code: 'SECURE_STORE_UNAVAILABLE' }); } });
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => err.message === MISSING);
+    });
+  });
+
+  describe('phases: environment first, then the secret store, then the plaintext file', () => {
+    it('cold process with BOTH a plaintext file and stored credentials: the stored ones win and no file notice is printed', async () => {
+      writeLogin(FILE);
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      const out = await resolveCredentialsWithGrace({});
+      assert.deepEqual(out, { email: STORED.email, password: STORED.password, totpSecret: STORED.totpSecret });
+      assert.equal(reads.length, 1);
+      assert.deepEqual(stderrLines, []);
+    });
+
+    it('cold process with only the file: one store read (nothing), then the file, with the notice', async () => {
+      writeLogin(FILE);
+      const out = await resolveCredentialsWithGrace({});
+      assert.deepEqual(out, { email: FILE.email, password: FILE.password, totpSecret: FILE.totpSecret });
+      assert.equal(reads.length, 1);
+      assert.equal(stderrLines.length, 1);
+      assert.match(stderrLines[0], /plaintext file .*login\.json/);
+    });
+
+    it('credentials complete from the environment: zero store reads, file not read', async () => {
+      writeLogin(FILE);
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      process.env.AIRTABLE_PASSWORD = 'env-pw';
+      armPushGrace(5000);
+      const t0 = Date.now();
+      const out = await resolveCredentialsWithGrace({});
+      assert.equal(out.email, 'env@example.test');
+      assert.equal(reads.length, 0);
+      assert.deepEqual(stderrLines, []);
+      assert.ok(Date.now() - t0 < 250);
+    });
+
+    it('decided per field: env email, stored password; the file is not consulted', async () => {
+      writeLogin(FILE);
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      resetStoredCredentialsForTest({ read: countingReader(async () => ({ password: STORED.password })) });
+      const out = await resolveCredentialsWithGrace({});
+      assert.deepEqual(out, { email: 'env@example.test', password: STORED.password, totpSecret: null });
+      assert.deepEqual(stderrLines, []);
+    });
+
+    it('a field the store lacks is completed by the file, after the store was read', async () => {
+      writeLogin(FILE);
+      resetStoredCredentialsForTest({ read: countingReader(async () => ({ email: STORED.email })) });
+      const out = await resolveCredentialsWithGrace({});
+      assert.equal(out.email, STORED.email);
+      assert.equal(out.password, FILE.password);
+      assert.equal(reads.length, 1);
+      assert.equal(stderrLines.length, 1);
+    });
+
+    it('nothing anywhere: the store is read once, the grace is waited out once, then MISSING', async () => {
+      armPushGrace(150);
+      const t0 = Date.now();
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => err.message === MISSING);
+      assert.equal(reads.length, 1);
+      assert.ok(Date.now() - t0 >= 120);
+    });
+
+    it('a push during the grace is found by the second round', async () => {
+      writeLogin(FILE);
+      fs.rmSync(path.join(tmpHome, 'login.json'));
+      armPushGrace(5000);
+      setTimeout(() => setInjectedCredentials({ authMode: 'direct-login', email: 'pushed@example.test', password: 'pushed-pw' }), 50);
+      const out = await resolveCredentialsWithGrace({});
+      assert.equal(out.email, 'pushed@example.test');
+      assert.equal(reads.length, 1);
+    });
+
+    it('a process that found nothing notices credentials saved later, after the re-read interval, without a restart', async () => {
+      let t = 5_000_000;
+      let answer = null;
+      resetStoredCredentialsForTest({ read: countingReader(async () => answer), now: () => t });
+      await assert.rejects(() => resolveCredentialsWithGrace({}), /DIRECT_LOGIN_CREDENTIALS_MISSING/);
+      answer = STORED; // `credentials set` in another terminal
+      await assert.rejects(() => resolveCredentialsWithGrace({}), /DIRECT_LOGIN_CREDENTIALS_MISSING/);
+      assert.equal(reads.length, 1, 'read again inside the interval');
+      t += 30_000;
+      const out = await resolveCredentialsWithGrace({});
+      assert.equal(out.email, STORED.email);
+      assert.equal(reads.length, 2);
+    });
+  });
+
+  describe('messages', () => {
+    it('DIRECT_LOGIN_CREDENTIALS_MISSING is exactly the new text, followed by the daemon hint', async () => {
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => err.message === MISSING);
+    });
+
+    it('the secure store holds credentials that cannot be decrypted -> the extra clause names the reason', async () => {
+      resetStoredCredentialsForTest({ read: async () => { throw Object.assign(new Error('the stored credentials cannot be decrypted\nsecond line'), { code: 'SECURE_STORE_UNREADABLE' }); } });
+      await assert.rejects(
+        () => resolveCredentialsWithGrace({}),
+        (err) => err.message === MISSING + " The operating system's secret store holds saved credentials that could not be decrypted (the stored credentials cannot be decrypted); save them again.",
+      );
+    });
+
+    it('a failed (not unreadable) read adds no clause', async () => {
+      resetStoredCredentialsForTest({ read: async () => { throw Object.assign(new Error('powershell exited 1'), { code: 'SECURE_STORE_FAILED' }); } });
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => err.message === MISSING);
+    });
+
+    it('a malformed login.json adds "(<path> exists but is not valid JSON.)"', async () => {
+      writeLogin('{ not json');
+      const file = path.join(tmpHome, 'login.json');
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => err.message === `${MISSING} (${file} exists but is not valid JSON.)`);
+    });
+
+    it('both clauses together: the unreadable store first, then the malformed file', async () => {
+      writeLogin('nope');
+      resetStoredCredentialsForTest({ read: async () => { throw Object.assign(new Error('cannot decrypt'), { code: 'SECURE_STORE_UNREADABLE' }); } });
+      const file = path.join(tmpHome, 'login.json');
+      await assert.rejects(
+        () => resolveCredentialsWithGrace({}),
+        (err) => err.message === `${MISSING} The operating system's secret store holds saved credentials that could not be decrypted (cannot decrypt); save them again. (${file} exists but is not valid JSON.)`,
+      );
+    });
+
+    it('a valid login.json that simply lacks the fields adds no clause', async () => {
+      writeLogin({ email: 'only-an-email@example.test' });
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => err.message === MISSING);
+    });
+
+    it('the message never names login.json as the place to put a password', async () => {
+      await assert.rejects(() => resolveCredentialsWithGrace({}), (err) => !/login\.json/.test(err.message));
+    });
+  });
+
+  describe('the plaintext login.json', () => {
+    it('is still read, and says so on stderr exactly once per process, without a credential value', async () => {
+      writeLogin(FILE);
+      const file = path.join(tmpHome, 'login.json');
+      const first = await resolveCredentialsWithGrace({});
+      await resolveCredentialsWithGrace({});
+      await resolveCredentialsWithGrace({});
+      assert.equal(first.email, FILE.email);
+      assert.equal(first.password, FILE.password);
+      assert.equal(first.totpSecret, FILE.totpSecret);
+      assert.deepEqual(stderrLines, [
+        `[airtable-mcp] credentials were read from the plaintext file ${file}. Move them to the operating system's secret store with \`npx airtable-user-mcp credentials set\` and delete the file.\n`,
+      ]);
+      const all = stderrLines.join('');
+      for (const v of Object.values(FILE)) assert.ok(!all.includes(v));
+    });
+
+    it('stays silent when the credentials come from anywhere else', async () => {
+      writeLogin(FILE);
+      setStoredCredentials(STORED);
+      await resolveCredentialsWithGrace({});
+      assert.deepEqual(stderrLines, []);
+    });
+
+    it('stays silent when the file was present but not needed (env supplied everything)', async () => {
+      writeLogin(FILE);
+      process.env.AIRTABLE_EMAIL = 'env@example.test';
+      process.env.AIRTABLE_PASSWORD = 'env-pw';
+      await resolveCredentialsWithGrace({});
+      assert.deepEqual(stderrLines, []);
+    });
+  });
+
+  describe('auth.js reaches the same resolution (the guarded login)', () => {
+    it('_loginGuarded resolves stored credentials and hands exactly that set to the login', async () => {
+      resetStoredCredentialsForTest({ read: countingReader(async () => STORED) });
+      process.env.AIRTABLE_AUTH_MODE = 'direct-login';
+      let received;
+      const auth = new AirtableAuth({
+        directLogin: async (arg) => { received = arg; return { cookieHeader: 'brw=1', csrfToken: 'C', userId: null }; },
+      });
+      armPushGrace(5000);
+      const t0 = Date.now();
+      await auth._loginGuarded();
+      assert.ok(Date.now() - t0 < 1000);
+      assert.equal(reads.length, 1);
+      assert.deepEqual(received.credentials, { email: STORED.email, password: STORED.password, totpSecret: STORED.totpSecret });
+    });
   });
 });

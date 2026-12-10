@@ -50,7 +50,7 @@ export function makeDashboardState(overrides: DashboardStateOverrides = {}): Das
         },
       },
       serverSource: 'bundled', daemonPort: 8723, authMode: 'browser', httpClient: 'fetch',
-      useDaemon: true, browserIdleParkMinutes: 30,
+      useDaemon: true, persistCredentials: false, browserIdleParkMinutes: 30,
     },
     ai: { autoInstallFiles: true, installScope: 'global' },
     formula: { formatterVersion: 'v2' },

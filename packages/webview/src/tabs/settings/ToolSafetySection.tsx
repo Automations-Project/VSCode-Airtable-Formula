@@ -38,7 +38,7 @@ const CATEGORIES: readonly CategoryRow[] = [
   { key: 'recordDestructive', label: 'Record Destructive', description: 'Deletes records: delete_records — batch record deletion (1 tool)' },
   { key: 'sync', label: 'Sync', description: 'sync_base — plan/diff/status are read-only; apply mutates the destination and can delete under policy=mirror (1 tool)' },
   { key: 'localWrite', label: 'Local File Write', description: 'download_formula_field, download_base_formulas — read formulas from Airtable and WRITE .formula files to a path the caller chooses. Not part of read-only (2 tools)' },
-  { key: 'daemon', label: 'Daemon Control', description: 'manage_daemon — status is read-only diagnostics; start / restart / stop / tunnel / token_rotate control the MCP server process itself (1 tool)' },
+  { key: 'daemon', label: 'Daemon Control', description: 'Gates the control actions of manage_daemon: start / restart / stop / tunnel / token_rotate (status and doctor are always available) (1 tool)' },
 ];
 
 function OpenToolConfig() {

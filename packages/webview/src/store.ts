@@ -165,6 +165,7 @@ const defaultSettings: SettingsSnapshot = {
     authMode:     'browser' as const,
     httpClient:   'fetch' as const,
     useDaemon:    true,
+    persistCredentials: false,
     browserIdleParkMinutes: 30,
   },
   ai:      { autoInstallFiles: true, installScope: 'global' },

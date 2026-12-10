@@ -171,6 +171,44 @@ describe('runRecords — mid-run session death aborts the whole job (C)', () => 
     assert.equal(deleteLog.length, 0, 'prune skipped even when isSessionDead() is false but a SESSION_INVALID error propagated');
   });
 
+  // Guard errors and classified login errors reach the records job WITHOUT a SESSION_INVALID
+  // prefix (auth.js rethrows them unwrapped so their codes survive). Each still means the
+  // login was refused, so the job must stop at once instead of writing rows as warnings.
+  for (const code of [
+    'CREDENTIALS_REJECTED', 'LOGIN_BLOCKED', 'LOGIN_BUDGET_EXHAUSTED', 'LOGIN_CHALLENGED', 'LOGIN_BACKOFF',
+    'DIRECT_LOGIN_BAD_CREDENTIALS', 'DIRECT_LOGIN_CHALLENGED', 'DIRECT_LOGIN_2FA_REQUIRED', 'DIRECT_LOGIN_NETWORK',
+    'DIRECT_LOGIN_TOTP_SECRET_INVALID', 'BYO_CREDENTIALS_EXPIRED',
+  ]) {
+    for (const how of ['thrown by the batch', 'swallowed into a per-row failure']) {
+      it(`${code} ${how} aborts the job and skips prune`, async () => {
+        const auth = makeAuth();                      // isSessionDead() stays false
+        const deleteLog = [];
+        const creates = [];
+        const text = `${code}: the login was refused`;
+        const client = {
+          auth,
+          createRecords: how === 'thrown by the batch'
+            ? async (appId, tableId, rows) => { creates.push(rows.length); throw Object.assign(new Error(text), { code }); }
+            : async (appId, tableId, rows) => { creates.push(rows.length); return { created: [], failed: rows.map((r) => ({ sourceKey: r.sourceKey, error: text })) }; },
+          updateRecords: async () => ({ updated: [], failed: [] }),
+          addLinkItems: async () => ({ ok: true }),
+          deleteRecords: async (...a) => { deleteLog.push(a); return { deleted: 0 }; },
+          getView: async () => ({}),
+          updateViewFilters: async () => ({ ok: true }),
+        };
+        const result = makeResult();
+        const { limiter, journal, persist } = makeInfra();
+        const out = await runRecords({
+          client, srcSnapshot: makeSrcSnapshot(120), destSnapshot: makeDestSnapshot(), idmap: makeIdmap(),
+          policy: 'mirror', confirmDeletions: true, limiter, journal, persist, result,
+        });
+        assert.equal(out.aborted, true);
+        assert.equal(creates.length, 1, 'stopped at the first chunk instead of walking all 120 rows');
+        assert.equal(deleteLog.length, 0);
+      });
+    }
+  }
+
   it('tail safety-net: a session death that surfaces only in reapplyViewFilters still skips prune', async () => {
     // reapplyViewFilters swallows a failed getView as a per-view warning (never sets aborted).
     // If the session died there, the final breaker re-check before pruneRecords must catch it —

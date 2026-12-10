@@ -21,7 +21,20 @@ import { withToolDispatchContext } from '../page-scheduler.js';
 import { ensureToken, rotateToken, getTokenPath, onTokenRotate } from './token.js';
 import { discardDaemonExit, takeDaemonExit, withDaemonExitOwner } from './exit-intent.js';
 import { clearStopSentinel, writeStopSentinel } from './stop-sentinel.js';
-import { setInjectedCredentials, armPushGrace } from './cred-store.js';
+import {
+  setInjectedCredentials,
+  clearInjectedCredentials,
+  getInjectedCredentials,
+  setStoredCredentials,
+  getStoredCredentialsStatus,
+  armPushGrace,
+} from './cred-store.js';
+import {
+  describeSecureStore,
+  readSecureCredentials,
+  writeSecureCredentials,
+  deleteSecureCredentials,
+} from '../secure-store.js';
 import { getTunnelProvider, writeTunnelSettings } from './tunnel-providers/index.js';
 import {
   runCloudflaredLogin,
@@ -208,6 +221,10 @@ body{min-height:100vh;display:flex;flex-direction:column;align-items:center;just
 </html>`;
 }
 
+// POST /daemon/auth-credentials: at most this many requests per window (see credentialRateLimit below).
+const CREDENTIAL_RATE_LIMIT_MAX = 30;
+const CREDENTIAL_RATE_LIMIT_WINDOW_MS = 60_000;
+
 // How long stop() lets in-flight requests finish before dropping their sockets.
 const IN_FLIGHT_GRACE_MS = 2_000;
 
@@ -231,6 +248,13 @@ export async function startDaemonServer(options = {}) {
   // that arrives sooner waits for that push instead of failing (cred-store.js).
   armPushGrace(options.credPushGraceMs ?? 10_000);
   const version = options.version ?? resolveServerVersion();
+  // The operating system's secret store. Injectable so tests never touch a real one.
+  const secureStore = options.secureStore ?? {
+    read: readSecureCredentials,
+    write: writeSecureCredentials,
+    delete: deleteSecureCredentials,
+    describe: describeSecureStore,
+  };
   const tokenPath = getTokenPath(options.configDir);
   const initialToken = options.bearerToken
     ? {
@@ -401,6 +425,14 @@ export async function startDaemonServer(options = {}) {
     next();
   };
 
+  // true only when the injected slot could actually log in: email + password, or a cookie.
+  const hasUsableInjectedCredentials = () => {
+    const slot = getInjectedCredentials();
+    if (!slot) return false;
+    const filled = (v) => typeof v === 'string' && v.trim() !== '';
+    return (filled(slot.email) && filled(slot.password)) || filled(slot.cookie);
+  };
+
   const getHealth = () => ({
     ok: true,
     // true once stop() has begun: the daemon still answers (and still proves its
@@ -431,6 +463,12 @@ export async function startDaemonServer(options = {}) {
     authMode: (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
     httpClient: process.env.AIRTABLE_HTTP_CLIENT || 'fetch',
     configDir: options.configDir ?? null,
+    // Where the daemon's credentials stand, from MEMORY only: health is polled
+    // constantly and must never start an OS tool. `credentialStore` is the
+    // secret-store slot's state ('not-read' | 'loaded' | 'empty' | 'unavailable' |
+    // 'unreadable' | 'failed') and never carries a value.
+    credentialStore: getStoredCredentialsStatus(),
+    credentialsInjected: hasUsableInjectedCredentials(),
     // Shared page/auth pipeline busy snapshot (tool name when runInToolContext is set).
     pageBusy: auth?.getBusyState?.() ?? {
       busy: false,
@@ -506,24 +544,117 @@ export async function startDaemonServer(options = {}) {
   // POST /daemon/auth-credentials (C2) — runtime credential channel.
   // The extension pushes byo/direct-login creds here instead of via env/disk
   // (the daemon deliberately gets no creds in its environment). The body is
-  // stored IN MEMORY ONLY (src/daemon/cred-store.js) — NEVER persisted, NEVER
-  // logged. Do not console.log / trace the body or any field value below.
-  app.post('/daemon/auth-credentials', requireBearer, async (req, res) => {
+  // stored IN MEMORY (src/daemon/cred-store.js), and written to the operating
+  // system's secret store (src/secure-store.js) ONLY when the caller says
+  // `persist: true`; `persist` absent touches no store (older extensions),
+  // `persist: false` deletes it, and `clear: true` forgets everything. NEVER
+  // logged, never echoed. Do not console.log / trace the body or any field
+  // value below.
+  const CREDENTIAL_FIELDS = ['cookie', 'csrf', 'email', 'password', 'totpSecret'];
+
+  // Invalidate the CURRENT auth session so the next API call re-inits and
+  // picks up the freshly-injected creds. Mirror getClient()'s lazy pattern
+  // (create auth if absent), then reset the session state. AirtableAuth has
+  // no single reset method that also clears _credentials, so we reset the
+  // fields directly: for byo/direct-login, ensureLoggedIn() re-runs
+  // _doInit whenever _credentials is null (which re-reads cred-store first);
+  // isLoggedIn=false covers the browser path. We do NOT launch the browser
+  // here — clearing clientInitPromise only marks the client stale so the
+  // NEXT getClient() (i.e. the next MCP tool call) rebuilds it.
+  const resetAuthSession = () => {
+    if (!auth) { auth = new AirtableAuth(); }
+    auth.isLoggedIn = false;
+    auth._credentials = null;
+    auth.csrfToken = null;
+    auth.resetSessionHealth?.(); // clear the dead-session circuit-breaker
+    clientInitPromise = null;
+  };
+
+  // "CODE: first line" of a secure-store failure (secure-store.js promises no
+  // secret in either; the line is still cut to one line and 200 chars).
+  const describeStoreError = (error) => {
+    const line = String(error?.message ?? error ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? '';
+    return `${error?.code ?? 'SECURE_STORE_FAILED'}: ${line.slice(0, 200)}`;
+  };
+
+  // Rate limit for POST /daemon/auth-credentials. Each accepted request can start an OS
+  // tool (PowerShell / security / secret-tool) through the secret store and resets the
+  // daemon's session, so something that holds the bearer token must not be able to do it
+  // without bound. Fixed window: CREDENTIAL_RATE_LIMIT_MAX requests per
+  // CREDENTIAL_RATE_LIMIT_WINDOW_MS (`options.credentialRateLimit = { max, windowMs, now }`
+  // overrides them, for tests). It runs after requireBearer and counts EVERY request that
+  // passed it, whatever its outcome, and answers 429 before the body is validated or
+  // anything is changed. Hand-written on purpose (no new dependency): CodeQL's
+  // js/missing-rate-limiting only recognises library middlewares, so its alert on this
+  // route may stay open until it is dismissed or a recognised library is used.
+  const credentialLimit = options.credentialRateLimit ?? {};
+  const credentialLimitMax = credentialLimit.max ?? CREDENTIAL_RATE_LIMIT_MAX;
+  const credentialLimitWindowMs = credentialLimit.windowMs ?? CREDENTIAL_RATE_LIMIT_WINDOW_MS;
+  const credentialLimitNow = credentialLimit.now ?? Date.now;
+  let credentialWindowStart = 0;
+  let credentialWindowCount = 0;
+  const credentialRateLimit = (_req, res, next) => {
+    const at = credentialLimitNow();
+    if (credentialWindowCount === 0 || at - credentialWindowStart >= credentialLimitWindowMs) {
+      credentialWindowStart = at;
+      credentialWindowCount = 0;
+    }
+    if (credentialWindowCount >= credentialLimitMax) {
+      const retryAfterS = Math.max(1, Math.ceil((credentialWindowStart + credentialLimitWindowMs - at) / 1000));
+      res.setHeader('Retry-After', String(retryAfterS));
+      res.status(429).json({ error: 'rate_limited', message: 'Too many credential updates; retry later.' });
+      return;
+    }
+    credentialWindowCount += 1;
+    next();
+  };
+
+  app.post('/daemon/auth-credentials', requireBearer, credentialRateLimit, async (req, res) => {
     try {
       const body = req.body ?? {};
-      const { authMode } = body;
-      if (authMode !== 'byo' && authMode !== 'direct-login') {
-        res.status(400).json({ ok: false, error: "authMode must be 'byo' or 'direct-login'" });
+      const { authMode, persist, clear, userInitiated } = body;
+      const bad = (error) => res.status(400).json({ ok: false, error });
+
+      if (clear !== undefined && typeof clear !== 'boolean') return bad('clear must be a boolean');
+      if (persist !== undefined && typeof persist !== 'boolean') return bad('persist must be a boolean');
+      if (userInitiated !== undefined && typeof userInitiated !== 'boolean') return bad('userInitiated must be a boolean');
+
+      if (clear === true) {
+        if (authMode !== undefined || persist !== undefined || userInitiated !== undefined || CREDENTIAL_FIELDS.some((key) => body[key] !== undefined)) {
+          return bad('clear cannot be combined with credential fields, persist or userInitiated');
+        }
+        // Forget everything. clearInjectedCredentials() also closes the push
+        // grace window and releases anyone waiting on it, so no waiter hangs.
+        clearInjectedCredentials();
+        resetAuthSession();
+        const reply = { ok: true, cleared: true, storeCleared: false };
+        try {
+          reply.storeCleared = Boolean(await secureStore.delete({ configDir: options.configDir }));
+          setStoredCredentials(null);
+        } catch (error) {
+          reply.persistError = describeStoreError(error);
+        }
+        res.json(reply);
         return;
+      }
+
+      if (authMode !== 'byo' && authMode !== 'direct-login') {
+        return bad("authMode must be 'byo' or 'direct-login'");
       }
       // Basic shape validation only — string-typed secrets, values never
       // inspected/logged (avoid leaking a secret into an error message).
-      for (const key of ['cookie', 'csrf', 'email', 'password', 'totpSecret']) {
-        if (body[key] !== undefined && typeof body[key] !== 'string') {
-          res.status(400).json({ ok: false, error: `${key} must be a string` });
-          return;
-        }
+      for (const key of CREDENTIAL_FIELDS) {
+        if (body[key] !== undefined && typeof body[key] !== 'string') return bad(`${key} must be a string`);
       }
+      // A push that is not a `clear` must carry what its mode needs. Anyone who can
+      // read daemon.lock holds the bearer token; a push without credentials would
+      // replace the injected slot with nothing, lift the login guard, and with
+      // `persist` overwrite the saved credentials. Checked before ANY side effect.
+      const has = (key) => typeof body[key] === 'string' && body[key].trim() !== '';
+      if (authMode === 'direct-login' && !(has('email') && has('password'))) {
+        return bad('direct-login credentials need email and password');
+      }
+      if (authMode === 'byo' && !has('cookie')) return bad('byo credentials need cookie');
 
       setInjectedCredentials({
         authMode,
@@ -533,24 +664,43 @@ export async function startDaemonServer(options = {}) {
         password: body.password,
         totpSecret: body.totpSecret,
       });
+      // Before any secret-store await: a tool call that lands during a slow
+      // write must not run on the session the old credentials made.
+      resetAuthSession();
+      // `userInitiated`: a person saved or entered these credentials just now (not the
+      // editor re-sending what it already had), so the auth object may lift its
+      // login-attempt guard (what exactly it clears is decided in auth.js, not here).
+      // Only reached by a push that passed the checks above, i.e. one that carries
+      // credentials. Optional call: an auth object without the method is left alone,
+      // and a failing guard store must not fail a push that worked.
+      if (userInitiated === true) {
+        try { auth.noteUserSuppliedCredentials?.(); } catch { /* the push itself succeeded */ }
+      }
 
-      // Invalidate the CURRENT auth session so the next API call re-inits and
-      // picks up the freshly-injected creds. Mirror getClient()'s lazy pattern
-      // (create auth if absent), then reset the session state. AirtableAuth has
-      // no single reset method that also clears _credentials, so we reset the
-      // fields directly: for byo/direct-login, ensureLoggedIn() re-runs
-      // _doInit whenever _credentials is null (which re-reads cred-store first);
-      // isLoggedIn=false covers the browser path. We do NOT launch the browser
-      // here — clearing clientInitPromise only marks the client stale so the
-      // NEXT getClient() (i.e. the next MCP tool call) rebuilds it.
-      if (!auth) { auth = new AirtableAuth(); }
-      auth.isLoggedIn = false;
-      auth._credentials = null;
-      auth.csrfToken = null;
-      auth.resetSessionHealth?.(); // clear the dead-session circuit-breaker
-      clientInitPromise = null;
-
-      res.json({ ok: true });
+      const reply = { ok: true };
+      if (persist === true) {
+        // Only the fields that were pushed.
+        const toStore = { authMode };
+        for (const key of CREDENTIAL_FIELDS) if (body[key] !== undefined) toStore[key] = body[key];
+        try {
+          const written = await secureStore.write(toStore, { configDir: options.configDir });
+          setStoredCredentials(toStore, { backend: written?.backend ?? null });
+          reply.persisted = true;
+          reply.store = written?.backend ?? null;
+        } catch (error) {
+          reply.persisted = false;
+          reply.persistError = describeStoreError(error);
+        }
+      } else if (persist === false) {
+        reply.persisted = false;
+        try {
+          reply.storeCleared = Boolean(await secureStore.delete({ configDir: options.configDir }));
+          setStoredCredentials(null);
+        } catch (error) {
+          reply.persistError = describeStoreError(error);
+        }
+      }
+      res.json(reply);
     } catch (error) {
       res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }

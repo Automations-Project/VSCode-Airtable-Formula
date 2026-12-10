@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { scrubbedEnv } from './scrub-env.js';
+import { describeSecureStore, readSecureCredentials, writeSecureCredentials, deleteSecureCredentials } from '../src/secure-store.js';
 
 /**
  * `airtable-user-mcp logout` used to delete the Chrome profile directory and
@@ -32,11 +34,12 @@ function logout() {
   return execFileSync(process.execPath, [ENTRY, 'logout'], {
     encoding: 'utf8',
     timeout: 30_000,
-    env: {
-      ...process.env,
+    // No AIRTABLE_* from the developer's shell: AIRTABLE_PROFILE_DIR is the
+    // directory logout deletes.
+    env: scrubbedEnv({
       AIRTABLE_USER_MCP_HOME: HOME,
       AIRTABLE_PROFILE_DIR: PROFILE,
-    },
+    }),
   });
 }
 
@@ -57,7 +60,11 @@ before(() => {
   assert.equal(fs.existsSync(ENTRY), true);
 });
 
-after(() => fs.rmSync(HOME, { recursive: true, force: true }));
+after(async () => {
+  // Anything a test stored in the real secret store under this temp home.
+  try { await deleteSecureCredentials({ configDir: HOME }); } catch { /* store unavailable */ }
+  fs.rmSync(HOME, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   fs.mkdirSync(PROFILE, { recursive: true });
@@ -116,5 +123,29 @@ describe('cli logout', () => {
     assert.doesNotMatch(block, /write\(\s*'No session to clear/);
     assert.match(block, /Could not clear the browser session/);
     assert.match(block, /stopDaemon/);
+  });
+
+  it('removes the credentials saved in the operating system secret store', async () => {
+    const store = await describeSecureStore({ configDir: HOME });
+    if (!store.available) {
+      // Nothing can have been saved here, so logout must behave exactly as before.
+      console.log(`# secure store unavailable (${store.backend ?? 'none'}: ${store.reason}): checking only that logout still succeeds`);
+      const out = logout();
+      assert.match(out, /Browser session cleared/);
+      assert.doesNotMatch(out, /Saved credentials removed/);
+      return;
+    }
+    console.log(`# secure store available (${store.backend}): exercising the REAL store under a temp home`);
+    await writeSecureCredentials({ authMode: 'byo', cookie: 'fake-cookie=not-a-real-session' }, { configDir: HOME });
+    assert.equal((await readSecureCredentials({ configDir: HOME })).authMode, 'byo', 'the copy must exist before logout');
+
+    const out = logout();
+
+    assert.match(out, new RegExp(`Saved credentials removed from ${store.backend}\\.`));
+    assert.equal(await readSecureCredentials({ configDir: HOME }), null, 'the saved copy must be gone after logout');
+  });
+
+  it('prints no "credentials removed" line when nothing was saved', () => {
+    assert.doesNotMatch(logout(), /Saved credentials removed/);
   });
 });

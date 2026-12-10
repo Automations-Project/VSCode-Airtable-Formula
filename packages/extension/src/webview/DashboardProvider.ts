@@ -25,11 +25,12 @@ import { skillEnv } from '../skills/host-env.js';
 import { getSettings, updateWebviewSetting, type HostBrowserChoice } from '../settings.js';
 import { getBundledServerPath, getServerEntry } from '../mcp/server-path.js';
 import { detectAllBrowsers } from '../mcp/browser-detect.js';
+import { clearStoredCredentialsOrWarn } from '../mcp/credentials-clear.js';
 import { exportDebugLog } from '../debug/exporter.js';
 import type { AuthManager } from '../mcp/auth-manager.js';
 import type { ToolProfileManager } from '../mcp/tool-profile.js';
 import type { DebugCollector } from '../debug/collector.js';
-import type { DaemonManager } from '../mcp/daemon-manager.js';
+import { DAEMON_TOO_OLD_FOR_STORE, type DaemonManager } from '../mcp/daemon-manager.js';
 import { BUILTIN_NAMES } from '../mcp/prompt-defs.js';
 import { readMergedPrompts, normalizePromptsConfig, type PromptsConfig } from '../mcp/prompts-state.js';
 
@@ -202,6 +203,7 @@ export type ConfigurationSideEffectKey =
   | 'mcp.authMode'
   | 'mcp.httpClient'
   | 'mcp.browserIdleParkMinutes'
+  | 'mcp.persistCredentials'
   | 'debug.enabled'
   | 'debug.bufferSize';
 
@@ -265,6 +267,8 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       const dm = this._daemonManager;
       const mcp = getSettings().mcp;
       if (!dm || !mcp.useDaemon) return;
+      // A daemon restarted onto the updated server makes the mismatch check moot (it matches by construction).
+      if (await this._restartStaleDaemon(dm, mcp.serverSource)) return;
       const message = await dm.takeConfigMismatchWarning({ authMode: mcp.authMode, httpClient: mcp.httpClient });
       if (!message) return;
       // Not awaited: the toast stays up until dismissed, and the callers chain more work behind us.
@@ -277,6 +281,82 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
     } catch (err) {
       console.warn('[DashboardProvider] daemon config check failed:', err instanceof Error ? err.message : 'unknown error');
     }
+  }
+
+  /**
+   * The daemon is a detached process that outlives an extension update, so it keeps serving the OLD
+   * bundled server until something restarts it. When it reports an older server version than the one
+   * bundled here:
+   *  - and it is evidently the editor's own kind (same authMode / httpClient / configDir, see
+   *    DaemonManager.takeStaleDaemonAction): restart it (at most once per 10 minutes) and read the daemon
+   *    that is running AFTERWARDS, claiming success only when it reports the bundled version. If it is
+   *    still older (something brought another daemon back in the gap) say so and never retry this session;
+   *  - otherwise another app started it (it runs under THAT app's environment): restarting from here would
+   *    replace that configuration, so warn once per daemon and offer the button.
+   * Bundled source only: with `npx` the bundled version is not what the daemon should be running.
+   * Returns true when this took care of the daemon (so the config-mismatch warning is not stacked on it).
+   * Never throws; a failed restart is not retried.
+   */
+  private async _restartStaleDaemon(dm: DaemonManager, serverSource: string): Promise<boolean> {
+    try {
+      if (serverSource !== 'bundled') return false;
+      const health = await dm.getDaemonHealth();
+      if (!health) return false;
+      const bundled = await this.readBundledMcpVersion();
+      const mcp = getSettings().mcp;
+      const decision = dm.takeStaleDaemonAction(health, bundled, { authMode: mcp.authMode, httpClient: mcp.httpClient });
+      if (!decision) return false;
+      if (decision.action === 'quiet') return true;
+      if (decision.action === 'warn') {
+        this._offerStaleDaemonRestart(dm, decision.daemonVersion, bundled);
+        return true;
+      }
+      const old = decision.daemonVersion;
+      try {
+        await dm.restartDaemon();
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        void Promise.resolve(vscode.window.showWarningMessage(
+          `The Airtable MCP daemon is still running the older server (${old}, updated: ${bundled}) and could not be restarted: ${reason}`,
+          'Restart daemon',
+        )).then(async (choice) => {
+          if (choice !== 'Restart daemon') return;
+          try { await dm.restartDaemon(); } catch (e) {
+            vscode.window.showErrorMessage(`Daemon restart failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        });
+        return true;
+      }
+      // restartDaemon stops, waits, then adopts WHATEVER daemon is there: another app's proxy may have
+      // respawned its own older one in the gap. Believe the daemon that is running, not the restart.
+      const after = await dm.getDaemonHealth().catch(() => null);
+      const now = typeof after?.version === 'string' ? after.version : null;
+      if (now !== null && now === bundled) {
+        void Promise.resolve(vscode.window.showInformationMessage(
+          `Restarted the Airtable MCP daemon so it runs the updated server (${old} → ${now}).`,
+        ));
+      } else {
+        dm.giveUpStaleRestart(typeof after?.uuid === 'string' ? after.uuid : null);
+        this._offerStaleDaemonRestart(dm, now ?? 'unknown', bundled);
+      }
+      return true;
+    } catch (err) {
+      console.warn('[DashboardProvider] stale daemon check failed:', err instanceof Error ? err.message : 'unknown error');
+      return false;
+    }
+  }
+
+  /** The "runs an older server and was started by another app" warning, with the Restart daemon button. */
+  private _offerStaleDaemonRestart(dm: DaemonManager, daemonVersion: string, bundled: string): void {
+    void Promise.resolve(vscode.window.showWarningMessage(
+      `The Airtable MCP daemon was started by another app and runs an older server (${daemonVersion}; this editor bundles ${bundled}). Restart it to use the new server; that will also apply this editor's settings.`,
+      'Restart daemon',
+    )).then(async (choice) => {
+      if (choice !== 'Restart daemon') return;
+      try { await dm.restartDaemon(); } catch (e) {
+        vscode.window.showErrorMessage(`Daemon restart failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    });
   }
 
   /** The MCP-definitions change emitter — firing it makes VS Code re-provision the MCP servers,
@@ -400,7 +480,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
     const current = this.settingEffects.get(key);
     if (current) return current;
 
-    const running = this.performConfigurationSideEffect(key).finally(() => {
+    const running = this.runEffectUntilSettled(key).finally(() => {
       setTimeout(() => {
         if (this.settingEffects.get(key) === running) {
           this.settingEffects.delete(key);
@@ -409,6 +489,37 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
     });
     this.settingEffects.set(key, running);
     return running;
+  }
+
+  /** The value of the setting behind `key` right now (what an effect for it acts on). */
+  private configurationEffectValue(key: ConfigurationSideEffectKey): unknown {
+    const settings = getSettings();
+    switch (key) {
+      case 'auth.autoRefresh': return settings.auth.autoRefresh;
+      case 'auth.refreshIntervalHours': return settings.auth.refreshIntervalHours;
+      case 'mcp.serverSource': return settings.mcp.serverSource;
+      case 'mcp.authMode': return settings.mcp.authMode;
+      case 'mcp.httpClient': return settings.mcp.httpClient;
+      case 'mcp.browserIdleParkMinutes': return settings.mcp.browserIdleParkMinutes;
+      case 'mcp.persistCredentials': return settings.mcp.persistCredentials;
+      case 'debug.enabled': return settings.debug.enabled;
+      case 'debug.bufferSize': return settings.debug.bufferSize;
+    }
+  }
+
+  /**
+   * One effect per key at a time (the dashboard handler and onDidChangeConfiguration both fire it), but a
+   * call that joins one in flight must not lose its newer value: when an effect finishes, run it again if
+   * the setting no longer holds what it acted on, until they agree. Without this, switching "Keep
+   * credentials" on and quickly off left the credentials stored, and an authMode changed during a daemon
+   * restart was never applied. Bounded, in case something keeps flipping the setting.
+   */
+  private async runEffectUntilSettled(key: ConfigurationSideEffectKey): Promise<void> {
+    for (let run = 0; run < 5; run++) {
+      const acted = this.configurationEffectValue(key);
+      await this.performConfigurationSideEffect(key);
+      if (Object.is(this.configurationEffectValue(key), acted)) return;
+    }
   }
 
   private async performConfigurationSideEffect(
@@ -426,6 +537,9 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       case 'mcp.httpClient':
       case 'mcp.browserIdleParkMinutes':
         await this.applyTransportSettingChange();
+        return;
+      case 'mcp.persistCredentials':
+        await this.applyPersistCredentialsChange();
         return;
       case 'debug.enabled':
         if (this._debugCollector) {
@@ -446,42 +560,84 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
    * channel. Fully best-effort: every await is guarded and nothing throws to the
    * webview. No secret value is ever logged.
    */
-  private async _pushDaemonCredsIfNeeded(): Promise<boolean> {
+  private async _pushDaemonCredsIfNeeded(opts?: { userInitiated?: boolean }): Promise<boolean> {
+    return (await this._pushDaemonCreds(undefined, opts)) !== 'failed';
+  }
+
+  /**
+   * The push behind `_pushDaemonCredsIfNeeded`, saying what happened:
+   *   'pushed'  — a healthy daemon took the credentials,
+   *   'skipped' — nothing was sent (no healthy daemon, no byo/direct-login, no stored credentials),
+   *   'failed'  — a push was attempted and not confirmed,
+   *   'store-uncleared' — a `persist:false` push was delivered but the daemon could not delete its
+   *               stored copy (the caller falls back to the bundled `credentials clear`),
+   *   'daemon-too-old' — a push that carried `persist` came back without a `persisted` field: the daemon
+   *               predates the feature and neither saved nor deleted anything.
+   *
+   * `persist` is the "Keep credentials for the daemon" instruction sent with the credentials: left
+   * undefined it follows the setting (ON → `persist: true` on every push, so the stored copy follows a
+   * changed password; OFF → no `persist` key at all, so a copy the user saved with the server's own CLI
+   * is never deleted by the extension). Only turning the setting off passes `false` explicitly.
+   *
+   * `opts.userInitiated` is true ONLY for a push that is the direct result of a person saving
+   * credentials (the two save handlers). Every automatic push (activation, lockfile watch, visibility,
+   * daemon start, transport/persist setting changes) leaves it off: the daemon re-arms its
+   * login-attempt limit on a user-initiated save, and each daemon restart must not reset it.
+   */
+  private async _pushDaemonCreds(
+    persist?: boolean,
+    opts?: { userInitiated?: boolean },
+  ): Promise<'pushed' | 'skipped' | 'failed' | 'store-uncleared' | 'daemon-too-old'> {
     try {
       const settings = getSettings();
       const authMode = settings.mcp.authMode;
-      // Nothing to push in these cases — treat as success (true).
-      if (!settings.mcp.useDaemon) return true;
-      if (authMode !== 'byo' && authMode !== 'direct-login') return true;
+      // Nothing to push in these cases.
+      if (!settings.mcp.useDaemon) return 'skipped';
+      if (authMode !== 'byo' && authMode !== 'direct-login') return 'skipped';
 
       const dm = this._daemonManager;
       const am = this.authManager;
-      if (!dm || !am) return true;
+      if (!dm || !am) return 'skipped';
 
       // Only push to a daemon that is actually up AND healthy. Pushing to a still-starting daemon
       // is pointless, and — critically — must never itself cause a spawn: this runs from the
       // lockfile watcher, so a spawn here would rewrite the lockfile and re-fire the watcher.
       const status = await dm.getDaemonStatus();
-      if (!status.running || !status.healthy) return true;
+      if (!status.running || !status.healthy) return 'skipped';
 
+      const wantPersist = persist ?? (settings.mcp.persistCredentials ? true : undefined);
+      const persistField = wantPersist === undefined ? {} : { persist: wantPersist };
+
+      const pushOpts = { userInitiated: opts?.userInitiated === true };
+      let result: { delivered: boolean; storeError?: string };
       if (authMode === 'byo') {
         const cookie = await am.getCookie();
-        if (!cookie) return true;
+        // A missing or blank cookie is not a set the daemon accepts (400): nothing to push.
+        if (!cookie || !cookie.trim()) return 'skipped';
         // CSRF is auto-scraped server-side from the cookie's session — not stored/sent here.
         // false ONLY when a real push failed.
-        return await dm.pushAuthCredentials({ authMode, cookie });
+        result = await dm.pushAuthCredentialsDetailed({ authMode, cookie, ...persistField }, pushOpts);
       } else {
         // { ensureDaemon: false }: we already confirmed the daemon is healthy above; never let the
         // credential read spawn one (that is the runaway-loop trigger).
         const creds = await am.getCredentials({ ensureDaemon: false });
-        if (!creds) return true;
-        return await dm.pushAuthCredentials({
+        // Email AND password, both non-blank, or no push at all (the daemon answers 400 otherwise and an
+        // earlier daemon would have replaced its credentials with nothing).
+        if (!creds || !creds.email?.trim() || !creds.password?.trim()) return 'skipped';
+        result = await dm.pushAuthCredentialsDetailed({
           authMode,
           email: creds.email,
           password: creds.password,
-          ...(creds.otpSecret ? { totpSecret: creds.otpSecret } : {}),
-        });
+          ...(creds.otpSecret?.trim() ? { totpSecret: creds.otpSecret } : {}),
+          ...persistField,
+        }, pushOpts);
       }
+      if (!result.delivered) return 'failed';
+      if (result.storeError === DAEMON_TOO_OLD_FOR_STORE) {
+        if (wantPersist === true) await this._warnOldDaemonCannotPersist(dm);
+        return 'daemon-too-old';
+      }
+      return result.storeError !== undefined ? 'store-uncleared' : 'pushed';
     } catch (err) {
       // An unexpected throw means delivery could NOT be confirmed — report it as a failure so the
       // explicit-action callers (saveCookie/saveCredentials/authMode change) can warn the user. The
@@ -489,8 +645,63 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       // adds noise there. Log the error (message only — the secret payload is never logged, here or
       // in pushAuthCredentials) for diagnosis.
       console.warn('[DashboardProvider] credential push threw:', err instanceof Error ? err.message : 'unknown error');
-      return false;
+      return 'failed';
     }
+  }
+
+  private _oldDaemonStoreWarned = false;
+
+  /**
+   * "Keep credentials for the daemon" is on and the daemon answered like one that predates it: nothing
+   * was saved. A daemon older than the bundled server is about to be restarted (or the user is offered
+   * the restart) by the update path, which makes the next push carry the setting; say nothing then.
+   * Otherwise ONE warning per extension-host session. Never throws.
+   */
+  private async _warnOldDaemonCannotPersist(dm: DaemonManager): Promise<void> {
+    try {
+      if (this._oldDaemonStoreWarned) return;
+      if (getSettings().mcp.serverSource === 'bundled') {
+        const health = await dm.getDaemonHealth();
+        if (dm.staleRestartPending(health, await this.readBundledMcpVersion())) return;
+      }
+      this._oldDaemonStoreWarned = true;
+      void Promise.resolve(vscode.window.showWarningMessage(
+        "The running Airtable MCP daemon is an older version and cannot save credentials to the operating system's secret store. Restart the daemon to apply this setting.",
+        'Restart daemon',
+      )).then(async (choice) => {
+        if (choice !== 'Restart daemon') return;
+        try { await dm.restartDaemon(); } catch (err) {
+          vscode.window.showErrorMessage(`Daemon restart failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
+    } catch (err) {
+      console.warn('[DashboardProvider] old-daemon store check failed:', err instanceof Error ? err.message : 'unknown error');
+    }
+  }
+
+  /**
+   * "Keep credentials for the daemon" was switched (from the dashboard or settings.json).
+   *   ON : hand the running daemon the credentials now, with `persist: true`. No daemon: nothing to do
+   *        until one appears (its first push carries `persist: true`).
+   *   OFF: the stored copy must go, daemon or not. A healthy daemon is told with `persist: false`
+   *        alongside the credentials it still needs. When that could not be done (no healthy daemon,
+   *        nothing to push, or the push failed) the bundled `credentials clear` removes the copy
+   *        instead. Never both: the CLI also tells a running daemon to forget what it holds.
+   */
+  async applyPersistCredentialsChange(): Promise<void> {
+    if (getSettings().mcp.persistCredentials) {
+      if (await this._pushDaemonCreds() === 'failed') {
+        void vscode.window.showWarningMessage(
+          'Keep credentials for the daemon is on, but the running daemon did not accept the credentials, so nothing was saved to the secret store yet. Restart the daemon to apply it.',
+        );
+      }
+      return;
+    }
+    if (await this._pushDaemonCreds(false) === 'pushed') return;
+    await clearStoredCredentialsOrWarn({
+      extensionPath: this.context.extensionPath,
+      configDir: path.join(os.homedir(), '.airtable-user-mcp'),
+    });
   }
 
   /**
@@ -684,8 +895,9 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       try {
         await this.authManager?.saveCredentials(msg.email, msg.password, msg.otpSecret || undefined);
         // If in a daemon + byo/direct-login setup, deliver the fresh creds to the
-        // running daemon over its endpoint (never env/disk). Best-effort.
-        const pushed = await this._pushDaemonCredsIfNeeded();
+        // running daemon over its endpoint (never env/disk). Best-effort. A person just saved
+        // these, so this push (and only this kind of push) may lift the daemon's login-attempt limit.
+        const pushed = await this._pushDaemonCredsIfNeeded({ userInitiated: true });
         await this.pushState();
         if (!pushed) {
           vscode.window.showWarningMessage('Credentials saved to the keychain, but the running daemon could not be updated — restart the daemon to apply them.');
@@ -705,7 +917,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       try {
         // CSRF is auto-scraped server-side from the cookie's authed session, so it's not collected here.
         await this.authManager.saveCookie(msg.cookie);
-        const pushed = await this._pushDaemonCredsIfNeeded();
+        const pushed = await this._pushDaemonCredsIfNeeded({ userInitiated: true });
         await this.pushState();
         if (!pushed) {
           // Cookie is safely in the keychain, but the running daemon didn't take it.
@@ -1468,6 +1680,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       case 'mcp.authMode':
       case 'mcp.httpClient':
       case 'mcp.browserIdleParkMinutes':
+      case 'mcp.persistCredentials':
       case 'debug.enabled':
       case 'debug.bufferSize':
         return key;
@@ -1582,6 +1795,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
           authMode:               settings.mcp.authMode,
           httpClient:             settings.mcp.httpClient,
           useDaemon:              settings.mcp.useDaemon,
+          persistCredentials:     settings.mcp.persistCredentials,
           browserIdleParkMinutes: settings.mcp.browserIdleParkMinutes,
         },
         ai:      { autoInstallFiles: settings.ai.autoInstallFiles, installScope: settings.ai.installScope },
