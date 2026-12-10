@@ -7,7 +7,8 @@ import { HttpTransport } from './http-transport.js';
 import { loadByoCredentials } from './byo-credentials.js';
 import { directLogin, resolveCredentialsWithGrace } from './direct-login.js';
 import { LoginGuard, credentialKey, GUARD_ERROR_CODES } from './login-guard.js';
-import { createLoginBudget, clearLoginBudget } from './login-budget.js';
+import { createLoginBudget } from './login-budget.js';
+import { getInjectedCredentials, markStoredCredentialsStale, refreshStaleStoredCredentials } from './daemon/cred-store.js';
 import { isProfileLockError, killProfileHolders } from './profile-lock.js';
 import { PageScheduler } from './page-scheduler.js';
 import { killProfileBrowserTree } from './process-tree.js';
@@ -212,8 +213,10 @@ export class AirtableAuth {
     // password POSTs. NOT cleared by resetSessionHealth().
     this._loginGuard = new LoginGuard({
       now: this._now,
-      // A small persisted, credential-free cap (rejected/blocked attempts per hour) shared by
-      // every process on this config dir, so restarting the daemon does not reset the bound.
+      // The persisted, credential-free, unconditional bound (5 failed password submissions per
+      // hour, and the cooldown after a rate limit or challenge), shared by every process on this
+      // config dir. Nothing clears it, so restarting the daemon or saving credentials again never
+      // hands out fresh attempts.
       budget: createLoginBudget({ configDir: this.configDir, now: this._now }),
     });
     this._loginInFlight = null;
@@ -236,13 +239,24 @@ export class AirtableAuth {
   }
 
   /**
-   * A person explicitly saved credentials (not the editor merely re-pushing them): forget
-   * every credential set's failure history AND the persisted attempt budget, so the new
-   * credentials get a clean slate even when the values are unchanged. Nothing calls this yet.
+   * A person saved credentials (daemon/server.js calls this for a user-initiated save): forget
+   * the per-credential-set latches THIS process holds, so right credentials saved after an
+   * unlock get a fresh in-process sequence. It never touches the persisted budget in
+   * login-guard.json, which holds whatever anyone does.
    */
   noteUserSuppliedCredentials() {
     this._loginGuard.reset();
-    clearLoginBudget({ configDir: this.configDir });
+  }
+
+  /**
+   * The credentials in use were refused. When they came from the operating system's secret store
+   * (no in-memory push supplied them) let that slot be read again, so a person who saved new ones
+   * in another terminal is picked up without restarting this process.
+   */
+  _noteStoredCredentialsFailed(mode) {
+    const pushed = getInjectedCredentials() ?? {};
+    if (mode === 'byo' ? pushed.cookie : pushed.password) return;
+    markStoredCredentialsStale();
   }
 
   /** ISO time of the next automatic probe while the breaker is latched, else null. */
@@ -282,9 +296,9 @@ export class AirtableAuth {
   /** What the person should do, for this auth mode (there is no `login` to run in the browser-free modes). */
   _reauthAdvice(lowerFirst = false) {
     const text = this._authMode === 'direct-login'
-      ? 'Re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set`'
+      ? 'Re-enter the credentials in the Airtable Formula extension or with the airtable-user-mcp credentials command'
       : this._authMode === 'byo'
-        ? 'Paste a fresh cookie (`npx airtable-user-mcp credentials set --mode byo`)'
+        ? 'Paste a fresh cookie in the Airtable Formula extension or with the airtable-user-mcp credentials command'
         : 'Re-authenticate (run `login`)';
     return lowerFirst ? text[0].toLowerCase() + text.slice(1) : text;
   }
@@ -362,6 +376,7 @@ export class AirtableAuth {
     const attempt = (async () => {
       let credentials;
       try {
+        await refreshStaleStoredCredentials();
         credentials = await resolveCredentialsWithGrace({});
       } catch (err) {
         // The real login raises the same missing-credentials error itself; only an
@@ -378,6 +393,7 @@ export class AirtableAuth {
         return minted;
       } catch (err) {
         this._loginGuard.recordFailure(key, err);
+        if (err?.loginFailureKind === 'rejected' || err?.loginFailureKind === 'blocked') this._noteStoredCredentialsFailed('direct-login');
         throw err;
       }
     })();
@@ -615,6 +631,7 @@ export class AirtableAuth {
    */
   async _doInitByo() {
     console.error('[auth] AIRTABLE_AUTH_MODE=byo — using pasted cookie credentials (no browser).');
+    await refreshStaleStoredCredentials();
     this._credentials = await loadByoCredentials();
     this.csrfToken = this._credentials.csrfToken ?? null;
     this.isLoggedIn = true;
@@ -623,6 +640,7 @@ export class AirtableAuth {
     const result = await this._rawApiCall('GET', '/v0.3/getUserProperties');
     if (!(result.status >= 200 && result.status < 300)) {
       this.isLoggedIn = false;
+      this._noteStoredCredentialsFailed('byo');
       throw new Error(
         `BYO_CREDENTIALS_INVALID: the provided AIRTABLE_COOKIE/credentials.json cookie was rejected (status ${result.status}) — refresh it from a logged-in browser.\nResponse: ${sessionErrorDetail(result)}`
       );
@@ -891,10 +909,12 @@ export class AirtableAuth {
       if (this._authMode === 'byo') {
         console.error('[auth] BYO session rejected. Re-loading credentials...');
         this.isLoggedIn = false;
+        await refreshStaleStoredCredentials();
         this._credentials = await loadByoCredentials();
         this.csrfToken = this._credentials.csrfToken ?? null;
         const result = await this._rawApiCall('GET', '/v0.3/getUserProperties');
         if (!(result.status >= 200 && result.status < 300)) {
+          this._noteStoredCredentialsFailed('byo');
           // The detail matters as much here as at init (_doInitByo has it): a
           // status-0 TLS/proxy failure otherwise tells a byo user to re-paste a
           // cookie that was never the problem.

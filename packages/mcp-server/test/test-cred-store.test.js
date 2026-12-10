@@ -12,6 +12,9 @@ import {
   getStoredCredentialsStatus,
   resetStoredCredentialsForTest,
   STORED_REREAD_INTERVAL_MS,
+  markStoredCredentialsStale,
+  isStoredCredentialsStale,
+  refreshStaleStoredCredentials,
 } from '../src/daemon/cred-store.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
@@ -190,6 +193,72 @@ describe('cred-store: the secure-store slot', () => {
     await primeStoredCredentials({ read });
     assert.equal(read.calls.length, 1);
     assert.deepEqual(getStoredCredentials(), FAKE);
+  });
+
+  describe('markStoredCredentialsStale: a loaded slot that was refused may be read again (30 s rule)', () => {
+    const OLD = { authMode: 'direct-login', email: 'user@example.test', password: 'old-fake-password' };
+    const NEW = { authMode: 'direct-login', email: 'user@example.test', password: 'new-fake-password' };
+
+    it('without the mark a loaded slot is never re-read', async () => {
+      let t = 1000;
+      const read = counting(async () => OLD);
+      await primeStoredCredentials({ read, now: () => t });
+      t += 10 * STORED_REREAD_INTERVAL_MS;
+      await primeStoredCredentials({ read, now: () => t });
+      assert.equal(read.calls.length, 1);
+      assert.equal(isStoredCredentialsStale(), false);
+    });
+
+    it('marked: the old value stays usable until 30 s have passed, then a re-read replaces it', async () => {
+      let t = 1000;
+      let answer = OLD;
+      const read = counting(async () => answer);
+      await primeStoredCredentials({ read, now: () => t });
+      markStoredCredentialsStale();
+      assert.equal(isStoredCredentialsStale(), true);
+      answer = NEW;
+
+      t += STORED_REREAD_INTERVAL_MS - 1;
+      await refreshStaleStoredCredentials({ read, now: () => t });
+      assert.equal(read.calls.length, 1, 'too early: no OS read');
+      assert.equal(getStoredCredentials().password, 'old-fake-password', 'the old value is still what is served');
+      assert.equal(isStoredCredentialsStale(), true);
+
+      t += 1;
+      await refreshStaleStoredCredentials({ read, now: () => t });
+      assert.equal(read.calls.length, 2);
+      assert.equal(getStoredCredentials().password, 'new-fake-password');
+      assert.equal(isStoredCredentialsStale(), false);
+
+      t += 10 * STORED_REREAD_INTERVAL_MS;                 // and the new value is loaded for good again
+      await refreshStaleStoredCredentials({ read, now: () => t });
+      assert.equal(read.calls.length, 2);
+    });
+
+    it('refreshStaleStoredCredentials never reads a slot that is not stale', async () => {
+      const read = counting(async () => OLD);
+      await refreshStaleStoredCredentials({ read });
+      assert.equal(read.calls.length, 0);
+      await primeStoredCredentials({ read });
+      await refreshStaleStoredCredentials({ read });
+      assert.equal(read.calls.length, 1);
+    });
+
+    it('marking an empty or not-read slot does nothing; a set or a reset clears the mark', async () => {
+      markStoredCredentialsStale();
+      assert.equal(isStoredCredentialsStale(), false);
+      await primeStoredCredentials({ read: async () => null });
+      markStoredCredentialsStale();
+      assert.equal(isStoredCredentialsStale(), false);
+      await primeStoredCredentials({ read: async () => OLD, now: () => Date.now() + 10 * STORED_REREAD_INTERVAL_MS });
+      markStoredCredentialsStale();
+      assert.equal(isStoredCredentialsStale(), true);
+      setStoredCredentials(NEW);
+      assert.equal(isStoredCredentialsStale(), false);
+      markStoredCredentialsStale();
+      resetStoredCredentialsForTest();
+      assert.equal(isStoredCredentialsStale(), false);
+    });
   });
 
   it('hands configDir and deps to the reader', async () => {

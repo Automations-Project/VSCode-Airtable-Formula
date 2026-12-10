@@ -15,7 +15,8 @@
  *   challenged  Airtable's bot protection answered instead of the application.
  *               It is about this machine, not the password; wait a long time,
  *               and give up for good after CHALLENGED_LATCH_AT in a row.
- *   transient   Network, rate limit, 5xx, a changed page. Short exponential wait.
+ *   transient   Network, rate limit, 5xx, a changed page. Short exponential wait; a
+ *               much slower one once the password was sent (30 s, x4, up to 30 min).
  *   blocked     The account cannot log in this way until the credentials or the
  *               mode change (SSO, 2FA without a TOTP secret). Latched after the
  *               FIRST occurrence. The TOTP secret is part of the key, so adding
@@ -29,8 +30,10 @@
  * every daemon start) keeps its history and does not buy new attempts.
  *
  * Beside the per-key memory there is an optional `budget` (login-budget.js): a
- * persisted, credential-free cap on rejected/blocked attempts per hour for the
- * whole config dir, so restarting the daemon does not hand out fresh attempts.
+ * persisted, credential-free, unconditional cap on failed password submissions per hour
+ * for the whole config dir (and a persisted cooldown after a rate limit, an Airtable
+ * error or a challenge), so restarting the daemon, a new session or saving the same
+ * credentials again does not hand out fresh attempts. Nothing clears it.
  *
  * Nothing here stores a credential, logs one, or hands back a key or a secret. The
  * only thing written to disk is the budget's list of timestamps.
@@ -53,9 +56,15 @@ export const CHALLENGED_MAX_MS = 2 * 60 * 60_000;
 /** Consecutive challenges after which the credential set is latched. */
 export const CHALLENGED_LATCH_AT = 5;
 
-/** First wait after a transient failure; doubles up to the cap. */
+/** First wait after a transient failure BEFORE the password was sent; doubles up to the cap. */
 export const TRANSIENT_BASE_MS = 2_000;
 export const TRANSIENT_MAX_MS = 30 * 60_000;
+/**
+ * After the password was sent: 30 s, then x4 each time, capped at TRANSIENT_MAX_MS (30 s,
+ * 2 min, 8 min, 30 min), so an outage does not burn the hour's budget in the first minute.
+ */
+export const TRANSIENT_SENT_BASE_MS = 30_000;
+export const TRANSIENT_SENT_FACTOR = 4;
 
 /** Credential sets that are NOT latched remembered at once (most recently recorded win). */
 export const MAX_KEYS = 8;
@@ -72,7 +81,6 @@ export const GUARD_ERROR_CODES = new Set([
 ]);
 
 const MESSAGE_MAX = 200;
-const SAVE_AGAIN = 'Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged.';
 
 /**
  * Identity of a credential set: sha256 over email, password and TOTP secret,
@@ -138,7 +146,7 @@ export class LoginGuard {
           error: guardError(
             'LOGIN_BLOCKED',
             `LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials (${e.lastCode} at ${new Date(e.lastAt).toISOString()}): ` +
-            `${e.lastLine.replace(/\.$/, '')}. ${SAVE_AGAIN}`,
+            `${e.lastLine.replace(/\.$/, '')}. Do not retry: ask the user to fix that and save the credentials again.`,
           ),
         };
       }
@@ -148,8 +156,8 @@ export class LoginGuard {
           error: guardError(
             'LOGIN_CHALLENGED',
             `LOGIN_CHALLENGED: Airtable is challenging automated logins from this machine (${e.lastCode}). No request was sent now. ` +
-            'No further attempts will be made automatically; saving the credentials again lifts this. ' +
-            'Setting AIRTABLE_HTTP_CLIENT=impit or AIRTABLE_AUTH_MODE=browser may avoid the challenge.',
+            'No further attempts will be made automatically. Do not retry: tell the user that Airtable is challenging logins from this machine; ' +
+            'signing in to Airtable in a browser on the same network, or switching to AIRTABLE_AUTH_MODE=browser, usually clears it.',
           ),
         };
       }
@@ -158,79 +166,99 @@ export class LoginGuard {
         error: guardError(
           'CREDENTIALS_REJECTED',
           `CREDENTIALS_REJECTED: Airtable rejected the saved credentials ${e.rejected} times (last: ${e.lastRejectedCode} at ${new Date(e.lastRejectedAt).toISOString()}). ` +
-          `No further login attempts will be made with them, to protect the account from a lockout. ${SAVE_AGAIN}`,
+          'No further login attempts will be made with them, to protect the account from a lockout. ' +
+          'Do not retry: ask the user to check their Airtable email, password and 2FA secret, and to save them again in the Airtable Formula extension or with the airtable-user-mcp credentials command.',
         ),
       };
     }
 
-    // Whatever the credential set, this machine has been refused too often lately.
+    // Whatever the credential set, this machine has failed too often lately. Nothing lifts this but time.
     const until = this._budget?.exhaustedUntil();
     if (until != null && this._now() < until) {
       return {
         allowed: false,
         error: guardError(
           'LOGIN_BUDGET_EXHAUSTED',
-          'LOGIN_BUDGET_EXHAUSTED: Airtable rejected 5 login attempts from this machine in the last hour. ' +
-          `No further attempts will be made before ${new Date(until).toISOString()}, to protect the account from a lockout. ` +
-          'Saving the credentials again in the Airtable Formula extension, or with `npx airtable-user-mcp credentials set`, lifts this at once.',
+          `LOGIN_BUDGET_EXHAUSTED: ${this._budget.count()} Airtable login attempts from this machine failed in the last hour. ` +
+          `No further attempts will be made before ${new Date(until).toISOString()}, to protect the account from a lockout; nothing lifts this earlier. ` +
+          'Do not retry: tell the user, and ask them to check their saved credentials in the meantime.',
         ),
       };
     }
 
-    if (!e || e.retryAt === null || this._now() >= e.retryAt) return { allowed: true };
-
-    const wait = seconds(e.retryAt - this._now());
-    if (e.lastKind === 'challenged') {
-      return {
-        allowed: false,
-        error: guardError(
-          'LOGIN_CHALLENGED',
-          `LOGIN_CHALLENGED: Airtable is challenging automated logins from this machine (${e.lastCode}). ` +
-          `Next automatic attempt after ${new Date(e.retryAt).toISOString()}; no request was sent now. ` +
-          'Setting AIRTABLE_HTTP_CLIENT=impit or AIRTABLE_AUTH_MODE=browser may avoid the challenge.',
-        ),
-      };
-    }
-    if (e.lastKind === 'rejected') {
+    if (e && e.retryAt !== null && this._now() < e.retryAt) {
+      const wait = seconds(e.retryAt - this._now());
+      if (e.lastKind === 'challenged') {
+        return {
+          allowed: false,
+          error: guardError(
+            'LOGIN_CHALLENGED',
+            `LOGIN_CHALLENGED: Airtable is challenging automated logins from this machine (${e.lastCode}). ` +
+            `Next automatic attempt after ${new Date(e.retryAt).toISOString()}; no request was sent now. ` +
+            'Setting AIRTABLE_HTTP_CLIENT=impit or AIRTABLE_AUTH_MODE=browser may avoid the challenge.',
+          ),
+        };
+      }
+      if (e.lastKind === 'rejected') {
+        return {
+          allowed: false,
+          error: guardError(
+            'LOGIN_BACKOFF',
+            `LOGIN_BACKOFF: the last Airtable login attempt was rejected (${e.lastCode}). Next automatic attempt in ${wait} s; no request was sent now.`,
+          ),
+        };
+      }
       return {
         allowed: false,
         error: guardError(
           'LOGIN_BACKOFF',
-          `LOGIN_BACKOFF: the last Airtable login attempt was rejected (${e.lastCode}). Next automatic attempt in ${wait} s; no request was sent now.`,
+          `LOGIN_BACKOFF: could not complete the Airtable login (${e.lastCode}: ${e.lastCause}). ` +
+          `This looks temporary (network, rate limit or an Airtable error); next automatic attempt in ${wait} s.`,
         ),
       };
     }
-    return {
-      allowed: false,
-      error: guardError(
-        'LOGIN_BACKOFF',
-        `LOGIN_BACKOFF: could not complete the Airtable login (${e.lastCode}: ${e.lastCause}). ` +
-        `This looks temporary (network, rate limit or an Airtable error); next automatic attempt in ${wait} s.`,
-      ),
-    };
-  }
 
-  /** A login with this credential set worked: forget everything about it, and the budget's log. */
-  recordSuccess(key) {
-    this._entries.delete(key);
-    this._recent = key;
-    this._budget?.clear();
+    // A wait that ANOTHER process on this config dir started (after a rate limit, an Airtable
+    // error or a challenge): this process has no memory of why, only of when it ends.
+    const notBefore = this._budget?.notBefore();
+    if (notBefore != null && this._now() < notBefore) {
+      return {
+        allowed: false,
+        error: guardError(
+          'LOGIN_BACKOFF',
+          'LOGIN_BACKOFF: an earlier Airtable login attempt from this machine did not succeed (a rate limit, a server error or a challenge). ' +
+          `Next automatic attempt after ${new Date(notBefore).toISOString()}; no request was sent now.`,
+        ),
+      };
+    }
+    return { allowed: true };
   }
 
   /**
-   * A person saved their credentials again: forget every key and the budget's log.
-   * (Not for the editor merely re-pushing the same ones.)
+   * A login with this credential set worked: forget what this process remembers about it.
+   * The persisted budget is NOT touched: a success gives no attempts back to anyone.
+   */
+  recordSuccess(key) {
+    this._entries.delete(key);
+    this._recent = key;
+  }
+
+  /**
+   * Forget every credential set this process remembers (latches included), so a person who
+   * saved the right credentials after an unlock gets a fresh in-process sequence. The
+   * persisted budget is deliberately NOT touched: it is the bound that holds whatever anyone
+   * does, including this.
    */
   reset() {
     this._entries.clear();
     this._recent = null;
-    this._budget?.clear();
   }
 
   /**
    * A login with this credential set failed. Reads err.loginFailureKind
    * ('rejected' | 'challenged' | 'transient' | 'blocked' | 'config'), err.code, err.message.
-   * Only 'config' (nothing was sent: a missing optional package) never blocks. An error
+   * Only 'config' (nothing was sent: a missing optional package) never blocks. `err.passwordSent`
+   * says whether the password POST had gone out (see direct-login.js). An error
    * with no kind, or one this module does not know, is an unclassified failure after the
    * password may have gone out: it is treated as 'rejected'.
    */
@@ -238,9 +266,13 @@ export class LoginGuard {
     const at = this._now();
     const given = err?.loginFailureKind;
     const kind = KINDS.has(given) ? given : 'rejected';
+    // Did the password go out with this attempt? Only an explicit `false` (a failure before the
+    // password POST) says no; an error nobody classified is assumed to have sent it. 'config'
+    // (a missing package) never sends anything.
+    const spends = kind !== 'config' && err?.passwordSent !== false;
     const code = err?.code ? String(err.code) : 'UNKNOWN';
     const e = this._entries.get(key) ?? {
-      rejected: 0, challenged: 0, transient: 0, failures: 0,
+      rejected: 0, challenged: 0, transientPre: 0, transientSent: 0, failures: 0,
       latched: false, latchKind: null, retryAt: null,
       lastRejectedCode: null, lastRejectedAt: null,
     };
@@ -277,8 +309,13 @@ export class LoginGuard {
         e.retryAt = at + Math.min(CHALLENGED_MAX_MS, CHALLENGED_BASE_MS * 2 ** (e.challenged - 1));
       }
     } else if (kind === 'transient') {
-      e.transient += 1;
-      e.retryAt = at + Math.min(TRANSIENT_MAX_MS, TRANSIENT_BASE_MS * 2 ** (e.transient - 1));
+      if (spends) {
+        e.transientSent += 1;
+        e.retryAt = at + Math.min(TRANSIENT_MAX_MS, TRANSIENT_SENT_BASE_MS * TRANSIENT_SENT_FACTOR ** (e.transientSent - 1));
+      } else {
+        e.transientPre += 1;
+        e.retryAt = at + Math.min(TRANSIENT_MAX_MS, TRANSIENT_BASE_MS * 2 ** (e.transientPre - 1));
+      }
     } else if (!e.latched) {
       // 'config': never blocks. Do not carry an older window over.
       e.retryAt = null;
@@ -290,8 +327,13 @@ export class LoginGuard {
     this._recent = key;
     this._evict();
 
-    // Attempts that ended in a rejection or a block spend the persisted budget.
-    if (kind === 'rejected' || kind === 'blocked') this._budget?.record();
+    // Every failed attempt that sent the password spends the persisted budget; a rate limit, an
+    // Airtable error or a challenge also persists the wait its schedule imposes, so a NEW process
+    // continues the wait instead of starting its own sequence.
+    if (spends && this._budget) {
+      const waits = kind === 'transient' || kind === 'challenged';
+      this._budget.record(waits ? { cooldownUntil: e.retryAt ?? at + CHALLENGED_MAX_MS } : {});
+    }
   }
 
   /**

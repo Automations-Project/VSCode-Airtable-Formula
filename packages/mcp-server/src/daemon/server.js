@@ -421,6 +421,14 @@ export async function startDaemonServer(options = {}) {
     next();
   };
 
+  // true only when the injected slot could actually log in: email + password, or a cookie.
+  const hasUsableInjectedCredentials = () => {
+    const slot = getInjectedCredentials();
+    if (!slot) return false;
+    const filled = (v) => typeof v === 'string' && v.trim() !== '';
+    return (filled(slot.email) && filled(slot.password)) || filled(slot.cookie);
+  };
+
   const getHealth = () => ({
     ok: true,
     // true once stop() has begun: the daemon still answers (and still proves its
@@ -456,7 +464,7 @@ export async function startDaemonServer(options = {}) {
     // secret-store slot's state ('not-read' | 'loaded' | 'empty' | 'unavailable' |
     // 'unreadable' | 'failed') and never carries a value.
     credentialStore: getStoredCredentialsStatus(),
-    credentialsInjected: getInjectedCredentials() !== null,
+    credentialsInjected: hasUsableInjectedCredentials(),
     // Shared page/auth pipeline busy snapshot (tool name when runInToolContext is set).
     pageBusy: auth?.getBusyState?.() ?? {
       busy: false,
@@ -602,6 +610,15 @@ export async function startDaemonServer(options = {}) {
       for (const key of CREDENTIAL_FIELDS) {
         if (body[key] !== undefined && typeof body[key] !== 'string') return bad(`${key} must be a string`);
       }
+      // A push that is not a `clear` must carry what its mode needs. Anyone who can
+      // read daemon.lock holds the bearer token; a push without credentials would
+      // replace the injected slot with nothing, lift the login guard, and with
+      // `persist` overwrite the saved credentials. Checked before ANY side effect.
+      const has = (key) => typeof body[key] === 'string' && body[key].trim() !== '';
+      if (authMode === 'direct-login' && !(has('email') && has('password'))) {
+        return bad('direct-login credentials need email and password');
+      }
+      if (authMode === 'byo' && !has('cookie')) return bad('byo credentials need cookie');
 
       setInjectedCredentials({
         authMode,
@@ -615,9 +632,11 @@ export async function startDaemonServer(options = {}) {
       // write must not run on the session the old credentials made.
       resetAuthSession();
       // `userInitiated`: a person saved or entered these credentials just now (not the
-      // editor re-sending what it already had), so the login-attempt guard and its
-      // persisted budget start over. Optional call: an auth object without the method
-      // is left alone, and a failing guard store must not fail a push that worked.
+      // editor re-sending what it already had), so the auth object may lift its
+      // login-attempt guard (what exactly it clears is decided in auth.js, not here).
+      // Only reached by a push that passed the checks above, i.e. one that carries
+      // credentials. Optional call: an auth object without the method is left alone,
+      // and a failing guard store must not fail a push that worked.
       if (userInitiated === true) {
         try { auth.noteUserSuppliedCredentials?.(); } catch { /* the push itself succeeded */ }
       }

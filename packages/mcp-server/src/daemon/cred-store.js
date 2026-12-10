@@ -124,6 +124,12 @@ let primeInFlight = null;
 let primed = false;
 /** When the last read settled (clock below); gates the re-read of a negative result. */
 let primedAt = 0;
+/**
+ * True while a `loaded` slot is known to have been tried and refused (a rejected login, an
+ * expired byo cookie): it may be read again under the 30 second rule. The old value stays in
+ * use until a re-read replaces it.
+ */
+let stale = false;
 /** Bumped by every set/reset so a read that was in flight when it happened cannot overwrite it. */
 let storedGeneration = 0;
 /** Test seams: a reader used when primeStoredCredentials is not given one, and the clock. */
@@ -184,6 +190,7 @@ export function setStoredCredentials(creds, info = {}) {
     storedStatus = { state: 'empty', backend, reason: null };
   }
   primed = true;
+  stale = false;
   primedAt = clock();
 }
 
@@ -197,7 +204,7 @@ export function setStoredCredentials(creds, info = {}) {
 export function primeStoredCredentials({ configDir, deps, read, now } = {}) {
   if (primeInFlight) return primeInFlight;
   const at = now ?? clock;
-  if (primed && (!RETRYABLE_STATES.has(storedStatus.state) || at() - primedAt < STORED_REREAD_INTERVAL_MS)) {
+  if (primed && ((!RETRYABLE_STATES.has(storedStatus.state) && !stale) || at() - primedAt < STORED_REREAD_INTERVAL_MS)) {
     return Promise.resolve(getStoredCredentialsStatus());
   }
   const generation = storedGeneration;
@@ -220,6 +227,7 @@ export function primeStoredCredentials({ configDir, deps, read, now } = {}) {
       stored = next.creds;
       storedStatus = next.status;
       primed = true;
+      stale = false;
       primedAt = at();
     }
     if (primeInFlight === running) primeInFlight = null;
@@ -227,6 +235,30 @@ export function primeStoredCredentials({ configDir, deps, read, now } = {}) {
   })();
   primeInFlight = running;
   return running;
+}
+
+/**
+ * The credentials in the `loaded` slot were tried and refused: let them be read again under
+ * the 30 second rule, so a person who saved new ones in another terminal is picked up
+ * without restarting this process. The old value stays usable until a re-read replaces it.
+ * Callers mark only when the stored copy is what was used (no in-memory push supplied it).
+ * A slot that is not `loaded` already re-reads (or is deliberately not retried): no-op.
+ */
+export function markStoredCredentialsStale() {
+  if (storedStatus.state === 'loaded') stale = true;
+}
+
+/** True between markStoredCredentialsStale() and the re-read that replaces the slot. */
+export function isStoredCredentialsStale() {
+  return stale;
+}
+
+/**
+ * Re-read the slot if (and only if) it was marked stale; resolves at once otherwise, so the
+ * normal path never starts an OS read. The 30 second spacing still applies.
+ */
+export function refreshStaleStoredCredentials(options) {
+  return stale ? primeStoredCredentials(options) : Promise.resolve(getStoredCredentialsStatus());
 }
 
 /** What the secure-store slot knows. Never carries a credential value. */
@@ -247,6 +279,7 @@ export function resetStoredCredentialsForTest({ read, now } = {}) {
   primeInFlight = null;
   primed = false;
   primedAt = 0;
+  stale = false;
   readerOverride = read ?? null;
   clockOverride = now ?? null;
 }

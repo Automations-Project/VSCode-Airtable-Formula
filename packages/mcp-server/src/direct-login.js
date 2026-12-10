@@ -489,7 +489,22 @@ function indicatesSso(body) {
  *   what is about to be sent, and hands them in so nothing is resolved a second time.
  * @returns {Promise<{ cookieHeader: string, csrfToken: string|null, userId: string|null }>}
  */
-export async function directLogin({ email, password, totpSecret, impitFactory, otpFactory, credentials } = {}) {
+export async function directLogin(options = {}) {
+  // Every failure carries `passwordSent`: true for a failure at or after the moment the
+  // password POST was issued (that includes the POST itself failing with a network error:
+  // we cannot know it was not delivered, so it counts as sent), false for one before it
+  // (the TOTP pre-flight, GET /login, SSO detection, a missing package). The login budget
+  // counts exactly the failures with the password sent.
+  const progress = { passwordSent: false };
+  try {
+    return await runDirectLogin(options, progress);
+  } catch (err) {
+    if (err && typeof err === 'object') err.passwordSent = progress.passwordSent;
+    throw err;
+  }
+}
+
+async function runDirectLogin({ email, password, totpSecret, impitFactory, otpFactory, credentials } = {}, progress) {
   const creds = credentials ?? await resolveCredentialsWithGrace({ email, password, totpSecret });
   // Everything that can fail locally fails BEFORE the first request, so a failure that
   // needs the user to act can never follow a password POST: a saved TOTP secret must be
@@ -526,6 +541,7 @@ export async function directLogin({ email, password, totpSecret, impitFactory, o
   }
 
   // 3. POST /auth/login/ — expect a 302 (to /2fa/… on a 2FA account, else /).
+  progress.passwordSent = true; // from here on a failure counts as "the password went out"
   const loginRes = await request(client, 'POST', '/auth/login/', {
     jar,
     form: { _csrf: csrf, urlToRedirectTo: '/', email: creds.email, password: creds.password },

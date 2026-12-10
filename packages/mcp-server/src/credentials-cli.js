@@ -28,7 +28,6 @@ import {
   readSecureCredentials,
   writeSecureCredentials,
 } from './secure-store.js';
-import { clearLoginBudget } from './login-budget.js';
 
 const MODES = ['direct-login', 'byo'];
 const FIELD_NAMES = ['email', 'password', 'totpSecret', 'cookie', 'csrf'];
@@ -38,6 +37,9 @@ const STDIN_LIMIT = 1_000_000;
 const LINE_LIMIT = 65_536;
 const DAEMON_TIMEOUT_MS = 30_000;
 const EXIT_CANCELLED = 130;
+
+const LIMIT_NOTE =
+  'If Airtable rejected earlier login attempts, the server will try again with these within its limit of five failed attempts per hour.';
 
 const ALTERNATIVE =
   'Alternative: set AIRTABLE_EMAIL / AIRTABLE_PASSWORD / AIRTABLE_TOTP_SECRET, or AIRTABLE_COOKIE, in the environment of the process that runs the server.';
@@ -209,7 +211,12 @@ function resolveDeps(deps = {}) {
       ?? (async (options) => (await import('./daemon/launcher.js')).getDaemonStatus(options)),
     daemonRequest: deps.daemonRequest
       ?? (async (record, route, options) => (await import('./daemon/launcher.js')).adminRequest(record, route, options)),
-    clearLoginBudget: deps.clearLoginBudget ?? clearLoginBudget,
+    // Lazy, and absent-tolerant: status prints nothing for the line when the function is not there.
+    readLoginBudgetState: deps.readLoginBudgetState ?? (async (options) => {
+      const mod = await import('./login-budget.js');
+      return typeof mod.readLoginBudgetState === 'function' ? mod.readLoginBudgetState(options) : null;
+    }),
+    now: deps.now ?? Date.now,
     stdin,
     stdout,
     stderr,
@@ -251,6 +258,16 @@ function firstLine(text, max = 200) {
 function describeError(error, scrub = (s) => s) {
   const code = error?.code ? `${error.code}: ` : '';
   return scrub(`${code}${firstLine(error?.message)}`);
+}
+
+/** The daemon's own "error" text out of an adminRequest failure ("... (400): {"ok":false,"error":"..."}"). */
+function daemonErrorMessage(error) {
+  const detail = String(error?.message ?? '').replace(/^[^:]*\(\d{3}\):\s*/, '');
+  try {
+    const parsed = JSON.parse(detail);
+    if (parsed && typeof parsed.error === 'string') return firstLine(parsed.error);
+  } catch { /* not JSON */ }
+  return firstLine(detail);
 }
 
 function httpStatusOf(error) {
@@ -417,6 +434,7 @@ async function runSet(args, d) {
 
   // A running daemon: change its memory and the store together, in one call.
   let daemonNote = '';
+  let olderDaemon = false;
   const daemon = await healthyDaemon(d);
   if (daemon) {
     let reply = null;
@@ -430,11 +448,17 @@ async function runSet(args, d) {
       );
     } catch (error) {
       const status = httpStatusOf(error);
-      daemonNote = `The running daemon could not be told${status ? ` (HTTP ${status})` : ''}. Restart the daemon to make it use them.\n`;
+      if (status === '400') {
+        // The daemon refused what we sent (it checks that the mode has what it needs).
+        // Nothing was changed there, so writing the store ourselves would split the two.
+        writeErr(d, `The running daemon rejected the credentials (HTTP 400): ${scrub(daemonErrorMessage(error) || 'no reason given')}\nNothing was saved.\n`);
+        return { exitCode: 1 };
+      }
+      daemonNote = `The running daemon could not be told${status ? ` (HTTP ${status})` : ''}, so it may still be using its earlier credentials.\n`;
     }
     if (reply && typeof reply === 'object') {
       if (reply.persisted === true) {
-        writeOut(d, `Saved in ${scrub(reply.store ?? store.backend ?? 'the secret store')} and delivered to the running daemon.\n`);
+        writeOut(d, `Saved in ${scrub(reply.store ?? store.backend ?? 'the secret store')} and delivered to the running daemon.\n${LIMIT_NOTE}\n`);
         return { exitCode: 0 };
       }
       if (reply.persisted === false) {
@@ -442,10 +466,11 @@ async function runSet(args, d) {
           'The running daemon uses them until it restarts.\n');
         return { exitCode: 1 };
       }
-      // No `persisted` field: a daemon that predates the feature. It cannot be told to persist.
-      daemonNote = 'Restart the daemon to make it use them.\n';
+      // No `persisted` field: a daemon that predates the feature. It took the credentials into
+      // memory (and will lose them on a restart: it never reads the store), but cannot save them.
+      olderDaemon = true;
     } else if (!daemonNote) {
-      daemonNote = 'Restart the daemon to make it use them.\n';
+      daemonNote = 'The running daemon did not confirm that it took the credentials, so it may still be using its earlier ones.\n';
     }
   }
 
@@ -457,10 +482,14 @@ async function runSet(args, d) {
     if (error?.code === 'SECURE_STORE_UNAVAILABLE') writeErr(d, `${ALTERNATIVE}\n`);
     return { exitCode: 1 };
   }
-  // A person just saved credentials: a server started from now on starts with a clean login budget.
-  try { d.clearLoginBudget({ configDir: d.home }); } catch { /* never in the way */ }
-  writeOut(d, `Saved in ${scrub(written?.backend ?? store.backend ?? 'the secret store')}.\n`);
-  if (daemonNote) writeOut(d, daemonNote);
+  const backend = scrub(written?.backend ?? store.backend ?? 'the secret store');
+  if (olderDaemon) {
+    writeOut(d, `Saved in ${backend} and delivered to the running daemon (an older version, which holds them in memory only and cannot save them itself).\n`);
+  } else {
+    writeOut(d, `Saved in ${backend}.\n`);
+    if (daemonNote) writeOut(d, daemonNote);
+  }
+  writeOut(d, `${LIMIT_NOTE}\n`);
   return { exitCode: 0 };
 }
 
@@ -476,8 +505,20 @@ async function collectStatus(d) {
     environment: ENV_SOURCES.filter((name) => String(d.env[name] ?? '').trim() !== ''),
     plaintextFiles: PLAINTEXT_FILES.map((name) => path.join(d.home, name)).filter((file) => d.exists(file)),
     daemon: { running: false, healthy: false, credentialsInjected: null, credentialStore: null },
+    loginAttempts: null,
   };
   let exitCode = 0;
+
+  try {
+    const state = await d.readLoginBudgetState({ configDir: d.home, now: d.now() });
+    if (state && typeof state === 'object') {
+      report.loginAttempts = {
+        recentFailures: Number.isFinite(state.recentFailures) ? state.recentFailures : 0,
+        exhaustedUntil: state.exhaustedUntil ?? null,
+        notBefore: state.notBefore ?? null,
+      };
+    }
+  } catch { /* the line is left out */ }
 
   if (!store.available) {
     report.saved = { state: 'unavailable', mode: null, fields: [], reason: store.reason ?? null };
@@ -524,7 +565,7 @@ async function collectStatus(d) {
 
 function renderStatus(report) {
   const lines = [];
-  const { store, saved, environment, plaintextFiles, daemon } = report;
+  const { store, saved, environment, plaintextFiles, daemon, loginAttempts } = report;
   lines.push(`Secret store: ${store.backend ?? 'none'}, ${store.available ? 'available' : `not available (${store.reason ?? 'no reason given'})`}`);
   if (saved.state === 'none') lines.push('Saved credentials: none');
   else if (saved.state === 'saved') {
@@ -537,6 +578,12 @@ function renderStatus(report) {
     for (const file of plaintextFiles) lines.push(`Plaintext file: ${file} (plaintext file: move it with "credentials set" and delete it)`);
   } else {
     lines.push('Plaintext files: none (login.json, credentials.json)');
+  }
+  if (loginAttempts) {
+    const times = [loginAttempts.exhaustedUntil, loginAttempts.notBefore]
+      .map((t) => (t === null || t === undefined ? NaN : new Date(t).getTime()))
+      .filter(Number.isFinite);
+    lines.push(`login attempts: ${loginAttempts.recentFailures} failed in the last hour${times.length ? `; none will be made before ${new Date(Math.max(...times)).toISOString()}` : ''}`);
   }
   if (!daemon.running) lines.push('Daemon: not running');
   else if (!daemon.healthy) lines.push('Daemon: running but not answering its health check');

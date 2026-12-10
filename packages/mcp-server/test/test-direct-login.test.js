@@ -15,8 +15,12 @@ import {
 import { resetPlaintextNoticeForTest } from '../src/byo-credentials.js';
 import { AirtableAuth } from '../src/auth.js';
 import { keepEventLoopAlive } from './keep-alive.js';
+import { isolateCredentials } from './isolate-credentials.js';
 
 keepEventLoopAlive();
+// Every test below runs against a temp home, no credential variables and a secret store
+// that finds nothing (the suites that need something else set it up themselves).
+isolateCredentials();
 
 /**
  * Phase B — browser-free direct login (impit + TOTP), replicating the

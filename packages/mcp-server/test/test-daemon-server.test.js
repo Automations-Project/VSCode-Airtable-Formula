@@ -607,6 +607,68 @@ describe('POST /daemon/auth-credentials — secure store (persist / clear)', () 
     });
   });
 
+  describe('a push must carry what its mode needs (nothing is changed otherwise)', () => {
+    const DL_MSG = 'direct-login credentials need email and password';
+    const BYO_MSG = 'byo credentials need cookie';
+    const PRIOR = { authMode: 'direct-login', email: 'prior@example.test', password: 'prior-not-a-real-password' };
+    let noted;
+
+    beforeEach(() => {
+      noted = 0;
+      auth.noteUserSuppliedCredentials = () => { noted += 1; };
+      setInjectedCredentials(PRIOR);
+      setStoredCredentials(PRIOR);
+      dirtyAuth();
+      fake.calls.length = 0;
+    });
+
+    const cases = [
+      ['direct-login with no fields', { authMode: 'direct-login' }, DL_MSG],
+      ['direct-login with email only', { authMode: 'direct-login', email: 'user@example.test' }, DL_MSG],
+      ['direct-login with password only', { authMode: 'direct-login', password: 'not-a-real-password' }, DL_MSG],
+      ['direct-login with a blank email', { authMode: 'direct-login', email: '   ', password: 'not-a-real-password' }, DL_MSG],
+      ['direct-login with a blank password', { authMode: 'direct-login', email: 'user@example.test', password: '' }, DL_MSG],
+      ['direct-login with only a cookie', { authMode: 'direct-login', cookie: 'brw=1' }, DL_MSG],
+      ['direct-login with only a totp secret', { authMode: 'direct-login', totpSecret: 'FAKETOTPSECRET234' }, DL_MSG],
+      ['byo with no fields', { authMode: 'byo' }, BYO_MSG],
+      ['byo with a blank cookie', { authMode: 'byo', cookie: ' \t ' }, BYO_MSG],
+      ['byo with an empty cookie', { authMode: 'byo', cookie: '' }, BYO_MSG],
+      ['byo with only a csrf token', { authMode: 'byo', csrf: 'FAKE-CSRF-TOKEN' }, BYO_MSG],
+      ['byo with email and password but no cookie', { authMode: 'byo', email: 'user@example.test', password: 'not-a-real-password' }, BYO_MSG],
+    ];
+
+    for (const [name, body, message] of cases) {
+      for (const extra of [{}, { userInitiated: true }, { persist: true }, { persist: false }, { persist: true, userInitiated: true }]) {
+        it(`${name} (${Object.keys(extra).join('+') || 'plain'}) -> 400, and NOTHING changes`, async () => {
+          const r = await post({ ...body, ...extra });
+          assert.equal(r.status, 400);
+          assert.deepEqual(r.body, { ok: false, error: message });
+          assert.deepEqual(fake.calls, [], 'the secure store was called');
+          assert.deepEqual(getInjectedCredentials(), PRIOR, 'the injected slot was replaced');
+          assert.deepEqual(getStoredCredentials(), PRIOR, 'the stored slot was changed');
+          assert.equal(auth._credentials?.csrfToken, 'STALE', 'the auth object was reset');
+          assert.equal(auth.isLoggedIn, true);
+          assert.equal(auth.isSessionDead(), true);
+          assert.equal(noted, 0, 'noteUserSuppliedCredentials was called');
+        });
+      }
+    }
+
+    it('a complete direct-login or byo push is still accepted', async () => {
+      assert.equal((await post(DL)).status, 200);
+      assert.equal((await post(BYO)).status, 200);
+      assert.equal((await post({ authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password' })).status, 200);
+      assert.equal((await post({ authMode: 'byo', cookie: 'brw=1' })).status, 200);
+    });
+
+    it('a type error is still reported as before, also without side effects', async () => {
+      const r = await post({ authMode: 'byo', cookie: 12345 });
+      assert.equal(r.status, 400);
+      assert.equal(r.body.error, 'cookie must be a string');
+      assert.deepEqual(getInjectedCredentials(), PRIOR);
+    });
+  });
+
   describe('GET /daemon/health', () => {
     it('reports credentialStore and credentialsInjected without ever calling the secure store', async () => {
       const before = await health();
@@ -615,6 +677,28 @@ describe('POST /daemon/auth-credentials — secure store (persist / clear)', () 
       await health();
       await health();
       assert.deepEqual(fake.calls, []);
+    });
+
+    it('credentialsInjected is true only for usable credentials (email+password, or a cookie), not for any object', async () => {
+      const injected = async () => (await health()).credentialsInjected;
+      setInjectedCredentials({ authMode: 'direct-login' });
+      assert.equal(await injected(), false);
+      setInjectedCredentials({ authMode: 'direct-login', email: 'user@example.test' });
+      assert.equal(await injected(), false);
+      setInjectedCredentials({ authMode: 'direct-login', password: 'not-a-real-password' });
+      assert.equal(await injected(), false);
+      setInjectedCredentials({ authMode: 'direct-login', email: '  ', password: 'not-a-real-password' });
+      assert.equal(await injected(), false);
+      setInjectedCredentials({ authMode: 'byo', csrf: 'FAKE-CSRF-TOKEN' });
+      assert.equal(await injected(), false);
+      setInjectedCredentials({ authMode: 'byo', cookie: '   ' });
+      assert.equal(await injected(), false);
+      setInjectedCredentials({ authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password' });
+      assert.equal(await injected(), true);
+      setInjectedCredentials({ authMode: 'byo', cookie: 'brw=1' });
+      assert.equal(await injected(), true);
+      clearInjectedCredentials();
+      assert.equal(await injected(), false);
     });
 
     it('follows the slots: injected after a push, loaded after a persisted push, empty after a clear', async () => {

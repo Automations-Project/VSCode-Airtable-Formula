@@ -115,8 +115,15 @@ const makeGate = (limiter) => (fn) => limiter.run(() => withRetry(fn));
  */
 function sessionDied(client, err) {
   if (client?.auth?.isSessionDead?.() === true) return true;
-  return !!err && /SESSION_INVALID/.test(String(err.message ? err.message : err));
+  return !!err && SESSION_DEATH_ERROR.test(String(err.message ? err.message : err));
 }
+
+// What a dead or refused session looks like in an error: the breaker's SESSION_INVALID, and
+// the login errors auth.js rethrows UNWRAPPED (so their codes survive): the login guard's
+// CREDENTIALS_REJECTED / LOGIN_BLOCKED / LOGIN_BUDGET_EXHAUSTED / LOGIN_CHALLENGED /
+// LOGIN_BACKOFF, every DIRECT_LOGIN_* code, and an expired byo cookie. Each means "the login
+// was refused", so the job stops instead of writing rows as warnings.
+const SESSION_DEATH_ERROR = /SESSION_INVALID|CREDENTIALS_REJECTED|LOGIN_BLOCKED|LOGIN_BUDGET_EXHAUSTED|LOGIN_CHALLENGED|LOGIN_BACKOFF|DIRECT_LOGIN_[A-Z0-9_]+|BYO_CREDENTIALS_EXPIRED/;
 
 /**
  * Build the abort reason: trip detail (when available) + partial counts + resume advice.

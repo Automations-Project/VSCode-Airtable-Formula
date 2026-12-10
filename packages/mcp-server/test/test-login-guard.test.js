@@ -12,8 +12,14 @@ import {
   TRANSIENT_MAX_MS,
   CHALLENGED_LATCH_AT,
   MAX_LATCHED_KEYS,
+  TRANSIENT_SENT_BASE_MS,
+  TRANSIENT_SENT_FACTOR,
 } from '../src/login-guard.js';
-import { createLoginBudget, BUDGET_MAX, BUDGET_WINDOW_MS } from '../src/login-budget.js';
+import * as budgetModule from '../src/login-budget.js';
+import { createLoginBudget, readLoginBudgetState, BUDGET_MAX, BUDGET_WINDOW_MS, budgetPath } from '../src/login-budget.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 /**
  * LoginGuard policy, per failure kind, on an injected clock (nothing sleeps).
@@ -36,9 +42,12 @@ const failure = (kind, code, message = `${code}: something happened`) => {
   e.loginFailureKind = kind;
   return e;
 };
-const rejected = () => failure('rejected', 'DIRECT_LOGIN_BAD_CREDENTIALS', 'DIRECT_LOGIN_BAD_CREDENTIALS: email/password rejected (status 200)');
-const challenged = () => failure('challenged', 'DIRECT_LOGIN_CHALLENGED');
-const transient = (code = 'DIRECT_LOGIN_NETWORK', message = 'DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (ECONNREFUSED).') => failure('transient', code, message);
+const sent = (err, passwordSent = true) => Object.assign(err, { passwordSent });
+const rejected = () => sent(failure('rejected', 'DIRECT_LOGIN_BAD_CREDENTIALS', 'DIRECT_LOGIN_BAD_CREDENTIALS: email/password rejected (status 200)'));
+const challenged = () => sent(failure('challenged', 'DIRECT_LOGIN_CHALLENGED'));
+// A transient failure BEFORE the password POST (the fast schedule), and one AFTER it (the slow one).
+const transient = (code = 'DIRECT_LOGIN_NETWORK', message = 'DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (ECONNREFUSED).') => sent(failure('transient', code, message), false);
+const transientSent = (code = 'DIRECT_LOGIN_RATE_LIMITED', message = 'DIRECT_LOGIN_RATE_LIMITED: Airtable rate-limited the login request (status 429).') => sent(failure('transient', code, message), true);
 
 describe('credentialKey', () => {
   it('is the sha256 hex of the normalised email, the password and the normalised TOTP secret separated by NUL', () => {
@@ -122,7 +131,7 @@ describe('LoginGuard — rejected', () => {
       v.error.message,
       `CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3 times (last: DIRECT_LOGIN_2FA_REJECTED at ${at}). ` +
       'No further login attempts will be made with them, to protect the account from a lockout. ' +
-      'Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged.',
+      'Do not retry: ask the user to check their Airtable email, password and 2FA secret, and to save them again in the Airtable Formula extension or with the airtable-user-mcp credentials command.',
     );
   });
 
@@ -158,7 +167,7 @@ describe('LoginGuard — challenged', () => {
       const v = g.check(KEY);
       assert.equal(v.allowed, false, 'latched for good');
       assert.equal(v.error.code, 'LOGIN_CHALLENGED');
-      assert.match(v.error.message, / No further attempts will be made automatically; saving the credentials again lifts this\./);
+      assert.match(v.error.message, / No further attempts will be made automatically\. Do not retry: tell the user that Airtable is challenging logins from this machine; signing in to Airtable in a browser on the same network, or switching to AIRTABLE_AUTH_MODE=browser, usually clears it\.$/);
       assert.doesNotMatch(v.error.message, /Next automatic attempt after/);
     }
     assert.deepEqual(
@@ -204,15 +213,29 @@ describe('LoginGuard — transient', () => {
     }
   });
 
+  it('after the password was sent: 30 s, then x4 each time, capped at 30 minutes (30 s, 2 min, 8 min, 30 min)', () => {
+    assert.equal(TRANSIENT_SENT_BASE_MS, 30 * SECOND);
+    assert.equal(TRANSIENT_SENT_FACTOR, 4);
+    const c = clock();
+    const g = new LoginGuard({ now: c.now });
+    for (const seconds of [30, 120, 480, 1800, 1800, 1800]) {
+      g.recordFailure(KEY, transientSent());
+      c.advance(seconds * SECOND - 1);
+      assert.equal(g.check(KEY).allowed, false, `closed at ${seconds} s - 1 ms`);
+      c.advance(1);
+      assert.equal(g.check(KEY).allowed, true, `open at ${seconds} s`);
+    }
+  });
+
   it('LOGIN_BACKOFF text names the code and the cause', () => {
     const g = new LoginGuard({ now: clock().now });
-    g.recordFailure(KEY, transient('DIRECT_LOGIN_RATE_LIMITED', 'DIRECT_LOGIN_RATE_LIMITED: Airtable rate-limited the login request (status 429).'));
+    g.recordFailure(KEY, transientSent());
     const v = g.check(KEY);
     assert.equal(v.error.code, 'LOGIN_BACKOFF');
     assert.equal(
       v.error.message,
       'LOGIN_BACKOFF: could not complete the Airtable login (DIRECT_LOGIN_RATE_LIMITED: Airtable rate-limited the login request (status 429).). ' +
-      'This looks temporary (network, rate limit or an Airtable error); next automatic attempt in 2 s.',
+      'This looks temporary (network, rate limit or an Airtable error); next automatic attempt in 30 s.',
     );
   });
 
@@ -254,14 +277,14 @@ describe('LoginGuard — blocked', () => {
       v.error.message,
       `LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials (DIRECT_LOGIN_2FA_REQUIRED at ${at}): ` +
       'DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET (base32) for this account. ' +
-      'Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged.',
+      'Do not retry: ask the user to fix that and save the credentials again.',
     );
   });
 
   it('does not double the full stop when the original message ends with one', () => {
     const g = new LoginGuard({ now: clock().now });
     g.recordFailure(KEY, blocked('DIRECT_LOGIN_SSO_UNSUPPORTED', 'DIRECT_LOGIN_SSO_UNSUPPORTED: this account uses SSO.'));
-    assert.match(g.check(KEY).error.message, /uses SSO\. Save the credentials again in the Airtable Formula extension/);
+    assert.match(g.check(KEY).error.message, /uses SSO\. Do not retry: ask the user to fix that and save the credentials again\.$/);
   });
 
   it('adding the TOTP secret is a different credential set with a clean slate', () => {
@@ -422,37 +445,48 @@ describe('credentialKey — trivial variants do not buy a fresh budget', () => {
 // ─── the persisted, credential-free budget ───────────────────
 
 /** A budget on an in-memory store, same rules as the file-backed one. */
-function memoryBudget(c) {
-  const store = { log: [], read() { return this.log; }, write(next) { this.log = next; } };
+function memoryBudget(c, store = { state: { rejected: [], notBefore: null }, read() { return this.state; }, write(next) { this.state = next; } }) {
   return { store, budget: createLoginBudget({ now: c.now, store }) };
 }
 
-describe('LoginGuard + login budget', () => {
+describe('LoginGuard + login budget: at most 5 failed password submissions per hour', () => {
   const keyN = (i) => credentialKey({ email: `u${i}@example.test`, password: 'x' });
+  const blockedSent = () => sent(failure('blocked', 'DIRECT_LOGIN_2FA_REQUIRED'));
+  const unknownSent = () => new TypeError('nobody classified this');
 
-  it(`${BUDGET_MAX} rejected/blocked attempts in an hour exhaust it, whatever the credential set`, () => {
+  it('the numbers', () => {
     assert.equal(BUDGET_MAX, 5);
     assert.equal(BUDGET_WINDOW_MS, 60 * MINUTE);
+  });
+
+  it('five failures with the password sent, of ANY kind, exhaust it for every credential set: LOGIN_BUDGET_EXHAUSTED with the exact text', () => {
     const c = clock();
     const { budget } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
     const first = c.t;
-    for (let i = 0; i < 4; i++) { g.recordFailure(keyN(i), rejected()); c.advance(MINUTE); }
-    assert.deepEqual(g.check(keyN(50)), { allowed: true }, 'four is still fine');
-    g.recordFailure(keyN(4), failure('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED'));
+    const errs = [rejected(), blockedSent(), challenged(), transientSent(), unknownSent()];
+    errs.forEach((err, i) => { g.recordFailure(keyN(i), err); c.advance(MINUTE); });
 
     const v = g.check(keyN(50));
     assert.equal(v.allowed, false);
     assert.equal(v.error.code, 'LOGIN_BUDGET_EXHAUSTED');
     assert.equal(
       v.error.message,
-      'LOGIN_BUDGET_EXHAUSTED: Airtable rejected 5 login attempts from this machine in the last hour. ' +
-      `No further attempts will be made before ${new Date(first + 60 * MINUTE).toISOString()}, to protect the account from a lockout. ` +
-      'Saving the credentials again in the Airtable Formula extension, or with `npx airtable-user-mcp credentials set`, lifts this at once.',
+      'LOGIN_BUDGET_EXHAUSTED: 5 Airtable login attempts from this machine failed in the last hour. ' +
+      `No further attempts will be made before ${new Date(first + 60 * MINUTE).toISOString()}, to protect the account from a lockout; nothing lifts this earlier. ` +
+      'Do not retry: tell the user, and ask them to check their saved credentials in the meantime.',
     );
   });
 
-  it('the window slides: one hour after the oldest attempt a slot opens', () => {
+  it('four is still fine', () => {
+    const c = clock();
+    const { budget } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    for (let i = 0; i < 4; i++) g.recordFailure(keyN(i), rejected());
+    assert.deepEqual(g.check(keyN(50)), { allowed: true });
+  });
+
+  it('the window slides: one hour after the oldest failure a slot opens', () => {
     const c = clock();
     const { budget } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
@@ -463,51 +497,95 @@ describe('LoginGuard + login budget', () => {
     c.t = first + 60 * MINUTE;
     assert.deepEqual(g.check(keyN(50)), { allowed: true });
     g.recordFailure(keyN(50), rejected());          // back to 5 in the window
-    assert.equal(g.check(keyN(51)).error.code, 'LOGIN_BUDGET_EXHAUSTED');
-    assert.ok(g.check(keyN(51)).error.message.includes(new Date(first + MINUTE + 60 * MINUTE).toISOString()));
+    const v = g.check(keyN(51));
+    assert.equal(v.error.code, 'LOGIN_BUDGET_EXHAUSTED');
+    assert.ok(v.error.message.includes(new Date(first + MINUTE + 60 * MINUTE).toISOString()));
   });
 
-  it('transient, challenged and config failures do not spend it', () => {
+  it('a failure BEFORE the password was sent (passwordSent: false) and a config failure spend nothing', () => {
     const c = clock();
     const { budget, store } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
     for (let i = 0; i < 10; i++) {
+      g.recordFailure(keyN(i), sent(failure('rejected', 'DIRECT_LOGIN_X'), false));
+      g.recordFailure(keyN(i), sent(failure('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED'), false));
       g.recordFailure(keyN(i), transient());
-      g.recordFailure(keyN(i), challenged());
+      g.recordFailure(keyN(i), sent(failure('challenged', 'DIRECT_LOGIN_NO_CSRF'), false));
       g.recordFailure(keyN(i), failure('config', 'DIRECT_LOGIN_IMPIT_MISSING'));
     }
-    assert.deepEqual(store.log, []);
+    assert.deepEqual(store.state, { rejected: [], notBefore: null });
   });
 
-  it('an unclassified error counts as a rejection', () => {
-    const c = clock();
-    const { budget, store } = memoryBudget(c);
-    new LoginGuard({ now: c.now, budget }).recordFailure(KEY, new TypeError('x'));
-    assert.equal(store.log.length, 1);
-  });
-
-  it('a success clears the log', () => {
+  it('a success does NOT give attempts back', () => {
     const c = clock();
     const { budget, store } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
     for (let i = 0; i < 5; i++) g.recordFailure(keyN(i), rejected());
-    assert.equal(g.check(keyN(50)).error.code, 'LOGIN_BUDGET_EXHAUSTED');
     g.recordSuccess(keyN(50));
-    assert.deepEqual(store.log, []);
-    assert.deepEqual(g.check(keyN(51)), { allowed: true });
+    assert.equal(store.state.rejected.length, 5);
+    assert.equal(g.check(keyN(51)).error.code, 'LOGIN_BUDGET_EXHAUSTED');
   });
 
-  it('reset() forgets every key and clears the log', () => {
+  it('reset() forgets the in-memory keys and nothing else', () => {
     const c = clock();
     const { budget, store } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
     for (let i = 0; i < 5; i++) g.recordFailure(keyN(i), rejected());
-    g.recordFailure(KEY, failure('blocked', 'DIRECT_LOGIN_2FA_REQUIRED'));
+    g.recordFailure(KEY, blockedSent());
     g.reset();
-    assert.deepEqual(store.log, []);
-    assert.deepEqual(g.check(KEY), { allowed: true });
-    assert.deepEqual(g.check(keyN(0)), { allowed: true });
+    assert.equal(store.state.rejected.length, 6);
     assert.equal(g.describe().state, 'ok');
+    assert.equal(g.check(KEY).error.code, 'LOGIN_BUDGET_EXHAUSTED', 'only the budget stands now');
+    assert.equal(budgetModule.clearLoginBudget, undefined, 'nothing exports a way to clear the log');
+  });
+
+  it('a transient or challenged failure with the password sent persists a cooldown that ANOTHER process honours', () => {
+    const c = clock();
+    const first = memoryBudget(c);
+    const g1 = new LoginGuard({ now: c.now, budget: first.budget });
+    g1.recordFailure(keyN(1), transientSent());
+    assert.equal(first.store.state.notBefore, c.t + 30 * SECOND);
+
+    // A "restarted process": a new guard over the same store.
+    const g2 = new LoginGuard({ now: c.now, budget: createLoginBudget({ now: c.now, store: first.store }) });
+    const v = g2.check(keyN(2));
+    assert.equal(v.allowed, false);
+    assert.equal(v.error.code, 'LOGIN_BACKOFF');
+    assert.equal(
+      v.error.message,
+      'LOGIN_BACKOFF: an earlier Airtable login attempt from this machine did not succeed (a rate limit, a server error or a challenge). ' +
+      `Next automatic attempt after ${new Date(c.t + 30 * SECOND).toISOString()}; no request was sent now.`,
+    );
+    c.advance(30 * SECOND - 1);
+    assert.equal(g2.check(keyN(2)).allowed, false);
+    c.advance(1);
+    assert.deepEqual(g2.check(keyN(2)), { allowed: true });
+
+    // A challenge: 15 minutes.
+    const second = memoryBudget(c);
+    new LoginGuard({ now: c.now, budget: second.budget }).recordFailure(keyN(3), challenged());
+    assert.equal(second.store.state.notBefore, c.t + 15 * MINUTE);
+  });
+
+  it('only transient and challenged failures set a cooldown; the later notBefore wins', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    g.recordFailure(keyN(1), rejected());
+    g.recordFailure(keyN(2), blockedSent());
+    assert.equal(store.state.notBefore, null);
+    g.recordFailure(keyN(3), challenged());                 // +15 min
+    const long = store.state.notBefore;
+    g.recordFailure(keyN(4), transientSent());              // +30 s: must not shorten it
+    assert.equal(store.state.notBefore, long);
+  });
+
+  it('a latched challenge persists the longest cooldown', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    for (let i = 0; i < 5; i++) { g.recordFailure(KEY, challenged()); c.advance(2 * 60 * MINUTE); }
+    assert.ok(store.state.notBefore >= c.t - 2 * 60 * MINUTE + 2 * 60 * MINUTE - 1, 'two hours from the fifth');
   });
 
   it('a key that is latched keeps its own, more specific message even when the budget is also exhausted', () => {
@@ -519,21 +597,126 @@ describe('LoginGuard + login budget', () => {
     assert.equal(g.check(KEY).error.code, 'CREDENTIALS_REJECTED');
   });
 
-  it('no guard message tells the user to restart anything', () => {
+  it('no guard text teaches a model to defeat the limit: no restart, no command line, no "unchanged"', () => {
     const c = clock();
     const { budget } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
     const messages = [];
     for (let i = 0; i < 5; i++) g.recordFailure(keyN(i), rejected());
     messages.push(g.check(keyN(50)).error.message, g.check(keyN(0)).error.message);
-    g.reset();
     for (let i = 0; i < 3; i++) { g.recordFailure(KEY, rejected()); c.advance(3 * MINUTE); }
     messages.push(g.check(KEY).error.message);
-    g.recordFailure(OTHER, failure('blocked', 'DIRECT_LOGIN_2FA_REQUIRED'));
+    g.recordFailure(OTHER, blockedSent());
     messages.push(g.check(OTHER).error.message);
     for (let i = 0; i < 5; i++) g.recordFailure(keyN(100), challenged());
     messages.push(g.check(keyN(100)).error.message);
-    for (const m of messages) assert.doesNotMatch(m, /restart/i);
+    g.recordFailure(keyN(101), transientSent());
+    messages.push(g.check(keyN(101)).error.message);
+    for (const m of messages) {
+      assert.doesNotMatch(m, /restart/i);
+      assert.doesNotMatch(m, /unchanged/i);
+      assert.doesNotMatch(m, /npx |airtable-user-mcp credentials (set|clear)/i, 'no command line');
+    }
+    assert.match(messages[2], /airtable-user-mcp credentials command/, 'the CLI is named, never spelled out');
+  });
+});
+
+describe('login-budget file: readLoginBudgetState and the stored shape', () => {
+  let dir;
+  const mk = () => fs.mkdtempSync(path.join(os.tmpdir(), 'at-budget-'));
+  const file = () => budgetPath(dir);
+  it('is empty with no file, and with a corrupt or wrong-shaped one', () => {
+    dir = mk();
+    const c = clock();
+    const empty = { recentFailures: 0, exhaustedUntil: null, notBefore: null };
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), empty);
+    for (const junk of ['not json {{{', '[]', '{"v":2,"rejected":[1]}', '{"v":1,"rejected":"x"}', '{"v":1}']) {
+      fs.writeFileSync(file(), junk);
+      assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), empty, junk);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reports the recent failures, the exhaustion time and the cooldown, as ISO strings', () => {
+    dir = mk();
+    const c = clock();
+    const budget = createLoginBudget({ configDir: dir, now: c.now });
+    const t0 = c.t;
+    budget.record();
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), { recentFailures: 1, exhaustedUntil: null, notBefore: null });
+    c.advance(MINUTE);
+    budget.record({ cooldownUntil: c.t + 15 * MINUTE });
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), {
+      recentFailures: 2, exhaustedUntil: null, notBefore: new Date(c.t + 15 * MINUTE).toISOString(),
+    });
+    for (let i = 0; i < 3; i++) { c.advance(MINUTE); budget.record(); }
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), {
+      recentFailures: 5, exhaustedUntil: new Date(t0 + 60 * MINUTE).toISOString(), notBefore: new Date(t0 + MINUTE + 15 * MINUTE).toISOString(),
+    });
+    // Time passes: the cooldown is over, then the window empties.
+    c.t = t0 + 20 * MINUTE;
+    assert.equal(readLoginBudgetState({ configDir: dir, now: c.now }).notBefore, null);
+    c.t = t0 + 60 * MINUTE;
+    assert.deepEqual(
+      { n: readLoginBudgetState({ configDir: dir, now: c.now }).recentFailures, until: readLoginBudgetState({ configDir: dir, now: c.now }).exhaustedUntil },
+      { n: 4, until: null },
+    );
+    c.t = t0 + 125 * MINUTE;
+    assert.equal(readLoginBudgetState({ configDir: dir, now: c.now }).recentFailures, 0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('the file holds { v, rejected: [timestamps], notBefore } and nothing else; mode 0600; an old file without notBefore still loads', () => {
+    dir = mk();
+    const c = clock();
+    const budget = createLoginBudget({ configDir: dir, now: c.now });
+    budget.record({ cooldownUntil: c.t + SECOND });
+    const parsed = JSON.parse(fs.readFileSync(file(), 'utf8'));
+    assert.deepEqual(Object.keys(parsed).sort(), ['notBefore', 'rejected', 'v']);
+    assert.equal(parsed.v, 1);
+    assert.ok(parsed.rejected.every((n) => Number.isFinite(n)));
+    assert.ok(Number.isFinite(parsed.notBefore));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file()).mode & 0o777, 0o600);
+    fs.writeFileSync(file(), JSON.stringify({ v: 1, rejected: [c.t - MINUTE] }));
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), { recentFailures: 1, exhaustedUntil: null, notBefore: null });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is callable the way doctor and `credentials status` call it: now as a number, configDir optional, never throws, never touches the file', () => {
+    dir = mk();
+    const t = 1_700_000_000_000;
+    const budget = createLoginBudget({ configDir: dir, now: () => t });
+    budget.record({ cooldownUntil: t + 10 * MINUTE });
+    const before = fs.readFileSync(file(), 'utf8');
+    const mtime = fs.statSync(file()).mtimeMs;
+    const state = readLoginBudgetState({ configDir: dir, now: t + MINUTE });             // a NUMBER
+    assert.deepEqual(state, { recentFailures: 1, exhaustedUntil: null, notBefore: new Date(t + 10 * MINUTE).toISOString() });
+    assert.equal(readLoginBudgetState({ configDir: dir, now: t + 11 * MINUTE }).notBefore, null, 'a past cooldown is null');
+    assert.equal(fs.readFileSync(file(), 'utf8'), before);
+    assert.equal(fs.statSync(file()).mtimeMs, mtime);
+    // No file, no directory, garbage arguments: the empty state, and nothing is created.
+    const missing = path.join(dir, 'does', 'not', 'exist');
+    assert.deepEqual(readLoginBudgetState({ configDir: missing, now: t }), { recentFailures: 0, exhaustedUntil: null, notBefore: null });
+    assert.equal(fs.existsSync(missing), false);
+    assert.doesNotThrow(() => readLoginBudgetState({ configDir: dir, now: 'garbage' }));
+    assert.doesNotThrow(() => readLoginBudgetState({ configDir: dir }));
+    const savedHome = process.env.AIRTABLE_USER_MCP_HOME;
+    process.env.AIRTABLE_USER_MCP_HOME = dir;                // the default dir is the home dir: keep it a temp one
+    try {
+      assert.equal(readLoginBudgetState({ now: t + MINUTE }).recentFailures, 1);
+      assert.doesNotThrow(() => readLoginBudgetState());
+    } finally {
+      if (savedHome === undefined) delete process.env.AIRTABLE_USER_MCP_HOME; else process.env.AIRTABLE_USER_MCP_HOME = savedHome;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a failed write never throws', () => {
+    dir = mk();
+    fs.mkdirSync(file());                                   // a directory where the file should be
+    const budget = createLoginBudget({ configDir: dir, now: clock().now });
+    assert.doesNotThrow(() => budget.record({ cooldownUntil: Date.now() + 1000 }));
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 

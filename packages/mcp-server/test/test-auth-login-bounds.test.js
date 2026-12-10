@@ -5,9 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { AirtableAuth } from '../src/auth.js';
 import { directLogin, setOptionalImporter } from '../src/direct-login.js';
-import { setInjectedCredentials, clearInjectedCredentials } from '../src/daemon/cred-store.js';
+import {
+  setInjectedCredentials, clearInjectedCredentials, resetStoredCredentialsForTest,
+  isStoredCredentialsStale, STORED_REREAD_INTERVAL_MS,
+} from '../src/daemon/cred-store.js';
 import { manageDaemon } from '../src/daemon/manage.js';
 import { GUARD_ERROR_CODES } from '../src/login-guard.js';
+import { readLoginBudgetState } from '../src/login-budget.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
 keepEventLoopAlive();
@@ -120,7 +124,7 @@ function fakeTransport() {
 
 const ENV_KEYS = [
   'AIRTABLE_AUTH_MODE', 'AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET',
-  'AIRTABLE_USER_MCP_HOME', 'AIRTABLE_HTTP_CLIENT', 'AIRTABLE_SESSION_DEAD_AFTER',
+  'AIRTABLE_USER_MCP_HOME', 'AIRTABLE_HTTP_CLIENT', 'AIRTABLE_SESSION_DEAD_AFTER', 'AIRTABLE_COOKIE', 'AIRTABLE_CSRF',
 ];
 let savedEnv;
 let tmpHome;
@@ -131,8 +135,10 @@ beforeEach(() => {
   process.env.AIRTABLE_USER_MCP_HOME = tmpHome; // no login.json can be picked up from the real home
   process.env.AIRTABLE_AUTH_MODE = 'direct-login';
   clearInjectedCredentials();
+  resetStoredCredentialsForTest({ read: async () => null }); // never the real secret store
 });
 afterEach(() => {
+  resetStoredCredentialsForTest();
   setOptionalImporter(null);
   for (const k of ENV_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k];
@@ -221,7 +227,7 @@ describe('wrong password: the number of password POSTs is bounded', () => {
     for (let i = 3; i < 50; i++) {
       assert.equal(errors[i].code, 'CREDENTIALS_REJECTED', `call ${i + 1}`);
       assert.match(errors[i].message, /^CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3 times \(last: DIRECT_LOGIN_BAD_CREDENTIALS at /);
-      assert.match(errors[i].message, /Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged\.$/);
+      assert.match(errors[i].message, /Do not retry: ask the user to check their Airtable email, password and 2FA secret, and to save them again in the Airtable Formula extension or with the airtable-user-mcp credentials command\.$/);
     }
   });
 
@@ -301,16 +307,18 @@ describe('transient failures retry on their own schedule and never latch', () =>
     ['429', { status: 429 }, 'DIRECT_LOGIN_RATE_LIMITED'],
     ['503', { status: 503 }, 'DIRECT_LOGIN_UPSTREAM_ERROR'],
   ]) {
-    it(`a ${label} on the password POST: 2 s, 4 s, 8 s ... and the login works once Airtable recovers`, async () => {
+    it(`a ${label} on the password POST: 30 s, 2 min, 8 min, 30 min; the hour's budget stops the 6th; it recovers when Airtable does`, async () => {
       const { c, airtable, auth } = setup();
       push(GOOD);
       airtable.passwordReply = reply;
+      const t0 = c.t;
 
       let err = await outcome(auth);
       assert.equal(err.code, code);
       assert.equal(err.loginFailureKind, 'transient');
+      assert.equal(err.passwordSent, true);
 
-      for (const wait of [2, 4, 8, 16, 32, 64]) {
+      for (const wait of [30, 120, 480, 1800]) {
         err = await outcome(auth);
         assert.equal(err.code, 'LOGIN_BACKOFF');
         assert.match(err.message, new RegExp(`next automatic attempt in ${wait} s\\.$`));
@@ -320,13 +328,20 @@ describe('transient failures retry on their own schedule and never latch', () =>
         err = await outcome(auth);
         assert.equal(err.code, code, 'the window is over: a real attempt');
       }
-      const posts = airtable.passwordPosts.length;
-      assert.equal(posts, 7);
+      assert.equal(airtable.passwordPosts.length, 5);
+      assert.deepEqual(airtable.passwordPosts.map((p) => (p.at - t0) / SECOND), [0, 30, 150, 630, 2430]);
+
+      // The sixth would be allowed by the 30 minute schedule, but the budget says five per hour.
+      err = await outcome(auth);
+      assert.equal(err.code, 'LOGIN_BUDGET_EXHAUSTED');
+      assert.equal(airtable.passwordPosts.length, 5);
 
       airtable.passwordReply = null;
-      c.advance(10 * MINUTE);
+      c.t = t0 + 60 * MINUTE;                       // the oldest failure leaves the window...
+      assert.equal((await outcome(auth)).code, 'LOGIN_BACKOFF', '...but the 30 minute schedule is still running');
+      c.t = t0 + 2430 * SECOND + 1800 * SECOND;      // ...and that ends here
       assert.equal(await outcome(auth), null, 'never latched, so it recovers');
-      assert.equal(airtable.passwordPosts.length, posts + 1);
+      assert.equal(airtable.passwordPosts.length, 6);
     });
   }
 
@@ -376,7 +391,7 @@ describe('transient failures retry on their own schedule and never latch', () =>
     assert.equal(airtable.passwordPosts.length, 2, 'no request was sent for the refused attempt');
 
     airtable.passwordReply = null;
-    c.advance(2 * SECOND);
+    c.advance(30 * SECOND);
     assert.equal(await outcome(auth), null, 'after the window: login, then the call succeeds');
     assert.equal(airtable.passwordPosts.length, 3);
     assert.equal(auth.getLoginGuardState().state, 'ok');
@@ -551,6 +566,60 @@ describe('directLogin classifies what it got back', () => {
     }
   });
 
+  it('passwordSent: true for every failure at or after the password POST (a network error ON the POST included), false before it', async () => {
+    const run = async (mutate, opts = {}) => {
+      const c = clock();
+      const airtable = makeAirtable(c);
+      mutate?.(airtable);
+      return directLogin({
+        credentials: { ...WRONG, totpSecret: opts.totp ?? null },
+        impitFactory: () => airtable,
+        otpFactory: () => '123456',
+      }).then(() => null, (e) => e);
+    };
+    const after = [
+      ['a rejected password', (a) => {}],
+      ['a 429', (a) => { a.passwordReply = { status: 429 }; }],
+      ['a 503', (a) => { a.passwordReply = { status: 503 }; }],
+      ['a 403', (a) => { a.passwordReply = { status: 403 }; }],
+      ['2FA without a secret', (a) => { a.passwordReply = { status: 302, location: '/2fa/tfaX' }; }],
+      ['no session cookie', (a) => { a.passwordReply = { status: 302, location: '/' }; }],
+      ['a network error on the password POST itself', (a) => {
+        const base = a.fetch;
+        a.fetch = async (url, o) => { if (new URL(url).pathname === '/auth/login/') { a.passwordPosts.push({ at: 0 }); throw new TypeError('fetch failed'); } return base(url, o); };
+      }],
+    ];
+    for (const [label, mutate] of after) {
+      const err = await run(mutate);
+      assert.ok(err, label);
+      assert.equal(err.passwordSent, true, label);
+    }
+    const twoFa = await run((a) => {
+      a.passwordReply = { status: 302, location: '/2fa/tfaX' };
+      a.verifyReply = { status: 429 };
+    }, { totp: 'JBSWY3DPEHPK3PXP' });
+    assert.equal(twoFa.code, 'DIRECT_LOGIN_RATE_LIMITED');
+    assert.equal(twoFa.passwordSent, true, 'a failing 2FA POST comes after the password POST');
+
+    const before = [
+      ['SSO', (a) => { a.typeBody = '{"loginType":"sso"}'; }],
+      ['no csrf on GET /login', (a) => { const b = a.fetch; a.fetch = async (u, o) => (new URL(u).pathname === '/login' ? response({ body: '<html>x</html>' }) : b(u, o)); }],
+      ['a network error on GET /login', (a) => { const b = a.fetch; a.fetch = async (u, o) => { if (new URL(u).pathname === '/login') throw new TypeError('fetch failed'); return b(u, o); }; }],
+      ['a network error on getLoginTypeForEmail', (a) => { const b = a.fetch; a.fetch = async (u, o) => { if (new URL(u).pathname === '/auth/getLoginTypeForEmail') throw new TypeError('fetch failed'); return b(u, o); }; }],
+    ];
+    for (const [label, mutate] of before) {
+      const err = await run(mutate);
+      assert.ok(err, label);
+      assert.equal(err.passwordSent, false, label);
+    }
+    const badSecret = await directLogin({
+      credentials: { ...WRONG, totpSecret: 'JBSWY3DPEHPK3PX1' },
+      impitFactory: () => makeAirtable(clock()),
+    }).then(() => null, (e) => e);
+    assert.equal(badSecret.code, 'DIRECT_LOGIN_TOTP_SECRET_INVALID');
+    assert.equal(badSecret.passwordSent, false);
+  });
+
   it('kinds of the failures that need the account or the mode to change: SSO and 2FA-without-secret are "blocked"; no session cookie and unverified are "rejected"', async () => {
     const cases = [];
 
@@ -597,7 +666,7 @@ describe('a failure that cannot fix itself sends the password once, not once per
     for (const e of errors.slice(1)) {
       assert.equal(e.code, 'LOGIN_BLOCKED');
       assert.match(e.message, /^LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials \(DIRECT_LOGIN_2FA_REQUIRED at \d{4}-/);
-      assert.match(e.message, /: DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET \(base32\) for this account\. Save the credentials again in the Airtable Formula extension/);
+      assert.match(e.message, /: DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET \(base32\) for this account\. Do not retry: ask the user to fix that and save the credentials again\.$/);
     }
     assert.equal(auth.getLoginGuardState().state, 'blocked');
 
@@ -699,7 +768,7 @@ describe('dead-session breaker: automatic probe after a cooldown', () => {
       assert.equal(
         err.message,
         'SESSION_INVALID: Airtable rejected repeated requests even after re-authentication — the login has expired or been blocked. ' +
-        'Re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set` and retry. ' +
+        'Re-enter the credentials in the Airtable Formula extension or with the airtable-user-mcp credentials command and retry. ' +
         `An automatic retry will be attempted after ${iso(at + 5 * MINUTE)}.`,
       );
     }
@@ -1054,8 +1123,8 @@ describe('breaker messages name the right remedy for the mode and the login stat
 
   for (const [mode, advice] of [
     ['browser', 'Re-authenticate (run `login`) and retry.'],
-    ['direct-login', 'Re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set` and retry.'],
-    ['byo', 'Paste a fresh cookie (`npx airtable-user-mcp credentials set --mode byo`) and retry.'],
+    ['direct-login', 'Re-enter the credentials in the Airtable Formula extension or with the airtable-user-mcp credentials command and retry.'],
+    ['byo', 'Paste a fresh cookie in the Airtable Formula extension or with the airtable-user-mcp credentials command and retry.'],
   ]) {
     it(`${mode}: the latched error and the one at the moment of latching carry the advice`, async () => {
       const { atLatch, refused } = await latchedIn(mode);
@@ -1068,9 +1137,9 @@ describe('breaker messages name the right remedy for the mode and the login stat
 
   it('the throttle latch message is mode-aware too (lower case inside the sentence)', async () => {
     const { atLatch } = await latchedIn('direct-login', () => ({ status: 429, body: '' }));
-    assert.match(atLatch.message, /Let the limit reset \(wait\), or re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set`, then retry\./);
+    assert.match(atLatch.message, /Let the limit reset \(wait\), or re-enter the credentials in the Airtable Formula extension or with the airtable-user-mcp credentials command, then retry\./);
     const byo = await latchedIn('byo', () => ({ status: 429, body: '' }));
-    assert.match(byo.atLatch.message, /or paste a fresh cookie \(`npx airtable-user-mcp credentials set --mode byo`\), then retry\./);
+    assert.match(byo.atLatch.message, /or paste a fresh cookie in the Airtable Formula extension or with the airtable-user-mcp credentials command, then retry\./);
     const browser = await latchedIn('browser', () => ({ status: 429, body: '' }));
     assert.match(browser.atLatch.message, /or re-authenticate \(run `login`\), then retry\./);
   });
@@ -1148,68 +1217,161 @@ describe('_recoverSession rethrows guard and classified errors unwrapped', () =>
   });
 });
 
-// ─── the budget survives a restart ───────────────────────────
+// ─── the budget: at most 5 failed password submissions per hour, whatever anyone does ───
 
-describe('a persisted, credential-free budget shared by every process on one config dir', () => {
+describe('the persisted budget is unconditional', () => {
   const budgetFile = () => path.join(tmpHome, 'login-guard.json');
+  const state = (c) => readLoginBudgetState({ configDir: tmpHome, now: c.now });
+  const WRONG_B = { email: 'user@example.test', password: 'a-second-wrong-fake-password' };
 
-  /** Five rejected attempts: three on one "process", two on the next. */
-  async function spendFive(c) {
-    const first = setup({ c });
-    push(WRONG);
-    for (let i = 0; i < 3; i++) { await outcome(first.auth); c.advance(3 * MINUTE); }
-    assert.equal(first.airtable.passwordPosts.length, 3);
-    // "restart": a new process, same config dir, same credentials, nothing remembered in memory.
-    const second = setup({ c });
-    for (let i = 0; i < 2; i++) { assert.equal((await outcome(second.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS'); c.advance(3 * MINUTE); }
-    assert.equal(second.airtable.passwordPosts.length, 2);
-    return [first, second];
+  /** No password POST may have more than 5 others inside the hour that ends with it. */
+  function assertNeverMoreThanFivePerHour(posts) {
+    const times = posts.map((p) => p.at);
+    for (const t of times) {
+      const inWindow = times.filter((x) => x > t - 60 * MINUTE && x <= t).length;
+      assert.ok(inWindow <= 5, `${inWindow} password POSTs inside the hour ending at +${(t - times[0]) / MINUTE} min`);
+    }
   }
 
-  it('5 rejected attempts across two instances: the 6th, on a third, is refused without a request', async () => {
+  /** Three rejected attempts on one "process", two on the next ("a restart"). */
+  async function spendFive(c, airtable) {
+    const first = setup({ c, airtable });
+    push(WRONG);
+    for (let i = 0; i < 3; i++) { await outcome(first.auth); c.advance(3 * MINUTE); }
+    assert.equal(airtable.passwordPosts.length, 3);
+    const second = setup({ c, airtable });
+    for (let i = 0; i < 2; i++) { assert.equal((await outcome(second.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS'); c.advance(3 * MINUTE); }
+    assert.equal(airtable.passwordPosts.length, 5);
+  }
+
+  it('5 failed attempts across two instances: the 6th, on a third, is refused without a request, whatever the credentials', async () => {
     const c = clock();
-    await spendFive(c);
-    const third = setup({ c });
+    const airtable = makeAirtable(c);
+    await spendFive(c, airtable);
+    const before = airtable.requests.length;
+    const third = setup({ c, airtable });
     const err = await outcome(third.auth);
     assert.equal(err.code, 'LOGIN_BUDGET_EXHAUSTED');
-    assert.match(err.message, /^LOGIN_BUDGET_EXHAUSTED: Airtable rejected 5 login attempts from this machine in the last hour\. No further attempts will be made before \d{4}-/);
-    assert.equal(third.airtable.requests.length, 0);
-    // A different credential set cannot spend what is not there either.
-    repush(third.auth, GOOD);
+    assert.match(err.message, /^LOGIN_BUDGET_EXHAUSTED: 5 Airtable login attempts from this machine failed in the last hour\. No further attempts will be made before \d{4}-\S+Z, to protect the account from a lockout; nothing lifts this earlier\. Do not retry: tell the user, and ask them to check their saved credentials in the meantime\.$/);
+    assert.equal(airtable.requests.length, before);
+    repush(third.auth, GOOD);                       // even the right password
     assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
-    assert.equal(third.airtable.requests.length, 0);
+    assert.equal(airtable.requests.length, before);
   });
 
-  it('the window slides, and a success clears the log', async () => {
+  it('noteUserSuppliedCredentials() forgets this process\'s in-memory latches only; the file is never touched', async () => {
     const c = clock();
+    const airtable = makeAirtable(c);
+    const { auth } = setup({ c, airtable });
+    push(WRONG);
+    for (let i = 0; i < 3; i++) { await outcome(auth); c.advance(3 * MINUTE); }
+    assert.equal((await outcome(auth)).code, 'CREDENTIALS_REJECTED');
+    const fileBefore = fs.readFileSync(budgetFile(), 'utf8');
+
+    auth.noteUserSuppliedCredentials();
+    assert.equal(auth.getLoginGuardState().state, 'ok', 'the latch is gone');
+    assert.equal(fs.readFileSync(budgetFile(), 'utf8'), fileBefore, 'the persisted file is byte for byte the same');
+    assert.equal((await outcome(auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS', 'a fresh in-process sequence: a real attempt');
+    assert.equal(state(c).recentFailures, 4);
+  });
+
+  it('an agent that "saves the credentials" before every call, across restarts, with the same wrong password: never more than 5 password POSTs in any rolling hour', async () => {
+    const c = clock();
+    const airtable = makeAirtable(c);
+    push(WRONG);
+    let inst = setup({ c, airtable });
+    const calls = 540;                              // three simulated hours, a call every 20 s
+    for (let i = 0; i < calls; i++) {
+      if (i % 7 === 0) inst = setup({ c, airtable }); // a restart: same config dir, nothing in memory
+      inst.auth.noteUserSuppliedCredentials();
+      await outcome(inst.auth);
+      c.advance(20 * SECOND);
+    }
+    assertNeverMoreThanFivePerHour(airtable.passwordPosts);
+    assert.ok(airtable.passwordPosts.length >= 5, 'it did try');
+    assert.ok(airtable.passwordPosts.length <= 15, `${airtable.passwordPosts.length} POSTs in three hours`);
+  });
+
+  it('alternating two wrong credential sets: the same bound', async () => {
+    const c = clock();
+    const airtable = makeAirtable(c);
+    let inst = setup({ c, airtable });
+    for (let i = 0; i < 360; i++) {                 // two simulated hours
+      if (i % 5 === 0) inst = setup({ c, airtable });
+      repush(inst.auth, i % 2 ? WRONG : WRONG_B);
+      inst.auth.noteUserSuppliedCredentials();
+      await outcome(inst.auth);
+      c.advance(20 * SECOND);
+    }
+    assertNeverMoreThanFivePerHour(airtable.passwordPosts);
+    assert.ok(airtable.passwordPosts.length <= 10);
+    assert.ok(new Set(airtable.passwordPosts.map((p) => p.password)).size === 2, 'both sets were tried');
+  });
+
+  it('a 429 on the password POST in one instance: a second instance on the same config dir sends nothing until notBefore', async () => {
+    const c = clock();
+    const airtable = makeAirtable(c);
+    airtable.passwordReply = { status: 429 };
+    push(GOOD);
+    const first = setup({ c, airtable });
+    assert.equal((await outcome(first.auth)).code, 'DIRECT_LOGIN_RATE_LIMITED');
+    const notBefore = c.t + 30 * SECOND;
+    assert.equal(state(c).notBefore, new Date(notBefore).toISOString());
+
+    const before = airtable.requests.length;
+    const second = setup({ c, airtable });
+    for (const wait of [0, 10 * SECOND, 30 * SECOND - 1]) {
+      c.t = notBefore - 30 * SECOND + wait;
+      const err = await outcome(second.auth);
+      assert.equal(err.code, 'LOGIN_BACKOFF');
+      assert.match(err.message, new RegExp(`Next automatic attempt after ${new Date(notBefore).toISOString()}; no request was sent now\\.$`));
+    }
+    assert.equal(airtable.requests.length, before, 'not one request');
+
+    airtable.passwordReply = null;
+    c.t = notBefore;
+    assert.equal(await outcome(second.auth), null, 'the wait is over');
+  });
+
+  it('a challenged password POST in one instance: a fresh instance sends nothing until the cooldown passes', async () => {
+    const c = clock();
+    const airtable = makeAirtable(c);
+    airtable.passwordReply = { status: 403 };
+    push(GOOD);
+    const first = setup({ c, airtable });
+    assert.equal((await outcome(first.auth)).code, 'DIRECT_LOGIN_CHALLENGED');
+    const until = c.t + 15 * MINUTE;
+    assert.equal(state(c).notBefore, new Date(until).toISOString());
+
+    const before = airtable.requests.length;
+    for (let i = 0; i < 4; i++) {                    // four "restarts" during the cooldown
+      c.advance(3 * MINUTE);
+      const inst = setup({ c, airtable });
+      assert.equal((await outcome(inst.auth)).code, 'LOGIN_BACKOFF');
+    }
+    assert.equal(airtable.requests.length, before, 'the new processes sent nothing');
+    c.t = until;
+    const inst = setup({ c, airtable });
+    assert.equal((await outcome(inst.auth)).code, 'DIRECT_LOGIN_CHALLENGED', 'the cooldown is over: one real attempt');
+    assert.equal(airtable.passwordPosts.length, 2);
+  });
+
+  it('a success does NOT shrink the log, and the window slides', async () => {
+    const c = clock();
+    const airtable = makeAirtable(c);
     const start = c.t;
-    await spendFive(c);
-    const third = setup({ c });
+    await spendFive(c, airtable);                    // five failures at start, +3, +6, +9, +12 min
+    const third = setup({ c, airtable });
     repush(third.auth, GOOD);
     c.t = start + 60 * MINUTE - 1;
     assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
+    assert.deepEqual(state(c), {
+      recentFailures: 5, exhaustedUntil: new Date(start + 60 * MINUTE).toISOString(), notBefore: null,
+    });
     c.t = start + 60 * MINUTE;
     assert.equal(await outcome(third.auth), null, 'one slot is free again; the good password logs in');
-    assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')), { v: 1, rejected: [] }, 'a success clears the log');
-  });
-
-  it('noteUserSuppliedCredentials() clears the in-memory guard (all keys) and the persisted log', async () => {
-    const c = clock();
-    const [, second] = await spendFive(c);
-    const third = setup({ c });
-    assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
-    third.auth.noteUserSuppliedCredentials();
-    assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')).rejected, []);
-    const err = await outcome(third.auth);
-    assert.equal(err.code, 'DIRECT_LOGIN_BAD_CREDENTIALS', 'a real attempt is made again');
-    assert.equal(third.airtable.passwordPosts.length, 1);
-
-    // And a latched key in memory is forgotten too (the same wrong values, saved again).
-    for (let i = 0; i < 2; i++) { c.advance(3 * MINUTE); await outcome(third.auth); }
-    assert.equal((await outcome(third.auth)).code, 'CREDENTIALS_REJECTED');
-    third.auth.noteUserSuppliedCredentials();
-    assert.equal((await outcome(third.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
-    assert.ok(second);
+    assert.equal(state(c).recentFailures, 4, 'the success gave nothing back');
+    assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')).rejected.length, 5);
   });
 
   it('a corrupt or unreadable file counts as empty, and a failed write never fails a login', async () => {
@@ -1218,16 +1380,13 @@ describe('a persisted, credential-free budget shared by every process on one con
     const a = setup({ c });
     push(WRONG);
     assert.equal((await outcome(a.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
-    // The write replaced the junk with a valid file...
-    assert.equal(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')).rejected.length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')).rejected.length, 1, 'the junk was replaced by a valid file');
 
-    // ...and with a directory where the file should be, reading and writing both fail quietly.
     fs.rmSync(budgetFile());
-    fs.mkdirSync(budgetFile());
+    fs.mkdirSync(budgetFile());                      // a directory where the file should be: read and write both fail quietly
     const b = setup({ c });
     c.advance(3 * MINUTE);
     assert.equal((await outcome(b.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
-    // Wrong shapes are empty too.
     fs.rmSync(budgetFile(), { recursive: true });
     for (const junk of ['[]', '{"v":2,"rejected":[1]}', '{"v":1,"rejected":"x"}', '{"v":1,"rejected":["a",null,5]}']) {
       fs.writeFileSync(budgetFile(), junk);
@@ -1236,18 +1395,111 @@ describe('a persisted, credential-free budget shared by every process on one con
     }
   });
 
-  it('the file holds the version and timestamps and nothing else (no credential, no hash, no account id)', async () => {
+  it('the file holds { v, rejected, notBefore } and nothing derived from a credential', async () => {
     const c = clock();
-    await spendFive(c);
+    const airtable = makeAirtable(c);
+    await spendFive(c, airtable);
     const text = fs.readFileSync(budgetFile(), 'utf8');
     const parsed = JSON.parse(text);
-    assert.deepEqual(Object.keys(parsed).sort(), ['rejected', 'v']);
+    assert.deepEqual(Object.keys(parsed).sort(), ['notBefore', 'rejected', 'v']);
     assert.equal(parsed.v, 1);
     assert.equal(parsed.rejected.length, 5);
     assert.ok(parsed.rejected.every((n) => Number.isFinite(n)));
+    assert.equal(parsed.notBefore, null);
     for (const needle of [WRONG.email, WRONG.password, 'example', 'sha', 'usr']) assert.ok(!text.includes(needle), needle);
     assert.ok(!/[0-9a-f]{32}/.test(text.replace(/[0-9]{13}/g, '')), 'no hash');
     if (process.platform !== 'win32') assert.equal(fs.statSync(budgetFile()).mode & 0o777, 0o600);
+  });
+});
+
+// ─── I3: credentials loaded from the secret store are re-read after they failed ───
+
+describe('stored credentials that were rejected are re-read (the 30 second rule)', () => {
+  const STORED_WRONG = { authMode: 'direct-login', ...WRONG };
+  const STORED_GOOD = { authMode: 'direct-login', ...GOOD };
+
+  it('direct-login: rejected stored credentials, the user saves new ones, 30 s later the next call uses them and the guard allows it', async () => {
+    const c = clock();
+    let stored = STORED_WRONG;
+    resetStoredCredentialsForTest({ read: async () => stored, now: c.now });
+    const { airtable, auth } = setup({ c });
+    assert.equal((await outcome(auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
+    assert.equal(airtable.passwordPosts[0].password, WRONG.password);
+    assert.equal(isStoredCredentialsStale(), true);
+
+    stored = STORED_GOOD;                            // the user saved the right ones
+    c.advance(10 * SECOND);
+    const before = airtable.requests.length;
+    assert.equal((await outcome(auth)).code, 'LOGIN_BACKOFF', 'not yet: within 30 s the old value stays in use (and the guard holds it)');
+    assert.equal(airtable.requests.length, before);
+
+    c.advance(STORED_REREAD_INTERVAL_MS);
+    assert.equal(await outcome(auth), null, 'the new credentials are read, are a different set, and log in');
+    assert.equal(airtable.passwordPosts.at(-1).password, GOOD.password);
+    assert.equal(airtable.passwordPosts.length, 2);
+    assert.equal(isStoredCredentialsStale(), false);
+  });
+
+  it('not marked stale when an in-memory push supplied the credentials', async () => {
+    const c = clock();
+    resetStoredCredentialsForTest({ read: async () => STORED_GOOD, now: c.now });
+    const { auth } = setup({ c });
+    push(WRONG);                                     // the push wins, so the stored copy is not what failed
+    assert.equal((await outcome(auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
+    assert.equal(isStoredCredentialsStale(), false);
+  });
+
+  it('a blocked login (2FA needed) marks it stale too', async () => {
+    const c = clock();
+    resetStoredCredentialsForTest({ read: async () => STORED_WRONG, now: c.now });
+    const { airtable, auth } = setup({ c });
+    airtable.passwordReply = { status: 302, location: '/2fa/tfaFAKE1' };
+    assert.equal((await outcome(auth)).code, 'DIRECT_LOGIN_2FA_REQUIRED');
+    assert.equal(isStoredCredentialsStale(), true);
+  });
+
+  it('byo: an expired stored cookie at init, the user saves a new one, 30 s later the next call uses it', async () => {
+    process.env.AIRTABLE_AUTH_MODE = 'byo';
+    const c = clock();
+    let stored = { authMode: 'byo', cookie: 'brw=OLD', csrf: 'CSRF-1' };
+    resetStoredCredentialsForTest({ read: async () => stored, now: c.now });
+    const auth = new AirtableAuth({ now: c.now });
+    const transport = fakeTransport();
+    transport.next = (req) => (/OLD/.test(req.headers.Cookie || '') ? { status: 401, body: '' } : { status: 200, body: '{}' });
+    auth._httpTransport = transport;
+    auth._rlSleep = async () => {};
+
+    assert.match((await outcome(auth)).message, /^BYO_CREDENTIALS_INVALID/);
+    assert.equal(isStoredCredentialsStale(), true);
+    stored = { authMode: 'byo', cookie: 'brw=NEW', csrf: 'CSRF-2' };
+    c.advance(10 * SECOND);
+    assert.match((await outcome(auth)).message, /^BYO_CREDENTIALS_EXPIRED/, 'within 30 s the old cookie is still what is loaded (the failed init left it in place, so this is the recovery path)');
+    c.advance(STORED_REREAD_INTERVAL_MS);
+    assert.equal(await outcome(auth), null);
+    assert.match(transport.calls.at(-1).headers.Cookie, /NEW/);
+  });
+
+  it('byo: a session that expires mid-run (BYO_CREDENTIALS_EXPIRED), then a new cookie saved: recovered 30 s later', async () => {
+    process.env.AIRTABLE_AUTH_MODE = 'byo';
+    const c = clock();
+    let stored = { authMode: 'byo', cookie: 'brw=OLD', csrf: 'CSRF-1' };
+    resetStoredCredentialsForTest({ read: async () => stored, now: c.now });
+    const auth = new AirtableAuth({ now: c.now });
+    const transport = fakeTransport();
+    let oldIsGood = true;
+    transport.next = (req) => (/OLD/.test(req.headers.Cookie || '') && !oldIsGood ? { status: 401, body: '' } : { status: 200, body: '{}' });
+    auth._httpTransport = transport;
+    auth._rlSleep = async () => {};
+
+    assert.equal(await outcome(auth), null);
+    oldIsGood = false;                               // the cookie expires
+    assert.match((await outcome(auth)).message, /^BYO_CREDENTIALS_EXPIRED/);
+    assert.equal(isStoredCredentialsStale(), true);
+
+    stored = { authMode: 'byo', cookie: 'brw=NEW', csrf: 'CSRF-2' };
+    c.advance(STORED_REREAD_INTERVAL_MS + SECOND);
+    assert.equal(await outcome(auth), null);
+    assert.match(transport.calls.at(-1).headers.Cookie, /NEW/);
   });
 });
 

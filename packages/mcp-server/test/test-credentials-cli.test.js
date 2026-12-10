@@ -17,6 +17,7 @@ const TOTP = 'JBSWY3DPEHPK3PXP';
 const COOKIE = 'brw=fake-cookie-value-1234; other=also-fake-5678';
 const CSRF = 'fake-csrf-token-abcdef';
 const SECRETS = [EMAIL, PASSWORD, TOTP, COOKIE, CSRF];
+const LIMIT_LINE = 'If Airtable rejected earlier login attempts, the server will try again with these within its limit of five failed attempts per hour.';
 
 function b64(text) { return Buffer.from(text, 'utf8').toString('base64'); }
 
@@ -72,7 +73,7 @@ async function run(argv, over = {}) {
     if (value instanceof Error) throw value;
     return value;
   };
-  const budget = { calls: [] };
+  const budgetState = over.budgetState; // undefined: the function is absent
   const requests = [];
   const daemon = over.daemon ?? null; // { reply?, error?, health? }
   const deps = {
@@ -85,7 +86,7 @@ async function run(argv, over = {}) {
       if (daemon?.error) throw daemon.error;
       return typeof daemon?.reply === 'function' ? daemon.reply(options) : daemon?.reply;
     },
-    clearLoginBudget: (opts) => budget.calls.push(opts),
+    ...(budgetState === undefined ? { readLoginBudgetState: async () => null } : { readLoginBudgetState: async () => budgetState }),
     stdin: over.stdin ?? Readable.from([]),
     stdout: { write: (s) => out.push(String(s)) },
     stderr: { write: (s) => err.push(String(s)) },
@@ -102,7 +103,7 @@ async function run(argv, over = {}) {
       assert.equal(text.includes(form), false, 'a credential value (or its base64) reached the output');
     }
   }
-  return { ...result, out: out.join(''), err: err.join(''), text, store, requests, budget, prompts };
+  return { ...result, out: out.join(''), err: err.join(''), text, store, requests, prompts };
 }
 
 const jsonStdin = (value) => Readable.from([typeof value === 'string' ? value : JSON.stringify(value)]);
@@ -273,8 +274,7 @@ describe('credentials set: where it is stored', () => {
     assert.deepEqual(r.requests[0].options.body, {
       authMode: 'direct-login', email: EMAIL, password: PASSWORD, totpSecret: TOTP, persist: true, userInitiated: true,
     });
-    assert.equal(r.out, 'Saved in dpapi and delivered to the running daemon.\n');
-    assert.equal(r.budget.calls.length, 0, 'the daemon clears its own guard and budget');
+    assert.equal(r.out, `Saved in dpapi and delivered to the running daemon.\n${LIMIT_LINE}\n`);
   });
 
   it('healthy daemon, persistError -> printed, exit 1, no direct write', async () => {
@@ -290,38 +290,62 @@ describe('credentials set: where it is stored', () => {
     assert.match(r.err, /\[redacted\]/);
   });
 
-  it('older daemon (no persisted field) -> direct write, budget cleared once, restart hint', async () => {
+  it('older daemon (no persisted field) -> direct write, and it is said that the daemon already has them (no restart advice)', async () => {
     const r = await run(['set', '--stdin-json'], { ...creds(), daemon: { reply: { ok: true } } });
     assert.equal(r.exitCode, 0);
     assert.equal(r.store.calls.write.length, 1);
     assert.equal(r.requests.length, 1);
-    assert.equal(r.budget.calls.length, 1);
-    assert.deepEqual(r.budget.calls[0], { configDir: home });
-    assert.match(r.out, /Saved in dpapi\.\n/);
-    assert.match(r.out, /Restart the daemon to make it use them\./);
+    assert.match(r.out, /^Saved in dpapi and delivered to the running daemon \(an older version, which holds them in memory only and cannot save them itself\)\.\n/);
+    assert.doesNotMatch(r.text, /[Rr]estart/);
   });
 
-  it('a daemon that cannot be asked (HTTP error) -> direct write, hint, only the status is shown', async () => {
+  it('a daemon that cannot be asked (HTTP 404) -> direct write, says the daemon was not told, no restart advice, only the status is shown', async () => {
     const r = await run(['set', '--stdin-json'], { ...creds(), daemon: { error: new Error(`Daemon admin request failed (404): ${PASSWORD}`) } });
     assert.equal(r.exitCode, 0);
     assert.equal(r.store.calls.write.length, 1);
     assert.match(r.out, /HTTP 404/);
-    assert.match(r.out, /Restart the daemon/);
+    assert.match(r.out, /may still be using its earlier credentials/);
+    assert.doesNotMatch(r.text, /[Rr]estart/);
   });
 
-  it('no daemon -> direct write, budget cleared once, no hint, no request', async () => {
+  it('no daemon -> direct write, no daemon hint, no request', async () => {
     const r = await run(['set', '--stdin-json'], creds());
     assert.equal(r.exitCode, 0);
     assert.equal(r.requests.length, 0);
     assert.equal(r.store.calls.write.length, 1);
-    assert.equal(r.budget.calls.length, 1);
-    assert.equal(r.out, 'Saved in dpapi.\n');
+    assert.equal(r.out, `Saved in dpapi.\n${LIMIT_LINE}\n`);
   });
 
   it('a daemon that is running but not healthy is not asked', async () => {
     const r = await run(['set', '--stdin-json'], { ...creds(), daemon: { healthy: false } });
     assert.equal(r.requests.length, 0);
     assert.equal(r.store.calls.write.length, 1);
+  });
+
+  it('a 400 from the daemon is a failure: its message, exit 1, nothing written directly, no credential shown', async () => {
+    const detail = JSON.stringify({ ok: false, error: `email and password are required for direct-login (got ${PASSWORD})` });
+    const r = await run(['set', '--stdin-json'], { ...creds(), daemon: { error: new Error(`Daemon admin request failed (400): ${detail}`) } });
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.store.calls.write.length, 0);
+    assert.match(r.err, /email and password are required for direct-login/);
+    assert.match(r.err, /HTTP 400|400/);
+    assert.doesNotMatch(r.text, /limit of five/);
+  });
+
+  it('a 400 whose body is not JSON still fails with exit 1 and no direct write', async () => {
+    const r = await run(['set', '--stdin-json'], { ...creds(), daemon: { error: new Error('Daemon admin request failed (400): Bad Request') } });
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.store.calls.write.length, 0);
+    assert.match(r.err, /Bad Request/);
+  });
+
+  it('a successful set says the limit still applies and never suggests a reset', async () => {
+    for (const over of [creds(), { ...creds(), daemon: { reply: { ok: true, persisted: true, store: 'dpapi' } } }, { ...creds(), daemon: { reply: { ok: true } } }]) {
+      const r = await run(['set', '--stdin-json'], over);
+      assert.equal(r.exitCode, 0);
+      assert.ok(r.out.includes(LIMIT_LINE + '\n'));
+      assert.doesNotMatch(r.text, /reset|lift|cleared|start(s|ed)? over/i);
+    }
   });
 
   it('secure store unavailable: exit 1, the reason and the alternative, before any prompt', async () => {
@@ -332,16 +356,15 @@ describe('credentials set: where it is stored', () => {
     assert.match(r.err, /AIRTABLE_EMAIL \/ AIRTABLE_PASSWORD \/ AIRTABLE_TOTP_SECRET, or AIRTABLE_COOKIE/);
     assert.equal(r.prompts.length, 0);
     assert.equal(r.store.calls.write.length, 0);
-    assert.equal(r.budget.calls.length, 0);
   });
 
-  it('a failing write: exit 1, no budget clear, the alternative when the store went away', async () => {
+  it('a failing write: exit 1, the alternative when the store went away', async () => {
     const store = fakeStore({ writeError: storeError('SECURE_STORE_UNAVAILABLE', 'no D-Bus session') });
     const r = await run(['set', '--stdin-json'], { ...creds(), store });
     assert.equal(r.exitCode, 1);
     assert.match(r.err, /SECURE_STORE_UNAVAILABLE: no D-Bus session/);
     assert.match(r.err, /AIRTABLE_COOKIE/);
-    assert.equal(r.budget.calls.length, 0);
+    assert.doesNotMatch(r.text, /limit of five/);
   });
 
   it('a write error that quotes a credential is scrubbed', async () => {
@@ -502,11 +525,36 @@ describe('credentials status', () => {
     assert.equal(JSON.parse(r.out).saved.state, 'unreadable');
   });
 
-  it('is read-only: no write, no delete, no request, no budget change', async () => {
+  it('login attempts line: failures in the last hour', async () => {
+    const r = await run(['status'], { budgetState: { recentFailures: 2, exhaustedUntil: null, notBefore: null } });
+    assert.match(r.out, /^login attempts: 2 failed in the last hour$/m);
+  });
+
+  it('login attempts line: names the time before which none will be made (the later one)', async () => {
+    const at = Date.UTC(2030, 0, 2, 3, 4, 5);
+    let r = await run(['status'], { budgetState: { recentFailures: 5, exhaustedUntil: at, notBefore: null } });
+    assert.match(r.out, /^login attempts: 5 failed in the last hour; none will be made before 2030-01-02T03:04:05\.000Z$/m);
+    r = await run(['status'], { budgetState: { recentFailures: 1, exhaustedUntil: at - 1000, notBefore: at } });
+    assert.match(r.out, /none will be made before 2030-01-02T03:04:05\.000Z/);
+  });
+
+  it('login attempts line is left out when the budget state is not available; --json has null', async () => {
+    let r = await run(['status']);
+    assert.doesNotMatch(r.out, /login attempts/);
+    r = await run(['status', '--json']);
+    assert.equal(JSON.parse(r.out).loginAttempts, null);
+  });
+
+  it('--json carries the same login-attempt facts', async () => {
+    const state = { recentFailures: 3, exhaustedUntil: 1893553445000, notBefore: null };
+    const r = await run(['status', '--json'], { budgetState: state });
+    assert.deepEqual(JSON.parse(r.out).loginAttempts, state);
+  });
+
+  it('is read-only: no write, no delete, no request', async () => {
     const r = await run(['status'], { daemon: { health: { ok: true } } });
     assert.equal(r.store.calls.write.length + r.store.calls.delete, 0);
     assert.equal(r.requests.length, 0);
-    assert.equal(r.budget.calls.length, 0);
   });
 
   it('an unknown option: exit 2', async () => {
@@ -520,7 +568,6 @@ describe('credentials clear', () => {
     const r = await run(['clear'], { store: fakeStore({ deleted: true }) });
     assert.equal(r.exitCode, 0);
     assert.equal(r.out, 'Removed the saved credentials from dpapi.\n');
-    assert.equal(r.budget.calls.length, 0, 'removing credentials is not a reason to allow more attempts');
   });
 
   it('without a saved copy: says so, exit 0', async () => {
@@ -577,7 +624,7 @@ describe('credentials clear', () => {
 describe('logout helper (removeSavedCredentials)', () => {
   function logoutDeps(store) {
     const out = [];
-    return { out, deps: { secureStore: store, stdout: { write: (s) => out.push(s) }, home, clearLoginBudget: () => assert.fail('logout must not clear the budget') } };
+    return { out, deps: { secureStore: store, stdout: { write: (s) => out.push(s) }, home } };
   }
 
   it('prints what it removed', async () => {
@@ -746,7 +793,6 @@ describe('readFromTty (hidden input)', () => {
     const running = runCredentialsCommand(['set'], {
       secureStore: store,
       getDaemonStatus: async () => ({ healthy: false }),
-      clearLoginBudget: () => {},
       stdin: tty.input,
       stdout: { write: (s) => { out.push(s); tty.output.write(s); } },
       stderr: { write: (s) => out.push(s) },
