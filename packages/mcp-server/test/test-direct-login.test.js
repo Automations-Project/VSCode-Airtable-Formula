@@ -638,7 +638,7 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
     assert.equal(out.csrfToken, airtable.tokens.home);
   });
 
-  it('negative control: if Airtable DID rotate csrfSecret at password auth, the reused /login token is rejected and surfaces as DIRECT_LOGIN_2FA_REJECTED', async () => {
+  it('negative control: if Airtable DID rotate csrfSecret at password auth, the reused /login token is rejected and the 403 now surfaces as DIRECT_LOGIN_CHALLENGED (a 403 on the 2FA POST is classified as a challenge)', async () => {
     const airtable = makeCsrfAwareAirtable({ rotateSecretAtPasswordAuth: true });
 
     // Sanity: the failure below must be caused by token staleness, not a broken
@@ -653,8 +653,12 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
         impitFactory: () => airtable,
         otpFactory: () => '654321',
       }),
-      /DIRECT_LOGIN_2FA_REJECTED.*403/,
-      'a rotating server would produce exactly the misleading error the Seer finding described',
+      // Changed with the login-failure classification (task F): a 403 answering the 2FA POST
+      // is Airtable's protection speaking, so it is DIRECT_LOGIN_CHALLENGED, not
+      // DIRECT_LOGIN_2FA_REJECTED. The control still proves what it is for: a server that
+      // rotated the secret would fail the 2FA step with the reused token.
+      /DIRECT_LOGIN_CHALLENGED.*\(status 403\)/,
+      'a rotating server would fail the 2FA step with the reused token',
     );
   });
 });

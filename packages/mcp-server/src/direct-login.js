@@ -36,9 +36,69 @@ import { getHomeDir } from './paths.js';
 import { scrapeCsrf, PAGE_HEADERS, isBotChallenge, DAEMON_DELIVERY_HINT } from './byo-credentials.js';
 import { scrapeSessionUserId } from './session-user.js';
 import { getInjectedCredentials, waitForPushGrace } from './daemon/cred-store.js';
-import { getProxyDispatcher } from './proxy.js';
+import { getProxyDispatcher, describeFetchError } from './proxy.js';
 
 const BASE = 'https://airtable.com';
+
+/**
+ * Every failure of the login flow after the credentials were resolved is thrown
+ * through this, so the caller can tell WHAT happened without parsing text:
+ *   'rejected'   Airtable answered and said no to these credentials
+ *   'challenged' Airtable's bot protection answered instead of the application
+ *   'transient'  no usable answer (network, rate limit, 5xx, changed page)
+ *   'blocked'    the account cannot log in this way until the credentials or the
+ *                mode change (SSO, 2FA without a TOTP secret); the password was sent
+ *   'config'     nothing was sent and a retry cannot help (impit / otpauth missing)
+ * A flow that finished without a usable signed-in session (no session cookie, no
+ * signed-in user) is 'rejected', like a wrong password: Airtable did not accept the login.
+ * login-guard.js turns the kind into how soon the next password POST may go out.
+ * `message` is the full text and starts with `code`.
+ */
+function loginError(kind, code, message) {
+  const err = new Error(message);
+  err.code = code;
+  err.loginFailureKind = kind;
+  return err;
+}
+
+const CHALLENGED_MESSAGE = (status) =>
+  `DIRECT_LOGIN_CHALLENGED: Airtable's bot protection answered the login request (status ${status}) instead of the application. ` +
+  'Retry later, set AIRTABLE_HTTP_CLIENT=impit (Chrome TLS impersonation), or use AIRTABLE_AUTH_MODE=browser.';
+
+/**
+ * Is this answer to the password POST or the 2FA POST Airtable's bot protection
+ * speaking instead of the application? Stricter than isBotChallenge(), which was
+ * written for GET /login (a missing csrf token plus ANY marker). `_pxAppId` is the
+ * id of the protection script and sits on ordinary pages wherever the script is
+ * loaded, so alone it proves nothing here: a wrong password page may carry it.
+ * A challenge is a 403, or a page that says so (`px-captcha`, "Verify it's you").
+ */
+const LOGIN_CHALLENGE_BODY = /px-captcha|Verify it.s you/i;
+function isLoginChallenge(status, body) {
+  return status === 403 || (typeof body === 'string' && LOGIN_CHALLENGE_BODY.test(body));
+}
+
+/**
+ * Classify a POST that was NOT a redirect (or the 2FA POST), before the generic
+ * "rejected" verdict: a 429, a 5xx and a bot-challenge answer say nothing about
+ * the credentials. Returns an Error to throw, or null when the reply is an
+ * ordinary answer. The body is read only here, i.e. only for a non-redirect.
+ */
+async function classifyPostFailure(res) {
+  const status = res.status;
+  if (status === 429) {
+    return loginError('transient', 'DIRECT_LOGIN_RATE_LIMITED', 'DIRECT_LOGIN_RATE_LIMITED: Airtable rate-limited the login request (status 429).');
+  }
+  if (status >= 500 && status <= 599) {
+    return loginError('transient', 'DIRECT_LOGIN_UPSTREAM_ERROR', `DIRECT_LOGIN_UPSTREAM_ERROR: Airtable answered the login request with a server error (status ${status}).`);
+  }
+  let body = '';
+  if (status !== 403) {
+    try { body = await res.text(); } catch { /* an unreadable body is not a challenge */ }
+  }
+  if (isLoginChallenge(status, body)) return loginError('challenged', 'DIRECT_LOGIN_CHALLENGED', CHALLENGED_MESSAGE(status));
+  return null;
+}
 
 // ── Lazy optional-dependency loaders ────────────────────────────────
 
@@ -51,7 +111,7 @@ async function loadImpit() {
     if (!_ImpitClass) throw new Error('the `impit` module did not export `Impit`');
     return _ImpitClass;
   } catch (err) {
-    throw new Error(
+    throw loginError('config', 'DIRECT_LOGIN_IMPIT_MISSING',
       'DIRECT_LOGIN_IMPIT_MISSING: AIRTABLE_AUTH_MODE=direct-login requires the optional `impit` ' +
       'package (Chrome TLS impersonation). Install it (`npm i impit`) or use AIRTABLE_AUTH_MODE=browser.\n' +
       `Original error: ${err.message}`
@@ -68,7 +128,7 @@ async function loadOtpAuth() {
     if (!_OTPAuth?.TOTP) throw new Error('the `otpauth` module did not export TOTP/Secret');
     return _OTPAuth;
   } catch (err) {
-    throw new Error(
+    throw loginError('config', 'DIRECT_LOGIN_OTPAUTH_MISSING',
       'DIRECT_LOGIN_OTPAUTH_MISSING: this account requires 2FA but the optional `otpauth` package ' +
       'is not installed. Install it (`npm i otpauth`) or use AIRTABLE_AUTH_MODE=browser.\n' +
       `Original error: ${err.message}`
@@ -252,9 +312,25 @@ async function request(client, method, urlPath, { jar, form } = {}) {
     headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
     options.body = new URLSearchParams(form).toString();
   }
-  const res = await client.fetch(url, options);
+  let res;
+  try {
+    res = await client.fetch(url, options);
+  } catch (err) {
+    // describeFetchError unwraps undici's bare "fetch failed" to the real cause
+    // (DNS, refused, TLS certificate ...) and adds the proxy / CA advice.
+    throw loginError('transient', 'DIRECT_LOGIN_NETWORK', `DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (${describeFetchError(err)}).`);
+  }
   updateJar(jar, res);
   return res;
+}
+
+/** res.text() that reports a body that dies mid-read as the network failure it is. */
+async function readBody(res) {
+  try {
+    return await res.text();
+  } catch (err) {
+    throw loginError('transient', 'DIRECT_LOGIN_NETWORK', `DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (${describeFetchError(err)}).`);
+  }
 }
 
 // ── Credential resolution ───────────────────────────────────────────
@@ -337,21 +413,24 @@ function indicatesSso(body) {
  * @param {string}   [opts.totpSecret]   base32 TOTP secret (2FA accounts)
  * @param {Function} [opts.impitFactory] test seam — () => ({ fetch(url,opts) })
  * @param {Function} [opts.otpFactory]   test seam — (secret) => code
+ * @param {{email,password,totpSecret}} [opts.credentials] already-resolved credentials. The caller
+ *   that rate-limits logins (auth.js) resolves them itself to key its failure memory on exactly
+ *   what is about to be sent, and hands them in so nothing is resolved a second time.
  * @returns {Promise<{ cookieHeader: string, csrfToken: string|null, userId: string|null }>}
  */
-export async function directLogin({ email, password, totpSecret, impitFactory, otpFactory } = {}) {
-  const creds = await resolveCredentialsWithGrace({ email, password, totpSecret });
+export async function directLogin({ email, password, totpSecret, impitFactory, otpFactory, credentials } = {}) {
+  const creds = credentials ?? await resolveCredentialsWithGrace({ email, password, totpSecret });
   const client = await makeHttpClient(impitFactory);
   const jar = new Map();
 
   // 1. GET /login — scrape the csrfToken, collect the initial cookies (brw, …).
   const loginPage = await request(client, 'GET', '/login', { jar });
-  const loginHtml = await loginPage.text();
+  const loginHtml = await readBody(loginPage);
   let csrf = scrapeCsrf(loginHtml);
   if (!csrf) {
-    throw new Error(isBotChallenge(loginHtml)
-      ? `DIRECT_LOGIN_NO_CSRF: Airtable's bot protection (PerimeterX) answered GET /login with a "Verify it’s you" challenge page (status ${loginPage.status}) instead of the sign-in page. Retry with AIRTABLE_HTTP_CLIENT=impit (Chrome TLS impersonation), or use AIRTABLE_AUTH_MODE=browser.`
-      : `DIRECT_LOGIN_NO_CSRF: could not scrape a csrfToken from GET /login (status ${loginPage.status}) — Airtable may have changed the login page.`);
+    throw isBotChallenge(loginHtml)
+      ? loginError('challenged', 'DIRECT_LOGIN_NO_CSRF', `DIRECT_LOGIN_NO_CSRF: Airtable's bot protection (PerimeterX) answered GET /login with a "Verify it’s you" challenge page (status ${loginPage.status}) instead of the sign-in page. Retry with AIRTABLE_HTTP_CLIENT=impit (Chrome TLS impersonation), or use AIRTABLE_AUTH_MODE=browser.`)
+      : loginError('transient', 'DIRECT_LOGIN_NO_CSRF', `DIRECT_LOGIN_NO_CSRF: could not scrape a csrfToken from GET /login (status ${loginPage.status}) — Airtable may have changed the login page.`);
   }
 
   // 2. getLoginTypeForEmail — bail early on SSO/enterprise accounts.
@@ -366,8 +445,8 @@ export async function directLogin({ email, password, totpSecret, impitFactory, o
       didConsentToDataEnrichment: false,
     },
   });
-  if (indicatesSso(await typeRes.text())) {
-    throw new Error('DIRECT_LOGIN_SSO_UNSUPPORTED: this account uses SSO — use AIRTABLE_AUTH_MODE=browser');
+  if (indicatesSso(await readBody(typeRes))) {
+    throw loginError('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED', 'DIRECT_LOGIN_SSO_UNSUPPORTED: this account uses SSO — use AIRTABLE_AUTH_MODE=browser');
   }
 
   // 3. POST /auth/login/ — expect a 302 (to /2fa/… on a 2FA account, else /).
@@ -378,17 +457,22 @@ export async function directLogin({ email, password, totpSecret, impitFactory, o
   const isRedirect = loginRes.status === 302 || loginRes.status === 303;
   const loginLocation = getHeader(loginRes, 'location') || '';
   const twoFaMatch = loginLocation.match(/\/2fa\/([^/?#]+)/);
-  // A non-redirect, or a redirect that bounces back to /login (without a 2FA
-  // segment), means the email/password was rejected.
+  // A 429, a 5xx and a bot-challenge answer say nothing about the password.
+  if (!isRedirect) {
+    const notAnAnswer = await classifyPostFailure(loginRes);
+    if (notAnAnswer) throw notAnAnswer;
+  }
+  // Any other non-redirect, or a redirect that bounces back to /login (without a
+  // 2FA segment), means the email/password was rejected.
   if (!isRedirect || (/\/login/.test(loginLocation) && !twoFaMatch)) {
-    throw new Error(`DIRECT_LOGIN_BAD_CREDENTIALS: email/password rejected (status ${loginRes.status})`);
+    throw loginError('rejected', 'DIRECT_LOGIN_BAD_CREDENTIALS', `DIRECT_LOGIN_BAD_CREDENTIALS: email/password rejected (status ${loginRes.status})`);
   }
 
   // 4. 2FA, when challenged.
   if (twoFaMatch) {
     const twoFactorStrategyId = twoFaMatch[1];
     if (!creds.totpSecret) {
-      throw new Error('DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET (base32) for this account');
+      throw loginError('blocked', 'DIRECT_LOGIN_2FA_REQUIRED', 'DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET (base32) for this account');
     }
     const code = await generateTotp(creds.totpSecret, otpFactory);
     const verifyRes = await request(client, 'POST', '/auth/verify2faCode', {
@@ -396,7 +480,9 @@ export async function directLogin({ email, password, totpSecret, impitFactory, o
       form: { _csrf: csrf, twoFactorStrategyId, code },
     });
     if (verifyRes.status !== 302 && verifyRes.status !== 303) {
-      throw new Error(`DIRECT_LOGIN_2FA_REJECTED: TOTP code rejected — check AIRTABLE_TOTP_SECRET/clock (status ${verifyRes.status})`);
+      const notAnAnswer = await classifyPostFailure(verifyRes);
+      if (notAnAnswer) throw notAnAnswer;
+      throw loginError('rejected', 'DIRECT_LOGIN_2FA_REJECTED', `DIRECT_LOGIN_2FA_REJECTED: TOTP code rejected — check AIRTABLE_TOTP_SECRET/clock (status ${verifyRes.status})`);
     }
   }
 
@@ -405,7 +491,7 @@ export async function directLogin({ email, password, totpSecret, impitFactory, o
   //    accepted by Airtable while the sign-in never completed (that is the state
   //    issue #21's reporter hit), so cookie presence alone is not a verdict.
   if (!jar.has('__Host-airtable-session')) {
-    throw new Error('DIRECT_LOGIN_NO_SESSION: login flow completed without a session cookie');
+    throw loginError('rejected', 'DIRECT_LOGIN_NO_SESSION', 'DIRECT_LOGIN_NO_SESSION: login flow completed without a session cookie');
   }
 
   // Refresh the csrfToken from an authed GET / so the returned credential matches
@@ -432,14 +518,14 @@ export async function directLogin({ email, password, totpSecret, impitFactory, o
   let userId;
   try {
     const res = await request(client, 'GET', '/', { jar });
-    const html = await res.text();
+    const html = await readBody(res);
     const fresh = scrapeCsrf(html);
     if (fresh) csrf = fresh;
     if (res.status >= 200 && res.status < 300) userId = scrapeSessionUserId(html);
   } catch { /* keep the existing csrf; a failed read is not a login verdict */ }
 
   if (userId === null) {
-    throw new Error(
+    throw loginError('rejected', 'DIRECT_LOGIN_UNVERIFIED',
       'DIRECT_LOGIN_UNVERIFIED: the login flow finished but airtable.com served no signed-in user — '
       + 'a session cookie alone does not prove a completed login (an SSO/2FA step may be incomplete). '
       + 'Check AIRTABLE_EMAIL / AIRTABLE_PASSWORD / AIRTABLE_TOTP_SECRET, or use AIRTABLE_AUTH_MODE=browser.'

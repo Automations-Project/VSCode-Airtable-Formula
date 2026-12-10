@@ -213,6 +213,11 @@ function buildStatus(state, origin, deps) {
       // reason a bare 403 hides (permission vs CSRF vs rate vs forbidden action).
       lastTrip: safe(() => auth?.getLastTrip?.() ?? null, null),
       busy: safe(() => auth?.getBusyState?.() ?? null, null),
+      // Login guard (direct-login only): how the last logins went and when the next may
+      // be tried. Carries no key and no secret. null in the other modes.
+      login: safe(() => auth?.getLoginGuardState?.() ?? null, null),
+      // When a latched breaker will let one probe call through (ISO), else null.
+      breakerRetryAt: safe(() => auth?.getBreakerRetryAt?.() ?? null, null),
     },
     configDir,
   };
