@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,28 +9,32 @@ import { startDaemonServer } from './server.js';
 import { acquire, getLockfilePath, isStale, read, release, replace } from './lockfile.js';
 import { ensureToken, getTokenPath, readToken } from './token.js';
 import { readTunnelSettings, writeTunnelSettings, getTunnelProvider } from './tunnel-providers/index.js';
-import { clearStopSentinel } from './stop-sentinel.js';
+import { clearStopSentinel, writeStopSentinel } from './stop-sentinel.js';
+import { resolveServerVersion } from '../server-version.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
 
-function resolveServerVersion() {
-  try {
-    const versionFile = join(__dirname, '..', 'version.json');
-    const raw = readFileSync(versionFile, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (typeof parsed.mcpServer === 'string') return parsed.mcpServer;
-  } catch { /* fall through */ }
-  try {
-    return require('../../package.json').version;
-  } catch { /* unknown */ }
-  return 'unknown';
-}
-
-function resolveCliEntry() {
-  const mjsPath = fileURLToPath(new URL('../index.mjs', import.meta.url));
-  if (existsSync(mjsPath)) return mjsPath;
-  return fileURLToPath(new URL('../index.js', import.meta.url));
+/**
+ * The file `daemon start` is run from.
+ *
+ * Bundled (the shipped extension): esbuild inlines every module into ONE file,
+ * so `import.meta.url` is `dist/mcp/index.mjs` for this module too and the
+ * entry is that file itself. Source / npm: this module is `src/daemon/launcher.js`
+ * and the entry is `src/index.js`. It used to return `../index.js` unchecked, which
+ * in the bundle is a file that does not exist: the child died with
+ * MODULE_NOT_FOUND and the parent waited out its whole start timeout.
+ */
+export function resolveCliEntry(selfUrl = import.meta.url, exists = existsSync) {
+  const candidates = [
+    fileURLToPath(new URL('./index.mjs', selfUrl)),
+    fileURLToPath(new URL('../index.js', selfUrl)),
+  ];
+  for (const candidate of candidates) {
+    if (exists(candidate)) return candidate;
+  }
+  const err = new Error(`Cannot find the daemon entry point. Tried: ${candidates.join(', ')}`);
+  err.code = 'DAEMON_ENTRY_NOT_FOUND';
+  throw err;
 }
 
 async function probeHealth(record, options = {}) {
@@ -114,11 +117,48 @@ function isAddressInUseError(error) {
   return error.code === 'EADDRINUSE';
 }
 
+// A lockfile younger than this that does not parse is still being written.
+const LOCK_WRITE_GRACE_MS = 5_000;
+
+function classifyUnreadableLock(lockPath) {
+  try {
+    return Date.now() - statSync(lockPath).mtimeMs < LOCK_WRITE_GRACE_MS ? 'writing' : 'leftover';
+  } catch {
+    return 'gone';
+  }
+}
+
 export async function getDaemonStatus(options = {}) {
   const configDir = options.configDir ?? getHomeDir();
   const lockPath = getLockfilePath(configDir);
   const tokenPath = getTokenPath(configDir);
-  const record = read({ lockPath });
+  let record;
+  try {
+    record = read({ lockPath });
+  } catch {
+    // The file exists but is not a lock record. acquire() creates it exclusively
+    // and writes it afterwards, so a poller can land between the two and read
+    // zero bytes. That used to throw out of here and strand the caller in
+    // process for life; a lock that young is "being written", not broken.
+    const state = classifyUnreadableLock(lockPath);
+    if (state === 'writing') {
+      return {
+        running: true, healthy: false, stale: false, healed: false,
+        configDir, lockPath, tokenPath, record: null, health: null,
+      };
+    }
+    if (state === 'leftover') {
+      // A writer that crashed mid-write: nobody will ever finish this file.
+      if (options.reclaimStale) {
+        try { rmSync(lockPath, { force: true }); } catch { /* best-effort */ }
+      }
+      return {
+        running: false, healthy: false, stale: true, healed: false,
+        configDir, lockPath, tokenPath, record: null, health: null,
+      };
+    }
+    record = null; // 'gone': removed between the exists check and our read
+  }
 
   if (!record) {
     return {
@@ -177,7 +217,9 @@ export async function getDaemonStatus(options = {}) {
     }
   }
 
-  const healthy = Boolean(health?.ok && health.uuid === record.uuid);
+  // A closing daemon still holds the lock and answers (and identity proofs keep
+  // working from `record`/`health`), but it refuses new work: running, not healthy.
+  const healthy = Boolean(health?.ok && health.uuid === record.uuid && health.closing !== true);
   const stale = !healthy && isStale(record, { echoedUuid: health?.uuid ?? null });
 
   if (stale && options.reclaimStale) {
@@ -208,10 +250,38 @@ export async function getDaemonStatus(options = {}) {
   };
 }
 
+/**
+ * Tail of the spawn log, for error messages. The log is append-only and shared
+ * by every spawn, so with a `marker` (the header line this spawn wrote) only the
+ * text AFTER its last occurrence is considered: that is what THIS child wrote.
+ * Returns null when the log cannot be read (no clause at all), '' when this
+ * spawn wrote nothing, and without a marker (an injected spawner) the tail of
+ * the whole file as before. If the marker is gone (another spawner truncated the
+ * file) the whole file is the best attribution left. Bounded because the log is
+ * the daemon's whole stderr, not just its startup.
+ */
+function readLogTail(logPath, marker) {
+  if (!logPath) return null;
+  try {
+    let text = readFileSync(logPath, 'utf8');
+    if (marker) {
+      const at = text.lastIndexOf(marker);
+      if (at >= 0) text = text.slice(at + marker.length);
+    }
+    const lines = text.trim().split(/\r?\n/).slice(-20).join('\n');
+    return lines.length > 2000 ? lines.slice(-2000) : lines;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureDaemon(options = {}) {
   const configDir = options.configDir ?? getHomeDir();
   const deadline = Date.now() + (options.startTimeoutMs ?? 15_000);
   let launched = false;
+  // Optional: injected spawners (tests, manage.js) return nothing.
+  let spawned = null;
+  let childExit = null;
 
   while (Date.now() < deadline) {
     const status = await getDaemonStatus({
@@ -224,15 +294,40 @@ export async function ensureDaemon(options = {}) {
       return toConnectionInfo(status.record, status.health);
     }
 
+    let justLaunched = false;
     if (!status.running && !launched) {
-      await (options.spawnDaemon ?? spawnDetachedDaemon)({ configDir, host: options.host, port: options.port });
+      justLaunched = true;
+      spawned = await (options.spawnDaemon ?? spawnDetachedDaemon)({ configDir, host: options.host, port: options.port });
       launched = true;
+      if (spawned?.exited) {
+        spawned.exited.then((result) => { childExit = result; }, () => { childExit = { code: null, signal: null }; });
+      }
+    }
+
+    // Fail fast: the child is gone and nothing holds the lock, so waiting out the
+    // deadline can only end in a timeout that hides the cause. A child that exits
+    // while a daemon IS running bowed out to it (it found one) and is not a failure.
+    // `status` predates the spawn on the launching pass, so it cannot judge that.
+    if (childExit && !justLaunched && !status.running) {
+      const tail = readLogTail(spawned?.logPath, spawned?.logMarker);
+      const exit = childExit.code != null ? `exit code ${childExit.code}` : `no exit code${childExit.error ? ` (${childExit.error})` : ''}`;
+      const err = new Error(
+        `Daemon failed to start in ${configDir} (${exit}${childExit.signal ? `, signal ${childExit.signal}` : ''}).` +
+        (tail ? ` Last output: ${tail}` : (tail === '' && spawned?.logMarker ? ' Last output: (none)' : '')),
+      );
+      err.code = 'DAEMON_SPAWN_FAILED';
+      throw err;
     }
 
     await delay(options.pollIntervalMs ?? 200);
   }
 
-  throw new Error(`Timed out waiting for daemon startup in ${configDir}.`);
+  const tail = readLogTail(spawned?.logPath, spawned?.logMarker);
+  const err = new Error(
+    `Timed out waiting for daemon startup in ${configDir}.` + (tail ? ` Last daemon output: ${tail}` : ''),
+  );
+  err.code = 'DAEMON_START_TIMEOUT';
+  throw err;
 }
 
 export async function startDaemon(options = {}) {
@@ -610,6 +705,34 @@ export async function stopDaemon(options = {}) {
   return { stopped: signalled, forced: true, pid };
 }
 
+/**
+ * A Stop the user asked for: sentinel first, then the stop.
+ *
+ * The daemon releases its lock and closes its listener on the way out. A
+ * sentinel written AFTER that leaves a window with no lock and no sentinel, in
+ * which an attached client whose request was just refused starts a replacement
+ * daemon, and that daemon's startDaemon() then deletes the sentinel arriving a
+ * moment later: "Daemon stopped" while a new one runs. Readers ignore the
+ * sentinel while a healthy daemon exists, so writing it early costs nothing.
+ * If the stop fails (throws, or is refused because a live process could not be
+ * shown to be our daemon) the sentinel is removed again: nothing was stopped,
+ * so nothing may be held stopped.
+ */
+export async function stopDaemonDeliberately(options = {}, deps = {}) {
+  const { by = 'cli', reason = null, ...stopOptions } = options;
+  const configDir = stopOptions.configDir ?? getHomeDir();
+  const stop = deps.stopDaemon ?? stopDaemon;
+  writeStopSentinel({ configDir, by, reason });
+  try {
+    const result = await stop({ ...stopOptions, configDir });
+    if (result?.reason) clearStopSentinel({ configDir });
+    return result;
+  } catch (error) {
+    clearStopSentinel({ configDir });
+    throw error;
+  }
+}
+
 export async function restartDaemon(options = {}) {
   let stopped = false;
   try {
@@ -657,18 +780,67 @@ export function buildDetachedDaemonEnv(configDir, baseEnv = process.env) {
   return env;
 }
 
+const SPAWN_LOG_MAX_BYTES = 256 * 1024;
+
 export async function spawnDetachedDaemon(options) {
   const configDir = options.configDir ?? getHomeDir();
-  const cliEntry = resolveCliEntry();
+  const cliEntry = options.cliEntry ?? resolveCliEntry();
   const args = [cliEntry, 'daemon', 'start'];
   if (typeof options.port === 'number') {
     args.push('--port', String(options.port));
   }
 
-  const child = spawn(process.execPath, args, {
-    detached: true,
-    stdio: 'ignore',
-    env: buildDetachedDaemonEnv(configDir),
+  // With stdio 'ignore' a child that dies at startup (missing module, bad
+  // import, port error) leaves no trace and the parent can only report a
+  // timeout. Its stderr goes to a file the parent can quote.
+  // ponytail: appended across spawns and truncated only once it passes 256 KiB,
+  // so it still grows with one daemon's stderr for that daemon's whole
+  // lifetime; upgrade path is the daemon rotating its own log. Append, not
+  // truncate: concurrent spawners (several clients starting at once) used to each
+  // truncate it while their children wrote through separate non-append handles,
+  // so the loser's "Unable to start daemon" overwrote the winner's lines and a
+  // later failure quoted the wrong process. The header says whose lines follow.
+  const logPath = join(configDir, 'daemon-spawn.log');
+  let logFd = null;
+  let logMarker = null;
+  try {
+    mkdirSync(configDir, { recursive: true });
+    try {
+      // Truncate by writing, then ALWAYS open for append. Opening an oversized log
+      // with 'w' hands THIS child a non-append handle: a later spawner's appended
+      // bytes would be overwritten by the child's own file offset.
+      if (statSync(logPath).size > SPAWN_LOG_MAX_BYTES) writeFileSync(logPath, '');
+    } catch { /* no log yet */ }
+    // 0o600: the log can hold the Airtable `usr…` account id (default mode is world-readable on POSIX).
+    logFd = openSync(logPath, 'a', 0o600);
+    logMarker = `--- daemon spawn requested by pid ${process.pid} at ${new Date().toISOString()} ---`;
+    writeSync(logFd, `${logMarker}\n`);
+  } catch {
+    // Logging must never block a start.
+    if (logFd !== null) { try { closeSync(logFd); } catch { /* best-effort */ } }
+    logFd = null;
+    logMarker = null;
+  }
+
+  let child;
+  try {
+    child = spawn(process.execPath, args, {
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', logFd ?? 'ignore'],
+      env: buildDetachedDaemonEnv(configDir),
+    });
+  } finally {
+    // The child holds its own copy; keeping ours open would leak the handle.
+    if (logFd !== null) {
+      try { closeSync(logFd); } catch { /* best-effort */ }
+    }
+  }
+
+  const exited = new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+    child.once('error', (err) => resolve({ code: null, signal: null, error: err.message }));
   });
   child.unref();
+  return { pid: child.pid, logPath: logFd !== null ? logPath : null, logMarker, exited };
 }

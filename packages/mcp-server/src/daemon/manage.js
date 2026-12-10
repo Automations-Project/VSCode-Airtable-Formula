@@ -284,7 +284,7 @@ async function doStart(state, deps) {
     return {
       action: 'start', ok: true, started: false, noop: true,
       daemon: { pid: record.pid, port: record.port, version: record.version, startedAt: record.startedAt },
-      note: 'A healthy daemon is already running; attached to it rather than starting a second one.',
+      note: 'A healthy daemon is already running. This MCP server process is serving in-process and is not a proxy to it; tool calls that need credentials held by the daemon are forwarded to it automatically. Restart this MCP server to attach to the daemon fully.',
     };
   }
 
@@ -329,8 +329,18 @@ async function doStop(state, params, deps) {
     // Another process holds the daemon: use its own shutdown route, which is the
     // same respond-then-exit shape (server.js POST /daemon/shutdown).
     const request = deps.request ?? adminRequest;
-    await request(record, '/daemon/shutdown', { method: 'POST' });
+    // Sentinel FIRST. The daemon releases its lock and closes its listener while
+    // shutting down; written afterwards, the sentinel lands in a window where an
+    // attached client's refused request sees no lock and no sentinel, starts a
+    // replacement, and that replacement's startDaemon() deletes the sentinel.
     writeStopSentinel({ configDir, pid: record.pid, uuid: record.uuid, by: 'manage_daemon', reason: params.reason ?? null });
+    try {
+      await request(record, '/daemon/shutdown', { method: 'POST' });
+    } catch (error) {
+      // The daemon was not asked to stop (or refused), so nothing is stopped.
+      clearStopSentinel({ configDir });
+      throw error;
+    }
     return { action: 'stop', ok: true, stopped: true, via: '/daemon/shutdown', pid: record.pid };
   }
 

@@ -21,7 +21,7 @@ import { withToolDispatchContext } from '../page-scheduler.js';
 import { ensureToken, rotateToken, getTokenPath, onTokenRotate } from './token.js';
 import { discardDaemonExit, takeDaemonExit, withDaemonExitOwner } from './exit-intent.js';
 import { clearStopSentinel, writeStopSentinel } from './stop-sentinel.js';
-import { setInjectedCredentials } from './cred-store.js';
+import { setInjectedCredentials, armPushGrace } from './cred-store.js';
 import { getTunnelProvider, writeTunnelSettings } from './tunnel-providers/index.js';
 import {
   runCloudflaredLogin,
@@ -34,22 +34,7 @@ import { getTunnelBinaryPath } from './install-tunnel.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
-
-function resolveServerVersion() {
-  try {
-    const versionFile = path.join(__dirname, '..', 'version.json');
-    const raw = readFileSync(versionFile, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (typeof parsed.mcpServer === 'string') return parsed.mcpServer;
-  } catch { /* fall through */ }
-  try {
-    return require('../../package.json').version;
-  } catch { /* unknown */ }
-  return 'unknown';
-}
+import { resolveServerVersion } from '../server-version.js';
 
 const FETCH_BLOCKED_PORTS = new Set([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
@@ -223,9 +208,28 @@ body{min-height:100vh;display:flex;flex-direction:column;align-items:center;just
 </html>`;
 }
 
+// How long stop() lets in-flight requests finish before dropping their sockets.
+const IN_FLIGHT_GRACE_MS = 2_000;
+
+/** Resolves once no connection is open, or after `ms`, whichever is first. */
+async function waitForConnectionsToDrain(httpServer, ms) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const open = await new Promise((resolve) => {
+      httpServer.getConnections((error, count) => resolve(error ? 0 : count));
+    });
+    if (open === 0 || Date.now() >= deadline) return;
+    await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))));
+  }
+}
+
 export async function startDaemonServer(options = {}) {
+  const inFlightGraceMs = options.stopGraceMs ?? IN_FLIGHT_GRACE_MS;
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 0;
+  // The editor pushes credentials ~1 s after it sees our lockfile; a tool call
+  // that arrives sooner waits for that push instead of failing (cred-store.js).
+  armPushGrace(options.credPushGraceMs ?? 10_000);
   const version = options.version ?? resolveServerVersion();
   const tokenPath = getTokenPath(options.configDir);
   const initialToken = options.bearerToken
@@ -264,6 +268,10 @@ export async function startDaemonServer(options = {}) {
   let clientInitPromise = null;
 
   const getClient = async () => {
+    // Unreachable from /mcp while closed (the route answers 503 first); this is
+    // the backstop, because building a client here in a stopping process can
+    // launch Chromium on the profile the replacement daemon is about to need.
+    if (closed) throw new Error('the daemon is shutting down');
     if (!auth) { auth = new AirtableAuth(); }
     if (!client) { client = new AirtableClient(auth); }
     if (!clientInitPromise) {
@@ -395,6 +403,10 @@ export async function startDaemonServer(options = {}) {
 
   const getHealth = () => ({
     ok: true,
+    // true once stop() has begun: the daemon still answers (and still proves its
+    // identity, which a force-kill needs) but refuses new /mcp calls. Clients read
+    // it so they do not mistake a dying daemon for one worth reconnecting to.
+    closing: closed,
     pid: process.pid,
     uuid: options.uuid ?? null,
     version,
@@ -718,7 +730,9 @@ export async function startDaemonServer(options = {}) {
       if (intent.action === 'stop') {
         // Written HERE, not in the handler: only a stop that actually reached
         // the exit is a stop, and the extension's implicit ensureDaemon() reads
-        // this file to know it must not respawn.
+        // this file to know it must not respawn. Written BEFORE stop(): stop()
+        // releases the lock and closes the listener, and a sentinel that lands
+        // after that leaves a window in which an attached client restarts us.
         writeStopSentinel({
           configDir: options.configDir,
           pid: process.pid,
@@ -741,11 +755,25 @@ export async function startDaemonServer(options = {}) {
       }
     } catch (error) {
       console.error(`[airtable-mcp] daemon ${intent.action} failed: ${error instanceof Error ? error.message : String(error)}`);
+      // The exit was abandoned part-way: do not leave a "stay stopped" marker
+      // for a daemon that did not stop.
+      if (intent.action === 'stop') clearStopSentinel({ configDir: options.configDir });
     }
   };
 
   app.all('/mcp', requireBearer, async (req, res, next) => {
     try {
+      // stop() keeps the listener open through its grace period, with auth/client
+      // already torn down. A NEW call must not get as far as building a per-request
+      // server or (via getClient) a fresh browser inside the dying process; calls
+      // already running are untouched, they get the grace and then the close.
+      if (closed) {
+        res.status(503).json({
+          error: 'daemon_shutting_down',
+          message: 'The daemon is shutting down; retry against the new daemon.',
+        });
+        return;
+      }
       // 'finish' fires after the response body has been handed to the OS — the
       // only point at which shutting the process down cannot truncate the answer
       // the model is waiting for. Registered BEFORE handleRequest so it is armed
@@ -884,6 +912,22 @@ export async function startDaemonServer(options = {}) {
 
     for (const cleanup of Array.from(activeMcpClosers)) {
       await runShutdownStep('mcp-cleanup', () => cleanup());
+    }
+
+    // Closing a per-request MCP server never settles its pending response in
+    // JSON-response mode (the SDK drops the resolver), so an in-flight call is
+    // otherwise left hanging until the CLIENT's own header timeout (~300 s), and
+    // httpServer.close() below waits on that socket too, which also delays the
+    // replacement daemon of a restart. Give calls that are about to finish a
+    // moment, then cut what is left: the caller gets a prompt connection error
+    // instead of a five-minute silence.
+    // (The response to the stop/restart call itself is already on the wire: the
+    // exit is staged from res.on('finish') and /daemon/shutdown answers before
+    // its setImmediate(stop), so this cannot truncate it.)
+    if (httpServer) {
+      httpServer.closeIdleConnections?.();
+      await runShutdownStep('in-flight-grace', () => waitForConnectionsToDrain(httpServer, inFlightGraceMs));
+      httpServer.closeAllConnections?.();
     }
 
     await runShutdownStep('on-shutdown', () => options.onShutdown?.() ?? undefined);

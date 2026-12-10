@@ -16,19 +16,19 @@ if (cliArgs.length > 0 && !isDaemonStart) {
 if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
   const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
-  const { ensureDaemon } = await import('./daemon/launcher.js');
-  const { read: readLockfile } = await import('./daemon/lockfile.js');
+  const { reacquireDaemon, createDaemonProxy } = await import('./daemon/attach-proxy.js');
   const { getHomeDir } = await import('./paths.js');
 
   const configDir = getHomeDir();
-  // Only try attaching if a lockfile exists — avoids the 15s poll when no
-  // daemon was ever started (first time running 'npx airtable-user-mcp').
-  const existing = readLockfile({ lockPath: configDir + '/daemon.lock' });
-
-  if (existing) {
+  // No lockfile no longer means "serve in-process": the credentials of a client the
+  // editor extension configured live only in the daemon, so an in-process server
+  // answers every call with *_CREDENTIALS_MISSING. reacquireDaemon finds a daemon,
+  // or starts one, unless it was stopped on purpose (then it says so and we serve
+  // in-process, as before).
+  {
     let attached = false;
     try {
-      const daemon = await ensureDaemon({ configDir, startTimeoutMs: 15_000 });
+      const daemon = await reacquireDaemon({ configDir, msg: null });
 
       // Say ONCE, out loud, when this client's own configuration is not the one
       // that will actually be used. Attaching means our whole process is a pipe:
@@ -68,44 +68,59 @@ if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
       }
 
       const stdioTransport = new StdioServerTransport(process.stdin, process.stdout);
-      const httpTransport = new StreamableHTTPClientTransport(
-        new URL(daemon.url + '/mcp'),
-        {
-          requestInit: {
-            headers: {
-              Authorization: 'Bearer ' + daemon.bearerToken,
-              'x-airtable-client-id': 'daemon-attach-' + process.pid,
+      // A daemon restart (the user or the extension restarting it after a settings
+      // change, `manage_daemon restart`, or a crash) must not end this process: the
+      // proxy re-finds the daemon and resends where that is safe.
+      const proxy = createDaemonProxy({
+        stdio: stdioTransport,
+        daemon,
+        connect: (conn) => new StreamableHTTPClientTransport(
+          new URL(conn.url + '/mcp'),
+          {
+            requestInit: {
+              headers: {
+                Authorization: 'Bearer ' + conn.bearerToken,
+                'x-airtable-client-id': 'daemon-attach-' + process.pid,
+              },
             },
-          },
-        }
-      );
+          }
+        ),
+        // A vanished daemon is most likely being restarted by the extension, which spawns
+        // its own with the right settings: give it five seconds before starting one from
+        // THIS client's launch-time environment (see reacquireDaemon).
+        reacquire: (msg) => reacquireDaemon({ configDir, msg, waitForOtherMs: 5000 }),
+        log: (line) => process.stderr.write(line + '\n'),
+      });
 
-      stdioTransport.onmessage = (msg) => { void httpTransport.send(msg); };
-      httpTransport.onmessage = (msg) => { void stdioTransport.send(msg); };
-
-      let settled = false;
-      const settle = async () => {
-        if (settled) return;
-        settled = true;
-        await Promise.allSettled([stdioTransport.close(), httpTransport.close()]);
-        process.exitCode = 0;
-        process.exit();
-      };
-
-      stdioTransport.onclose = settle;
-      httpTransport.onclose = settle;
-      stdioTransport.onerror = settle;
-      httpTransport.onerror = settle;
-
-      await Promise.all([stdioTransport.start(), httpTransport.start()]);
+      await proxy.start();
       attached = true;
+      // StdioServerTransport does not notice stdin ending. When the client is done
+      // (end, close or error, whichever comes first) let the requests already handed
+      // to the proxy be answered BEFORE closing: a client that writes its requests
+      // and half-closes stdin must still get every reply.
+      let stdinDone = false;
+      const onStdinDone = () => {
+        if (stdinDone) return;
+        stdinDone = true;
+        void proxy.drain().then(() => stdioTransport.close());
+      };
+      for (const event of ['end', 'close', 'error']) process.stdin.once(event, onStdinDone);
 
-      // Block until a transport fires onclose/onerror (settle calls process.exit)
-      await new Promise((_resolve) => { /* resolved by settle() */ });
-    } catch (_err) {
-      if (!attached) {
-        process.stderr.write('[airtable-mcp] daemon unreachable; falling back to in-process stdio\n');
+      await proxy.closed;
+      // process.exit() discards unflushed stdout: wait for the last reply to be written.
+      await new Promise((resolve) => process.stdout.write('', resolve));
+      process.exitCode = 0;
+      process.exit();
+    } catch (err) {
+      if (attached) {
+        // stdin is already being read by the proxy; an in-process server would read it
+        // too and two servers would split the client's messages between them.
+        process.stderr.write(`[airtable-mcp] the daemon proxy failed after it started (${String(err?.message ?? err).trim().replace(/\r?\n/g, ' | ')}); exiting.\n`);
+        process.exit(1);
       }
+      process.stderr.write(
+        `[airtable-mcp] no shared daemon (${String(err?.message ?? err).trim().replace(/\r?\n/g, ' | ')}); serving in-process.\n`
+      );
       // Fall through to existing in-process MCP server code below
     }
   }
@@ -134,7 +149,7 @@ import { getPrompts, renderPrompt } from './prompts.js';
 // this stayed hidden. currentToolContext is what manage_daemon reads the
 // caller's origin from.
 import { withToolDispatchContext, currentToolContext } from './page-scheduler.js';
-import { createRequire } from 'module';
+import { resolveServerVersion } from './server-version.js';
 import { fileURLToPath } from 'url';
 import { readFileSync } from 'fs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
@@ -173,30 +188,9 @@ import { uploadAttachmentsByUrl } from './attachments.js';
 import { lintAirtableCode, MAX_TEXT_LENGTH as LINT_MAX_TEXT_LENGTH } from './lint.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
 
-// Resolve the server version. Two layouts:
-//   - Source / npx run:  this file is .../mcp-server/src/index.js, so the
-//     package.json one level up is the source of truth.
-//   - Bundled in extension:  this file is .../extension/dist/mcp/index.mjs.
-//     The relative `../package.json` resolves to .../extension/dist/
-//     package.json which doesn't exist → MODULE_NOT_FOUND on startup
-//     (regression fix 2026-04-30 — the extension bundle was crashing
-//     immediately, "transport closed" in the MCP client).
-//   The bundler writes a version.json next to index.mjs, so we read that
-//   first when present and fall back to ../package.json for source runs.
-function resolveServerVersion() {
-  try {
-    const versionFile = path.join(__dirname, 'version.json');
-    const raw = readFileSync(versionFile, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (typeof parsed.mcpServer === 'string') return parsed.mcpServer;
-  } catch { /* fall through to package.json */ }
-  try {
-    return require('../package.json').version;
-  } catch { /* unknown */ }
-  return 'unknown';
-}
+// One resolver for both layouts (source/npx and the extension bundle): see
+// server-version.js for why `../package.json` alone is wrong in the bundle.
 const PKG_VERSION = resolveServerVersion();
 
 // Build provenance for `manage_daemon status`. The bundler writes version.json
@@ -207,10 +201,12 @@ function resolveProvenance() {
   try {
     const parsed = JSON.parse(readFileSync(path.join(__dirname, 'version.json'), 'utf8'));
     return {
-      package: parsed.package ?? null,
+      // scripts/bundle-mcp.mjs writes mcpServerName / bundledAt / bundledFromGitSha;
+      // the older names stay as a fallback.
+      package: parsed.mcpServerName ?? parsed.package ?? null,
       mcpServer: parsed.mcpServer ?? null,
-      builtAt: parsed.builtAt ?? null,
-      gitSha: parsed.gitSha ?? null,
+      builtAt: parsed.bundledAt ?? parsed.builtAt ?? null,
+      gitSha: parsed.bundledFromGitSha ?? parsed.gitSha ?? null,
       bundled: true,
     };
   } catch {
@@ -1778,7 +1774,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
     name: 'manage_daemon',
     description:
       'Inspect and control the MCP daemon this server runs in. action="status" is the diagnostic to reach for FIRST when tools start failing: it reports whether a daemon is running and whether YOU are it, the transport, uptime, version/provenance, the tunnel URL, and — the part nothing else exposes — the live session state (sessionDead, the last circuit-breaker trip INCLUDING Airtable\'s own response body, and the browser/auth busy queue). That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing. ' +
-      'Control actions: start (idempotent; attaches to a healthy daemon rather than starting a second one), restart, stop (writes a sentinel so the VS Code extension does not silently respawn it), tunnel_enable, tunnel_disable, token_rotate. ' +
+      'Control actions: start (idempotent; reuses a healthy daemon rather than starting a second one), restart, stop (writes a sentinel so the VS Code extension does not silently respawn it), tunnel_enable, tunnel_disable, token_rotate. ' +
       'stop/restart answer first and exit afterwards, so this call returns normally and the daemon goes away a moment later. token_rotate and tunnel_* are loopback-only and are refused for callers arriving through the tunnel; status is returned to them with host-identifying fields blanked. The bearer token is never returned to anyone. ' +
       'Interactive tunnel setup (cloudflared login, creating a named tunnel) is deliberately NOT here — use the CLI or the VS Code dashboard.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -2931,6 +2927,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     try {
       return await traced(args || {});
     } catch (error) {
+      // Credentials that only the daemon holds (the editor pushes them there, in
+      // memory) are invisible to this in-process server. If a daemon exists, or can
+      // be started, it can serve this very call; so hand the call over instead of
+      // failing it. Observed: `manage_daemon start` reported the daemon healthy and
+      // the next call still died with *_CREDENTIALS_MISSING.
+      if (
+        /(DIRECT_LOGIN|BYO)_CREDENTIALS_MISSING/.test(String(error?.message)) &&
+        !process.env.AIRTABLE_NO_DAEMON &&
+        !isDaemonStart
+      ) {
+        try {
+          const { reacquireDaemon, forwardToolCall } = await import('./daemon/attach-proxy.js');
+          const { getHomeDir } = await import('./paths.js');
+          const daemon = await reacquireDaemon({ configDir: getHomeDir(), msg: request });
+          return await forwardToolCall({ daemon, name, args: args || {} });
+        } catch (forwardErr) {
+          const { forwardFailureText } = await import('./daemon/attach-proxy.js');
+          return err(forwardFailureText(name, error.message, forwardErr));
+        }
+      }
       return err(`Error in ${name}: ${error.message}`);
     } finally {
       _releaseToolSlot();

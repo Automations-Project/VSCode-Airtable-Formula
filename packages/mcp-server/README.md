@@ -139,9 +139,21 @@ npx airtable-user-mcp
 
 That's it. Your MCP client connects via **stdio** and gets access to all 74 tools (73 Airtable tools + `manage_tools`).
 
-When the daemon is running (started automatically by the VS Code extension, or via `npx airtable-user-mcp daemon start`),
-subsequent `npx airtable-user-mcp` invocations transparently proxy their stdio to the shared daemon —
-so all clients share one Chromium session. To skip the daemon and run in-process: `AIRTABLE_NO_DAEMON=1 npx airtable-user-mcp`.
+`npx airtable-user-mcp` proxies its stdio to the shared daemon, so all clients share one Chromium session. If no
+daemon is running it **starts one** (a detached background process that keeps running after the client that
+started it exits; later clients attach to it). The VS Code extension starts the same daemon, and
+`npx airtable-user-mcp daemon start` starts it by hand. If the daemon restarts (Restart in the extension, a
+settings change such as the auth mode, `manage_daemon` `action=restart`) or crashes, the proxy reconnects on
+the next request instead of exiting; a tool call that was running at that moment is answered with "may or may
+not have completed" and is never run a second time for you.
+
+Two things keep a client from starting or using the daemon, and make it serve in-process instead:
+`AIRTABLE_NO_DAEMON=1 npx airtable-user-mcp`, and a daemon that was stopped on purpose (`manage_daemon`
+`action=stop`, `npx airtable-user-mcp daemon stop`, or Stop in the VS Code extension; nothing starts one again
+until you start it with `manage_daemon` `action=start`, `npx airtable-user-mcp daemon start` or Start in the
+extension). Each of those stops leaves `daemon.stopped` in the config directory, written before the daemon is asked to
+shut down (and removed again if the stop fails), because otherwise the next client to find no daemon would
+start a new one; a restart, `logout` and a stop that failed do not leave it.
 
 ### Sharing one daemon across clients
 
@@ -152,6 +164,7 @@ client was configured with — `AIRTABLE_AUTH_MODE`, `AIRTABLE_HTTP_CLIENT`, bro
 belongs to the process that actually executes the tool calls, which is the daemon. Since the VS Code extension
 now starts a daemon whenever an MCP tool call needs one, a `daemon.lock` exists on essentially every session,
 and a standalone client (Claude Desktop, Cursor, Cline, Amp) on the same machine will normally attach to it.
+A standalone client that finds none starts one itself, so it attaches either way.
 
 This is deliberate. Airtable's persistent browser profile is **single-owner**: a second process driving its own
 Chromium against it crashes (Chrome exit 21, which surfaces confusingly as "session dead"). One shared browser is
@@ -172,8 +185,8 @@ To check after the fact which settings are actually in force, `GET /daemon/healt
 `action=status` both report the daemon's effective `authMode`, `httpClient` and `configDir`.
 
 **Two ways to opt out:** set `AIRTABLE_NO_DAEMON=1` for that client (it runs in-process under its own
-settings — do not do this while another browser-mode daemon is live), or stop the daemon and let it restart
-from the environment you want.
+settings and never starts a daemon — do not do this while another browser-mode daemon is live), or stop the
+daemon and let it restart from the environment you want.
 
 ---
 
@@ -339,6 +352,12 @@ It will call `list_tables` and return the names and IDs.
 | `DIRECT_LOGIN_NO_CSRF` (auth mode `direct-login`) | `GET /login` did not contain a `csrfToken`. Since 2026-11 Airtable fronts its HTML routes with PerimeterX bot protection; the message says whether the response was a "Verify it’s you" challenge page. The server now sends Chrome-like page headers, so this should be rare — if it persists, retry with `AIRTABLE_HTTP_CLIENT=impit` (Chrome TLS impersonation) or use `AIRTABLE_AUTH_MODE=browser` |
 | `[airtable-mcp] attached to the daemon already running at pid …` on stderr | Not an error — this client attached to a daemon started by another app (usually VS Code) and **that daemon's** auth mode / HTTP client apply, not this client's. See [Sharing one daemon across clients](#sharing-one-daemon-across-clients) |
 | Your configured `AIRTABLE_AUTH_MODE` / `AIRTABLE_HTTP_CLIENT` seems ignored | Same cause as above — you are attached to someone else's daemon. `AIRTABLE_NO_DAEMON=1` runs under your own settings; `manage_daemon action=status` or `/daemon/health` reports whose settings are actually in force |
+| `DIRECT_LOGIN_CREDENTIALS_MISSING` / `BYO_CREDENTIALS_MISSING` although your login is saved in the editor extension | The extension hands saved credentials only to a **running shared daemon**, in memory; a client serving in-process never receives them. Open the editor, then call `manage_daemon` with `action="status"` (or `action="start"`); a client without `AIRTABLE_NO_DAEMON` now starts the daemon itself and forwards the call to it. With the editor closed nothing can deliver them: put them in `login.json` / `credentials.json` or the `AIRTABLE_*` variables |
+| `Daemon failed to start in … (exit code N). Last output: …` | The detached daemon process exited at start-up and the message quotes its last output. The full stderr of the latest spawn is in `daemon-spawn.log` in the config directory (`~/.airtable-user-mcp`, or `$AIRTABLE_USER_MCP_HOME`); each spawn adds one marker line to it, and it is emptied only once it passes 256 KiB. The message quotes only what the failed child wrote after its own marker, and says `Last output: (none)` when it wrote nothing. `Timed out waiting for daemon startup` quotes the same output when there is any, and `Cannot find the daemon entry point` (`DAEMON_ENTRY_NOT_FOUND`) means the install is incomplete |
+| `the shared daemon was stopped on purpose (from the editor extension \| with the CLI (daemon stop) \| with manage_daemon action="stop"). Ask the user before starting it again; …` | A person stopped the shared daemon, and the message names how (from the stop sentinel `daemon.stopped`). Nothing restarts it, and restarting this MCP server does not either. **Ask the user first**; if they want it back: call `manage_daemon` with `action="start"`, run `npx airtable-user-mcp daemon start`, or press Start in the extension |
+| `the shared daemon is unavailable (…)` | The proxy could not reach or start a daemon, and the text names the cause (`daemon-spawn.log` has the daemon's own output). When a daemon vanishes under an attached client, the proxy waits up to five seconds for another process, normally the editor, to bring a restarting daemon back before it starts one itself (a stop on record is refused at once, and `manage_daemon` `start` / `restart` does not wait). A daemon that is shutting down refuses new calls with HTTP 503 `daemon_shutting_down` and the proxy resends them to the replacement. Call `manage_daemon` with `action="start"`, or run under `AIRTABLE_NO_DAEMON=1` to bypass the daemon entirely |
+| `the shared daemon went away while "<tool>" was running, so it may or may not have completed` (also `the connection to the daemon dropped while <tool> was running …`) | The daemon stopped, restarted or crashed while that call was running. The call is deliberately **not** run again for you, because a write (`create_records`, `update_records`, a sync apply) could be applied twice. Check the result first (read the records or the schema), then retry only what is missing. The connection is restored for the next call; if the text says it could not be restored, it also says why |
+| The editor warns `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: authMode=… (this editor: …)` | A client other than the editor started the daemon, and a daemon runs under the environment of the process that started it, so the editor's auth mode / HTTP client settings and the credentials it pushes do not apply. Press **Restart daemon** in the warning, or Restart in the dashboard; the editor never restarts it on its own. Shown once per daemon, and not at all when `airtableFormula.mcp.useDaemon` is off |
 | Login window never loads | Check network / firewall, then `doctor` |
 | Browser download fails on Windows | Run PowerShell as Admin once, then retry `install-browser` |
 | Tools don't appear after config change | Fully quit and reopen Claude Desktop (not just the window) |
@@ -365,7 +384,7 @@ $env:AIRTABLE_BROWSER_PATH = "C:\Program Files\Google\Chrome\Application\chrome.
 | `AIRTABLE_NO_BROWSER` | Skip Patchright entirely — uses cached cookies only (CI/headless) |
 | `AIRTABLE_HEADLESS_ONLY` | Run the browser without a visible window |
 | `AIRTABLE_LOG_LEVEL` | `debug` \| `info` \| `warn` \| `error` |
-| `AIRTABLE_NO_DAEMON` | Skip daemon; run in-process stdio directly (backwards-compatible mode). Also opts a standalone client out of attaching to another app's daemon — see [Sharing one daemon across clients](#sharing-one-daemon-across-clients) |
+| `AIRTABLE_NO_DAEMON` | Skip daemon; run in-process stdio directly (backwards-compatible mode). Also prevents the automatic daemon start and opts a standalone client out of attaching to another app's daemon — see [Sharing one daemon across clients](#sharing-one-daemon-across-clients) |
 | `AIRTABLE_BROWSER_IDLE_PARK_MS` | Idle time in **milliseconds** before the browser is parked to reclaim its ~300–600 MB. Default 30 minutes. Only an explicit, well-formed `0` disables parking; anything unparseable (`30m`, `1_800_000`) falls back to the default rather than switching parking off |
 
 ---
@@ -423,6 +442,9 @@ npx airtable-user-mcp daemon start     Start the shared background daemon
 npx airtable-user-mcp daemon stop      Stop the running daemon
 npx airtable-user-mcp daemon status    Show daemon status and port (JSON)
 ```
+
+`daemon stop` also leaves `~/.airtable-user-mcp/daemon.stopped`, which tells every stdio client that this stop was
+deliberate so none of them starts a new daemon; `daemon start` (or `manage_daemon` `action=start`) removes it.
 
 ---
 
@@ -598,7 +620,7 @@ the `daemon` category defaults to **off** for existing `custom` profiles.
 
 | Tool | Description |
 |:-----|:------------|
-| `manage_daemon` | Inspect and control the MCP daemon this server runs in. `action=status` is read-only (it never launches a browser or rewrites the lockfile) and is the first thing to check when tools start failing: daemon running / am-I-the-holder, transport, port, uptime, version and build provenance, tunnel URL, plus the live session state — `sessionDead`, the last circuit-breaker trip **including Airtable's own response body** (a bare `403` hides whether it was permission, CSRF or rate limiting), and the browser/auth busy queue. Control actions: `start` (idempotent — attaches to a healthy daemon rather than starting a second one), `restart`, `stop`, `tunnel_enable`, `tunnel_disable`, `token_rotate`. `stop`/`restart` answer first and exit afterwards, so the call returns normally; `stop` writes `~/.airtable-user-mcp/daemon.stopped` so the VS Code extension does not silently respawn what you just stopped. `token_rotate` and `tunnel_*` are loopback-only and are refused for callers arriving over the tunnel; `status` is answered for them with host-identifying fields blanked. The bearer token is never returned to anyone. Interactive tunnel setup (`cloudflared login`, creating a named tunnel) is deliberately **not** here — use `daemon setup-tunnel named` on the CLI or the VS Code dashboard. |
+| `manage_daemon` | Inspect and control the MCP daemon this server runs in. `action=status` is read-only (it never launches a browser or rewrites the lockfile) and is the first thing to check when tools start failing: daemon running / am-I-the-holder, transport, port, uptime, version and build provenance, tunnel URL, plus the live session state — `sessionDead`, the last circuit-breaker trip **including Airtable's own response body** (a bare `403` hides whether it was permission, CSRF or rate limiting), and the browser/auth busy queue. Control actions: `start` (idempotent — reuses a healthy daemon rather than starting a second one), `restart`, `stop`, `tunnel_enable`, `tunnel_disable`, `token_rotate`. `stop`/`restart` answer first and exit afterwards, so the call returns normally; `stop` writes `~/.airtable-user-mcp/daemon.stopped` so the VS Code extension does not silently respawn what you just stopped. `token_rotate` and `tunnel_*` are loopback-only and are refused for callers arriving over the tunnel; `status` is answered for them with host-identifying fields blanked. The bearer token is never returned to anyone. Interactive tunnel setup (`cloudflared login`, creating a named tunnel) is deliberately **not** here — use `daemon setup-tunnel named` on the CLI or the VS Code dashboard. |
 
 ---
 
@@ -684,12 +706,12 @@ Args: {
 ## Transport Modes
 
 `airtable-user-mcp` supports three transport modes. The default behaviour is automatic — MCP clients
-do not need to change their configuration when the daemon is present.
+do not need to change their configuration whether or not a daemon is already running.
 
 | Mode | How to use | When to use |
 |:-----|:-----------|:------------|
 | **stdio standalone** | `AIRTABLE_NO_DAEMON=1 npx airtable-user-mcp` | Backwards-compatible; one process per client; no daemon |
-| **stdio-proxy** | `npx airtable-user-mcp` (default when daemon lock exists) | Transparent; stdin/stdout bridged to the running daemon |
+| **stdio-proxy** | `npx airtable-user-mcp` (default; starts the daemon if none is running, unless `AIRTABLE_NO_DAEMON=1` or the daemon was stopped on purpose) | Transparent; stdin/stdout bridged to the daemon, reconnecting if it restarts |
 | **HTTP (daemon direct)** | `http://127.0.0.1:{port}/mcp` with `Authorization: Bearer {token}` | VS Code extension and other HTTP-capable clients |
 
 The daemon stores its port and bearer token in `~/.airtable-user-mcp/daemon.lock`.

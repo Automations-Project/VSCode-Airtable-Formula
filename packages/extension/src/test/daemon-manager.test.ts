@@ -31,7 +31,7 @@ vi.mock('vscode', () => ({
 
 // RED state — DaemonManager import will fail (module not yet created in 05-06-PLAN.md)
 // and createHttpDefinition is not yet exported from registration.ts (05-07-PLAN.md).
-import { DaemonManager } from '../mcp/daemon-manager.js';
+import { DaemonManager, describeDaemonConfigMismatch } from '../mcp/daemon-manager.js';
 import { createHttpDefinition } from '../mcp/registration.js';
 
 // Test scaffolds for EXT-01 (HTTP definition duck-type) and EXT-03 (buildDaemonEnv)
@@ -89,9 +89,12 @@ describe('DaemonManager.getDaemonStatus', () => {
   let dm: InstanceType<typeof DaemonManager>;
 
   beforeEach(() => {
-    tmpDir = path.join(os.tmpdir(), 'test-daemon-status-' + process.pid);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-status-'));
     dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('returns running:false when daemon.lock does not exist in configDir', async () => {
@@ -139,9 +142,12 @@ describe('DaemonManager.probeHealth', () => {
   let dm: InstanceType<typeof DaemonManager>;
 
   beforeEach(() => {
-    tmpDir = path.join(os.tmpdir(), 'test-daemon-probe-' + process.pid);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-probe-'));
     dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('returns false when getDaemonStatus returns running:false', async () => {
@@ -1449,6 +1455,335 @@ describe('DaemonManager._listProcesses / _killTree — process primitives', () =
   });
 });
 
+describe('DaemonManager stop sentinel', () => {
+  // The stop sentinel is the only thing that tells OTHER processes (MCP clients that now start the
+  // shared daemon on their own) that a Stop was deliberate; the in-memory _userStopped latch is
+  // invisible to them. A user Stop must leave it, a RESTART must not.
+  let tmpDir: string;
+  let dm: InstanceType<typeof DaemonManager>;
+  const sentinelPath = () => path.join(tmpDir, 'daemon.stopped');
+  const readSentinel = () => JSON.parse(fs.readFileSync(sentinelPath(), 'utf8'));
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-sentinel-'));
+    dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    (dm as any)._sweepOrphans = vi.fn(() => ({ killed: [], skipped: [] }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('stopDaemon with no daemon running leaves the sentinel (by: extension)', async () => {
+    const result = await dm.stopDaemon();
+    expect(result.stopped).toBe(true);
+    const record = readSentinel();
+    expect(record.by).toBe('extension');
+    expect(Number.isNaN(Date.parse(record.stoppedAt))).toBe(false);
+    expect(record.pid).toBeNull();
+    expect(record.uuid).toBeNull();
+    expect(record.reason).toBeNull();
+    // atomic write: no tmp file may survive next to it
+    expect(fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('records the pid and uuid of the daemon it stopped', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'daemon.lock'), JSON.stringify({
+      pid: 999999, uuid: 'uuid-1', port: 1, port_lsp: null, bearerToken: 'tok',
+      version: '0.0.0', startedAt: new Date().toISOString(), tunnelUrl: null,
+    }));
+    (dm as any)._isPidAlive = vi.fn(() => false);
+    // The shutdown request goes to a dead daemon: refuse it in-process instead of dialling a real port.
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ECONNREFUSED'); }));
+    await dm.stopDaemon();
+    const record = readSentinel();
+    expect(record.pid).toBe(999999);
+    expect(record.uuid).toBe('uuid-1');
+  });
+
+  it('forceStop (the dashboard and command Stop) leaves it too', async () => {
+    await dm.forceStop();
+    expect(readSentinel().by).toBe('extension');
+  });
+
+  it('a FRESH manager on the same config dir refuses an implicit respawn after a stop', async () => {
+    // Proves the file alone carries the stop across the process boundary: no latch is shared.
+    await dm.stopDaemon();
+    const other = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    (other as any)._spawnDetached = vi.fn().mockResolvedValue(undefined);
+    await expect(other.ensureDaemon({ implicit: true, timeoutMs: 500 })).rejects.toThrow(/stopped/i);
+    expect((other as any)._spawnDetached).not.toHaveBeenCalled();
+  });
+
+  it('restartDaemon does NOT leave a sentinel behind', async () => {
+    (dm as any).ensureDaemon = vi.fn().mockResolvedValue({});
+    (dm as any)._delay = vi.fn(async () => {});
+    await dm.restartDaemon();
+    expect(fs.existsSync(sentinelPath())).toBe(false);
+  });
+
+  it('restartDaemon whose START fails still leaves no sentinel (other clients must not read "stopped on purpose")', async () => {
+    (dm as any).ensureDaemon = vi.fn().mockRejectedValue(new Error('Timed out waiting for daemon startup.'));
+    (dm as any)._delay = vi.fn(async () => {});
+    await expect(dm.restartDaemon()).rejects.toThrow(/Timed out/);
+    expect(fs.existsSync(sentinelPath())).toBe(false);
+  });
+
+  it('writes nothing when the stop did not succeed', async () => {
+    (dm as any).stopDaemon = vi.fn(async () => ({ stopped: false, forced: true, reason: 'process 1 did not exit' }));
+    const r = await dm.forceStop();
+    expect(r.stopped).toBe(false);
+    expect(fs.existsSync(sentinelPath())).toBe(false);
+  });
+
+  it('a sentinel that cannot be written does not fail the stop (one warning)', async () => {
+    // configDir lives UNDER a regular file, so creating it fails with ENOTDIR on every platform.
+    const blocker = path.join(tmpDir, 'blocker');
+    fs.writeFileSync(blocker, 'x');
+    const broken = new DaemonManager(path.join(blocker, 'cfg'), '/tmp/test-ext-path');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const result = await broken.stopDaemon();
+    expect(result.stopped).toBe(true);
+    const sentinelWarnings = warn.mock.calls.filter((c) => String(c[0]).includes('stop sentinel'));
+    expect(sentinelWarnings).toHaveLength(1);
+  });
+});
+
+/**
+ * In-process stand-in for the daemon's HTTP surface. DaemonManager only ever talks to the daemon through
+ * the global `fetch`, so stubbing it at that boundary tests the same code path with no sockets, no
+ * ephemeral ports and no wall-clock aborts (the product gives each request 2-3 s): a loaded machine
+ * cannot turn "the request reached the daemon" into "the request timed out and the stop was reclaimed".
+ */
+type FakeDaemonRequest = { method: string; path: string; authorization: string | undefined };
+type FakeDaemonReply = { status: number; body?: string; contentType?: string };
+function stubDaemonFetch(handler: (req: FakeDaemonRequest) => FakeDaemonReply) {
+  const calls: FakeDaemonRequest[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { method?: string; headers?: Record<string, string> }) => {
+    const req: FakeDaemonRequest = {
+      method: init?.method ?? 'GET',
+      path: new URL(String(input)).pathname,
+      authorization: init?.headers?.Authorization,
+    };
+    calls.push(req);
+    const reply = handler(req);
+    return new Response(reply.body ?? '{}', {
+      status: reply.status,
+      headers: { 'Content-Type': reply.contentType ?? 'application/json' },
+    });
+  }));
+  return calls;
+}
+
+describe('DaemonManager stop sentinel ordering (final-review finding 3)', () => {
+  // The sentinel must already be on disk when the shutdown request is sent. Written AFTER the lock
+  // is released it loses a race: an attached client that sees no lock and no sentinel in that gap
+  // starts a new daemon, whose startDaemon() then deletes the sentinel that lands a moment later.
+  let tmpDir: string;
+  let dm: InstanceType<typeof DaemonManager>;
+  const sentinelPath = () => path.join(tmpDir, 'daemon.stopped');
+  const lockPath = () => path.join(tmpDir, 'daemon.lock');
+
+  const writeLock = (pid = process.pid) => {
+    fs.writeFileSync(lockPath(), JSON.stringify({
+      pid, uuid: 'uuid-1', port: 4321, port_lsp: null, bearerToken: 'test-token',
+      version: '0.0.0', startedAt: new Date().toISOString(), tunnelUrl: null,
+    }));
+  };
+  /** A daemon that accepts the shutdown and releases its lock; records the sentinel's state at that moment. */
+  const acceptingDaemon = () => {
+    const seen: { sentinelAtShutdown?: boolean } = {};
+    stubDaemonFetch((req) => {
+      if (req.method === 'POST' && req.path === '/daemon/shutdown') {
+        seen.sentinelAtShutdown = fs.existsSync(sentinelPath());
+        fs.rmSync(lockPath(), { force: true });
+        return { status: 200, body: '{"ok":true}' };
+      }
+      return { status: 200, body: JSON.stringify({ ok: true, uuid: 'uuid-1' }) };
+    });
+    return seen;
+  };
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-order-'));
+    dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    (dm as any)._sweepOrphans = vi.fn(() => ({ killed: [], skipped: [] }));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('the sentinel already exists when the daemon receives the shutdown request', async () => {
+    const seen = acceptingDaemon();
+    writeLock();
+
+    const result = await dm.stopDaemon();
+    expect(result.stopped).toBe(true);
+    expect(seen.sentinelAtShutdown).toBe(true);
+    expect(JSON.parse(fs.readFileSync(sentinelPath(), 'utf8')).by).toBe('extension');
+  });
+
+  it('forceStop writes it before the shutdown request too', async () => {
+    const seen = acceptingDaemon();
+    writeLock();
+    await dm.forceStop();
+    expect(seen.sentinelAtShutdown).toBe(true);
+    expect(fs.existsSync(sentinelPath())).toBe(true);
+  });
+
+  it('a restart still writes none, not even while the shutdown request is in flight', async () => {
+    const seen = acceptingDaemon();
+    writeLock();
+    (dm as any).ensureDaemon = vi.fn().mockResolvedValue({});
+    await dm.restartDaemon();
+    expect(seen.sentinelAtShutdown).toBe(false);
+    expect(fs.existsSync(sentinelPath())).toBe(false);
+  });
+
+  it('a stop that FAILS (daemon refuses, pid cannot be killed) takes the sentinel back', async () => {
+    stubDaemonFetch((req) => (req.method === 'GET' && req.path === '/daemon/health'
+      ? { status: 200, body: JSON.stringify({ ok: true, uuid: 'uuid-1' }) }
+      : { status: 401, body: '{"error":"Unauthorized"}' })); // shutdown refused; the daemon keeps running
+    writeLock(12345);
+    (dm as any)._killPid = vi.fn();
+    (dm as any)._isPidAlive = vi.fn(() => true); // survives the kill
+
+    const result = await dm.stopDaemon();
+    expect(result.stopped).toBe(false);
+    expect(fs.existsSync(sentinelPath())).toBe(false);
+  }, 15_000);
+});
+
+describe('describeDaemonConfigMismatch (final-review finding 4)', () => {
+  const editor = { authMode: 'direct-login', httpClient: 'fetch' };
+
+  it('equal -> no differences', () => {
+    expect(describeDaemonConfigMismatch({ authMode: 'direct-login', httpClient: 'fetch' }, editor)).toEqual([]);
+  });
+
+  it('authMode differs', () => {
+    expect(describeDaemonConfigMismatch({ authMode: 'browser', httpClient: 'fetch' }, editor))
+      .toEqual(['authMode=browser (this editor: direct-login)']);
+  });
+
+  it('httpClient differs', () => {
+    expect(describeDaemonConfigMismatch({ authMode: 'direct-login', httpClient: 'impit' }, editor))
+      .toEqual(['httpClient=impit (this editor: fetch)']);
+  });
+
+  it('both differ, authMode first', () => {
+    expect(describeDaemonConfigMismatch({ authMode: 'byo', httpClient: 'impit' }, editor))
+      .toEqual(['authMode=byo (this editor: direct-login)', 'httpClient=impit (this editor: fetch)']);
+  });
+
+  it('fields the daemon did not report are unknown, not a mismatch', () => {
+    expect(describeDaemonConfigMismatch({}, editor)).toEqual([]);
+    expect(describeDaemonConfigMismatch({ authMode: undefined, httpClient: 'impit' }, editor))
+      .toEqual(['httpClient=impit (this editor: fetch)']);
+    expect(describeDaemonConfigMismatch(null, editor)).toEqual([]);
+  });
+
+  it('compares case-insensitively', () => {
+    expect(describeDaemonConfigMismatch({ authMode: 'Direct-Login', httpClient: 'FETCH' }, editor)).toEqual([]);
+  });
+
+  it('ignores version, port and every other field', () => {
+    expect(describeDaemonConfigMismatch(
+      { authMode: 'direct-login', httpClient: 'fetch', version: '0.0.1', port: 9, configDir: '/x' }, editor,
+    )).toEqual([]);
+  });
+});
+
+describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
+  let tmpDir: string;
+  let dm: InstanceType<typeof DaemonManager>;
+  let health: Record<string, unknown> = {};
+  let calls: FakeDaemonRequest[] = [];
+  const editor = { authMode: 'direct-login', httpClient: 'fetch' };
+
+  const writeLock = (uuid = 'uuid-1') => {
+    fs.writeFileSync(path.join(tmpDir, 'daemon.lock'), JSON.stringify({
+      pid: process.pid, uuid, port: 4321, port_lsp: null, bearerToken: 'test-token',
+      version: '0.0.0', startedAt: new Date().toISOString(), tunnelUrl: null,
+    }));
+  };
+  const daemonSays = (reply: FakeDaemonReply | (() => FakeDaemonReply)) => {
+    calls = stubDaemonFetch(() => (typeof reply === 'function' ? reply() : reply));
+  };
+  const daemonReportsHealth = () => daemonSays(() => ({ status: 200, body: JSON.stringify(health) }));
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-health-'));
+    dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    health = { ok: true, uuid: 'uuid-1', authMode: 'browser', httpClient: 'fetch' };
+    calls = [];
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('returns the parsed /daemon/health body, authenticated with the lockfile bearer', async () => {
+    daemonReportsHealth();
+    writeLock();
+    expect(await dm.getDaemonHealth()).toMatchObject({ authMode: 'browser', httpClient: 'fetch' });
+    expect(calls.length).toBeGreaterThan(0);
+    for (const c of calls) {
+      expect(c.path).toBe('/daemon/health');
+      expect(c.authorization).toBe('Bearer test-token');
+    }
+  });
+
+  it('returns null with no daemon, and for a non-JSON or non-2xx answer', async () => {
+    daemonReportsHealth();
+    expect(await dm.getDaemonHealth()).toBeNull(); // no lockfile
+    expect(calls).toHaveLength(0);
+
+    writeLock();
+    daemonSays({ status: 200, body: '<html>', contentType: 'text/html' });
+    expect(await dm.getDaemonHealth()).toBeNull();
+
+    daemonSays({ status: 500, body: '{}' });
+    expect(await dm.getDaemonHealth()).toBeNull();
+  });
+
+  it('warns ONCE per daemon uuid, naming the differences', async () => {
+    daemonReportsHealth();
+    writeLock();
+    const first = await dm.takeConfigMismatchWarning(editor);
+    expect(first).toBe(
+      "The shared Airtable MCP daemon was started by another app and is not using this editor's settings: " +
+      'authMode=browser (this editor: direct-login). Restart it to apply them.',
+    );
+    expect(await dm.takeConfigMismatchWarning(editor)).toBeNull();
+
+    // a different daemon (new uuid) that still mismatches is a new warning
+    health = { ok: true, uuid: 'uuid-2', authMode: 'browser', httpClient: 'impit' };
+    writeLock('uuid-2');
+    const second = await dm.takeConfigMismatchWarning(editor);
+    expect(second).toContain('authMode=browser (this editor: direct-login), httpClient=impit (this editor: fetch)');
+    expect(await dm.takeConfigMismatchWarning(editor)).toBeNull();
+  });
+
+  it('stays quiet for a daemon that matches, and when none is running', async () => {
+    daemonReportsHealth();
+    expect(await dm.takeConfigMismatchWarning(editor)).toBeNull();
+    health = { ok: true, uuid: 'uuid-1', authMode: 'direct-login', httpClient: 'fetch' };
+    writeLock();
+    expect(await dm.takeConfigMismatchWarning(editor)).toBeNull();
+  });
+
+  it('never throws (a failing probe is a null warning)', async () => {
+    (dm as any).getDaemonHealth = vi.fn().mockRejectedValue(new Error('boom'));
+    await expect(dm.takeConfigMismatchWarning(editor)).resolves.toBeNull();
+  });
+});
+
 describe('DaemonManager.restartDaemon', () => {
   let tmpDir: string;
   let dm: InstanceType<typeof DaemonManager>;
@@ -1532,6 +1867,24 @@ describe('DaemonManager user-stopped latch', () => {
     expect((dm as any)._spawnDetached).toHaveBeenCalled();
     // Latch cleared — implicit calls may spawn again now
     await expect(dm.ensureDaemon({ implicit: true, timeoutMs: 400 })).rejects.toThrow(/Timed out/);
+  });
+
+  it('an explicit ensureDaemon whose spawn fails still clears the sentinel, so implicit callers are not blocked', async () => {
+    // Explicit Start = "I want it on". It clears the in-memory latch at entry; the on-disk sentinel
+    // (what every OTHER client reads) must go at the same moment, or a transient start failure leaves
+    // them all behind "stopped on purpose" although the user asked for the opposite.
+    (dm as any)._spawnDetached = vi.fn().mockResolvedValue(undefined); // never produces a daemon
+    await dm.stopDaemon();
+    expect(fs.existsSync(path.join(tmpDir, 'daemon.stopped'))).toBe(true);
+
+    await expect(dm.ensureDaemon({ timeoutMs: 400 })).rejects.toThrow(/Timed out/);
+    expect(fs.existsSync(path.join(tmpDir, 'daemon.stopped'))).toBe(false);
+
+    // Implicit callers (here a FRESH manager, i.e. no shared latch) proceed to their own spawn attempt.
+    const other = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    (other as any)._spawnDetached = vi.fn().mockResolvedValue(undefined);
+    await expect(other.ensureDaemon({ implicit: true, timeoutMs: 400 })).rejects.toThrow(/Timed out/);
+    expect((other as any)._spawnDetached).toHaveBeenCalled();
   });
 
   it('concurrent ensureDaemon calls share ONE spawn (suppression window)', async () => {

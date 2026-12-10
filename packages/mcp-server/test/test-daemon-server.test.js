@@ -312,3 +312,174 @@ describe('GET /daemon/events', () => {
     }
   });
 });
+
+// In JSON-response mode the SDK never settles a pending response once its
+// server is closed, so stop() used to leave an in-flight /mcp call hanging until
+// the CLIENT's own header timeout (~300 s), and httpServer.close() waited on that
+// socket as well. stop() now gives in-flight requests a short grace and drops
+// the remaining sockets.
+describe('stop() with a tool call in flight', () => {
+  it('drops the in-flight connection after the grace period instead of hanging', async () => {
+    const dir = join(tmpdir(), 'test-airtable-daemon-inflight-' + process.pid + '-' + Date.now());
+    mkdirSync(dir, { recursive: true });
+    let started;
+    const toolStarted = new Promise((r) => { started = r; });
+    let slowTimer;
+    const s = await startDaemonServer({
+      port: 0,
+      configDir: dir,
+      getTools: async () => [],
+      stopGraceMs: 100,
+      callTool: () => new Promise((resolve) => {
+        started();
+        slowTimer = setTimeout(() => resolve({ content: [{ type: 'text', text: 'late' }] }), 10_000);
+      }),
+    });
+    try {
+      const inflight = fetch(`http://127.0.0.1:${s.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${s.bearerToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow', arguments: {} } }),
+      }).then((res) => `answered ${res.status}`, (err) => `rejected: ${err.cause?.code ?? err.message}`);
+
+      await toolStarted;
+      const t0 = Date.now();
+      await s.stop();
+      const outcome = await inflight;
+      const ms = Date.now() - t0;
+      assert.match(outcome, /^rejected/, `the client must see its connection dropped, got: ${outcome}`);
+      assert.ok(ms < 3_000, `stop() and the client's failure took ${ms} ms; the call had 10 s to run and the client's own timeout is ~300 s`);
+    } finally {
+      clearTimeout(slowTimer);
+      await s.stop().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// The grace period keeps the listener open while stop() runs, with auth/client
+// already torn down. A NEW call arriving then would make getClient build a fresh
+// AirtableAuth, which in browser mode can launch Chromium inside the exiting
+// process on the shared profile the replacement daemon needs (Chrome exit 21).
+describe('stop() refuses new calls while it winds down', () => {
+  it('answers a second tools/call with 503 daemon_shutting_down and never runs the tool', async () => {
+    const dir = join(tmpdir(), 'test-airtable-daemon-refuse-' + process.pid + '-' + Date.now());
+    mkdirSync(dir, { recursive: true });
+    let toolCalls = 0;
+    let started;
+    const toolStarted = new Promise((r) => { started = r; });
+    let slowTimer;
+    const s = await startDaemonServer({
+      port: 0,
+      configDir: dir,
+      getTools: async () => [],
+      stopGraceMs: 1500,
+      callTool: () => new Promise((resolve) => {
+        toolCalls += 1;
+        started();
+        slowTimer = setTimeout(() => resolve({ content: [{ type: 'text', text: 'late' }] }), 10_000);
+      }),
+    });
+    const post = (id) => fetch(`http://127.0.0.1:${s.port}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${s.bearerToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'slow', arguments: {} } }),
+    });
+    let stopping;
+    try {
+      const first = post(1).then(() => 'answered', () => 'dropped');
+      await toolStarted;
+      stopping = s.stop();
+      await new Promise((r) => setTimeout(r, 100)); // stop() has begun: closed is set, grace is running
+
+      const t0 = Date.now();
+      const second = await post(2);
+      const ms = Date.now() - t0;
+      assert.equal(second.status, 503);
+      assert.deepEqual(await second.json(), {
+        error: 'daemon_shutting_down',
+        message: 'The daemon is shutting down; retry against the new daemon.',
+      });
+      assert.ok(ms < 500, `the refusal took ${ms} ms; it must not wait for the grace`);
+      assert.equal(toolCalls, 1, 'the tool must not run a second time in the dying daemon');
+
+      await stopping;
+      assert.equal(await first, 'dropped', 'the call that was already running keeps the old behaviour');
+    } finally {
+      clearTimeout(slowTimer);
+      await (stopping ?? s.stop()).catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// A daemon that is winding down refuses new /mcp calls (503), so it must not look
+// healthy to a client deciding where to send them. /daemon/health stays HTTP 200
+// with its full payload (identity proofs for force-kill read uuid from it) and
+// says so with `closing`.
+describe('/daemon/health reports closing', () => {
+  it('is false before stop() and true, still 200 with the same uuid, during the grace', async () => {
+    const dir = join(tmpdir(), 'test-airtable-daemon-closing-' + process.pid + '-' + Date.now());
+    mkdirSync(dir, { recursive: true });
+    let started;
+    const toolStarted = new Promise((r) => { started = r; });
+    let slowTimer;
+    const s = await startDaemonServer({
+      port: 0,
+      configDir: dir,
+      uuid: 'closing-test-uuid',
+      getTools: async () => [],
+      stopGraceMs: 1500,
+      callTool: () => new Promise((resolve) => {
+        started();
+        slowTimer = setTimeout(() => resolve({ content: [{ type: 'text', text: 'late' }] }), 10_000);
+      }),
+    });
+    const health = () => fetch(`http://127.0.0.1:${s.port}/daemon/health`, {
+      headers: { Authorization: `Bearer ${s.bearerToken}` },
+    });
+    let stopping;
+    try {
+      const before = await health();
+      assert.equal(before.status, 200);
+      const beforeBody = await before.json();
+      assert.equal(beforeBody.ok, true);
+      assert.equal(beforeBody.closing, false);
+
+      const inflight = fetch(`http://127.0.0.1:${s.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${s.bearerToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow', arguments: {} } }),
+      }).then(() => 'answered', () => 'dropped');
+      await toolStarted;
+      stopping = s.stop();
+      await new Promise((r) => setTimeout(r, 100));
+
+      const during = await health();
+      assert.equal(during.status, 200, 'the identity proof for a force-kill needs a 200 here');
+      const duringBody = await during.json();
+      assert.equal(duringBody.closing, true);
+      assert.equal(duringBody.uuid, 'closing-test-uuid');
+      assert.equal(duringBody.ok, true);
+
+      await stopping;
+      await inflight;
+    } finally {
+      clearTimeout(slowTimer);
+      await (stopping ?? s.stop()).catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

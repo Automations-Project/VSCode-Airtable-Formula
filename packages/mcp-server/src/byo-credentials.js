@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getHomeDir } from './paths.js';
-import { getInjectedCredentials } from './daemon/cred-store.js';
+import { getInjectedCredentials, waitForPushGrace } from './daemon/cred-store.js';
 import { scrapeSessionUserId } from './session-user.js';
 
 /** Path to the BYO credentials file. */
@@ -61,22 +61,19 @@ export function isBotChallenge(html) {
   return typeof html === 'string' && /_pxAppId|px-captcha|Verify it.s you/i.test(html);
 }
 
+// The editor extension keeps saved credentials in SecretStorage and hands them
+// to the shared daemon in memory; a stdio server never sees them. Without this
+// sentence the error points only at env/files the user never set up.
+export const DAEMON_DELIVERY_HINT =
+  ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+
 /**
- * Resolve a BYO cookie header + csrf token.
- *
- * @param {object}   [opts]
- * @param {Function} [opts.fetchImpl] test seam — overrides global fetch for the
- *                                    csrf-scrape GET.
- * @returns {Promise<{cookieHeader: string, csrfToken: string|null, userId: string|null}>}
+ * Synchronous cookie lookup: injected store -> env -> file. Throws
+ * BYO_CREDENTIALS_MISSING when none holds a cookie.
  */
-export async function loadByoCredentials({ fetchImpl } = {}) {
+function resolveByoCookie() {
   let cookieHeader = null;
   let csrfToken = null;
-  // Advisory only, and only when the csrf scrape below actually fetches HTML —
-  // that page is the sole place a signed-in user id appears (getUserProperties
-  // returns 8 feature-flag booleans and no identity: live probes, 2026-07). Null
-  // is normal here (a supplied csrf means no fetch happens) and must never gate.
-  let userId = null;
 
   // 0. Injected in-memory store — the daemon's runtime credential channel
   //    (POST /daemon/auth-credentials; never env/disk). Highest priority so a
@@ -120,9 +117,47 @@ export async function loadByoCredentials({ fetchImpl } = {}) {
     throw new Error(
       'BYO_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=byo requires a session cookie, but none was found. ' +
       'Set AIRTABLE_COOKIE to a raw Cookie header string (from a logged-in browser\'s devtools), ' +
-      `or write ${getCredentialsPath()} as { "cookie": "<Cookie header string>", "csrf"?: "<token>" }.`
+      `or write ${getCredentialsPath()} as { "cookie": "<Cookie header string>", "csrf"?: "<token>" }.` +
+      DAEMON_DELIVERY_HINT
     );
   }
+
+  return { cookieHeader, csrfToken };
+}
+
+/**
+ * resolveByoCookie, but a freshly started daemon gets one chance to receive the
+ * editor's credential push (~1 s after start-up) before the call fails. Waits
+ * only after a MISSING failure; a second failure propagates unchanged.
+ */
+async function resolveByoCookieWithGrace() {
+  try {
+    return resolveByoCookie();
+  } catch (err) {
+    if (!String(err?.message).startsWith('BYO_CREDENTIALS_MISSING')) throw err;
+    await waitForPushGrace();
+    return resolveByoCookie();
+  }
+}
+
+/**
+ * Resolve a BYO cookie header + csrf token.
+ *
+ * @param {object}   [opts]
+ * @param {Function} [opts.fetchImpl] test seam — overrides global fetch for the
+ *                                    csrf-scrape GET.
+ * @returns {Promise<{cookieHeader: string, csrfToken: string|null, userId: string|null}>}
+ */
+export async function loadByoCredentials({ fetchImpl } = {}) {
+  let cookieHeader;
+  let csrfToken;
+  // Advisory only, and only when the csrf scrape below actually fetches HTML —
+  // that page is the sole place a signed-in user id appears (getUserProperties
+  // returns 8 feature-flag booleans and no identity: live probes, 2026-07). Null
+  // is normal here (a supplied csrf means no fetch happens) and must never gate.
+  let userId = null;
+
+  ({ cookieHeader, csrfToken } = await resolveByoCookieWithGrace());
 
   // Scrape csrf if not provided — GETs work without it, but form POSTs need it.
   if (!csrfToken) {

@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadByoCredentials, scrapeCsrf, getCredentialsPath } from '../src/byo-credentials.js';
-import { setInjectedCredentials, clearInjectedCredentials } from '../src/daemon/cred-store.js';
+import { setInjectedCredentials, clearInjectedCredentials, armPushGrace } from '../src/daemon/cred-store.js';
+import { keepEventLoopAlive } from './keep-alive.js';
+
+keepEventLoopAlive();
 
 /**
  * BYO (bring-your-own) cookie credentials for AIRTABLE_AUTH_MODE=byo.
@@ -204,5 +207,49 @@ describe('loadByoCredentials — injected in-memory store (daemon runtime channe
     const creds = await loadByoCredentials({ fetchImpl: async () => { throw new Error('should not fetch'); } });
     assert.equal(creds.cookieHeader, 'brw=file-fallback');
     assert.equal(creds.csrfToken, 'FILE-CSRF');
+  });
+});
+
+describe('loadByoCredentials — fresh daemon waits for the editor push', () => {
+  const SENTENCE =
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+  let env, tmpHome;
+  beforeEach(() => {
+    env = snapshotEnv();
+    for (const k of ENV_KEYS) delete process.env[k];
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'byo-grace-'));
+    process.env.AIRTABLE_USER_MCP_HOME = tmpHome;
+    clearInjectedCredentials();
+  });
+  afterEach(() => {
+    restoreEnv(env);
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    clearInjectedCredentials();
+  });
+
+  it('cookie injected inside the window -> returns it', async () => {
+    armPushGrace(5000);
+    setTimeout(() => setInjectedCredentials({ authMode: 'byo', cookie: 'brw=pushed', csrf: 'PUSHED-CSRF' }), 50);
+    const t0 = Date.now();
+    const creds = await loadByoCredentials();
+    assert.equal(creds.cookieHeader, 'brw=pushed');
+    assert.equal(creds.csrfToken, 'PUSHED-CSRF');
+    assert.ok(Date.now() - t0 < 1500);
+  });
+
+  it('nothing injected, 150 ms window -> rejects MISSING, message ends with the daemon hint', async () => {
+    armPushGrace(150);
+    const t0 = Date.now();
+    await assert.rejects(
+      () => loadByoCredentials(),
+      (err) => /BYO_CREDENTIALS_MISSING/.test(err.message) && err.message.endsWith(SENTENCE),
+    );
+    assert.ok(Date.now() - t0 >= 120);
+  });
+
+  it('grace never armed -> rejects without delay', async () => {
+    const t0 = Date.now();
+    await assert.rejects(() => loadByoCredentials(), /BYO_CREDENTIALS_MISSING/);
+    assert.ok(Date.now() - t0 < 250);
   });
 });

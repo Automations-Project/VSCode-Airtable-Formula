@@ -33,9 +33,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getHomeDir } from './paths.js';
-import { scrapeCsrf, PAGE_HEADERS, isBotChallenge } from './byo-credentials.js';
+import { scrapeCsrf, PAGE_HEADERS, isBotChallenge, DAEMON_DELIVERY_HINT } from './byo-credentials.js';
 import { scrapeSessionUserId } from './session-user.js';
-import { getInjectedCredentials } from './daemon/cred-store.js';
+import { getInjectedCredentials, waitForPushGrace } from './daemon/cred-store.js';
 import { getProxyDispatcher } from './proxy.js';
 
 const BASE = 'https://airtable.com';
@@ -284,10 +284,26 @@ function resolveCredentials({ email, password, totpSecret }) {
     throw new Error(
       'DIRECT_LOGIN_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=direct-login needs an email + password. ' +
       'Set AIRTABLE_EMAIL and AIRTABLE_PASSWORD (and AIRTABLE_TOTP_SECRET for 2FA accounts), ' +
-      `or write ${path.join(getHomeDir(), 'login.json')} as { "email", "password", "totpSecret"? }.`
+      `or write ${path.join(getHomeDir(), 'login.json')} as { "email", "password", "totpSecret"? }.` +
+      DAEMON_DELIVERY_HINT
     );
   }
   return { email: e, password: p, totpSecret: t || null };
+}
+
+/**
+ * resolveCredentials, but a freshly started daemon gets one chance to receive
+ * the editor's credential push (~1 s after start-up) before the call fails.
+ * Waits only after a MISSING failure; a second failure propagates unchanged.
+ */
+export async function resolveCredentialsWithGrace(params) {
+  try {
+    return resolveCredentials(params);
+  } catch (err) {
+    if (!String(err?.message).startsWith('DIRECT_LOGIN_CREDENTIALS_MISSING')) throw err;
+    await waitForPushGrace();
+    return resolveCredentials(params);
+  }
 }
 
 /**
@@ -324,7 +340,7 @@ function indicatesSso(body) {
  * @returns {Promise<{ cookieHeader: string, csrfToken: string|null, userId: string|null }>}
  */
 export async function directLogin({ email, password, totpSecret, impitFactory, otpFactory } = {}) {
-  const creds = resolveCredentials({ email, password, totpSecret });
+  const creds = await resolveCredentialsWithGrace({ email, password, totpSecret });
   const client = await makeHttpClient(impitFactory);
   const jar = new Map();
 

@@ -4,6 +4,7 @@ import * as fs from 'fs/promises';
 import { existsSync, rmSync } from 'fs';
 import { spawn, execFileSync } from 'child_process';
 import { minutesToIdleParkMs } from '../settings.js';
+import { writeTextAtomic } from '../auto-config/atomic-write.js';
 
 export interface DaemonStatus {
   running: boolean;
@@ -77,6 +78,27 @@ export interface StopResult {
   skippedUnowned?: SweptProcess[];
 }
 
+/**
+ * How the running daemon's transport differs from this editor's settings, one entry per field, as
+ * `authMode=<daemon> (this editor: <setting>)`. The daemon takes these from the environment of the
+ * process that started it, which since 2.3 can be any MCP client. Only fields the daemon actually
+ * reported are compared (`undefined` = unknown, e.g. an older daemon), case-insensitively. Version and
+ * port are deliberately not compared: a daemon can legitimately sit on another port when the configured
+ * one is busy, and `mcp.serverSource` can be `npx`.
+ */
+export function describeDaemonConfigMismatch(
+  health: Record<string, unknown> | null | undefined,
+  settings: { authMode: string; httpClient: string },
+): string[] {
+  const out: string[] = [];
+  for (const key of ['authMode', 'httpClient'] as const) {
+    const reported = health?.[key];
+    if (typeof reported !== 'string' || reported === '') continue;
+    if (reported.toLowerCase() !== settings[key].toLowerCase()) out.push(`${key}=${reported} (this editor: ${settings[key]})`);
+  }
+  return out;
+}
+
 export class DaemonManager implements vscode.Disposable {
   private readonly _onDidChange = new vscode.EventEmitter<DaemonStatus>();
   public readonly onDidChange = this._onDidChange.event;
@@ -110,7 +132,8 @@ export class DaemonManager implements vscode.Disposable {
     private readonly extensionPath: string,
   ) {}
 
-  private async _httpHealthCheck(port: number, bearerToken: string): Promise<boolean> {
+  /** GET /daemon/health with the lockfile bearer and a 2 s budget. null = no answer. */
+  private async _healthRequest(port: number, bearerToken: string): Promise<{ ok: boolean; body: unknown } | null> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2_000);
     try {
@@ -118,11 +141,53 @@ export class DaemonManager implements vscode.Disposable {
         headers: { Authorization: `Bearer ${bearerToken}` },
         signal: controller.signal,
       });
-      return response.ok;
+      const body = response.ok ? await response.json().catch(() => null) : null;
+      return { ok: response.ok, body };
     } catch {
-      return false;
+      return null;
     } finally {
       clearTimeout(timeout);
+    }
+  }
+
+  private async _httpHealthCheck(port: number, bearerToken: string): Promise<boolean> {
+    return (await this._healthRequest(port, bearerToken))?.ok === true;
+  }
+
+  /**
+   * The running daemon's own report (`GET /daemon/health`), or null when there is no healthy daemon
+   * or its answer is not a JSON object. Carries `authMode` / `httpClient`: what the daemon is
+   * ACTUALLY running with, which is whatever environment the process that started it had.
+   */
+  async getDaemonHealth(): Promise<Record<string, unknown> | null> {
+    const status = await this.getDaemonStatus();
+    if (!status.running || !status.healthy || status.port == null || status.bearerToken == null) return null;
+    const res = await this._healthRequest(status.port, status.bearerToken);
+    const body = res?.ok ? res.body : null;
+    return body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null;
+  }
+
+  /** uuid of the daemon a config-mismatch warning was last produced for (one warning per daemon). */
+  private _lastMismatchWarnedUuid: string | null = null;
+
+  /**
+   * The user-facing warning when the running daemon was started with different transport settings than
+   * this editor has, or null. Returns it ONCE per daemon uuid. Never throws: it runs inside the
+   * lockfile-watch chain. A daemon this editor (re)started matches by construction, so it stays quiet.
+   */
+  async takeConfigMismatchWarning(settings: { authMode: string; httpClient: string }): Promise<string | null> {
+    try {
+      const health = await this.getDaemonHealth();
+      if (!health) return null;
+      const diffs = describeDaemonConfigMismatch(health, settings);
+      if (diffs.length === 0) return null;
+      const uuid = typeof health.uuid === 'string' && health.uuid ? health.uuid : (this._status.uuid ?? 'unknown');
+      if (uuid === this._lastMismatchWarnedUuid) return null;
+      this._lastMismatchWarnedUuid = uuid;
+      return `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: ${diffs.join(', ')}. Restart it to apply them.`;
+    } catch (e) {
+      console.warn('[DaemonManager] config mismatch check failed:', e instanceof Error ? e.message : 'unknown error');
+      return null;
     }
   }
 
@@ -200,7 +265,14 @@ export class DaemonManager implements vscode.Disposable {
     // the lockfile-watch chain) keep the window — that is what breaks the runaway loop. The reset is
     // synchronous and before any await, so three concurrent EXPLICIT calls still collapse to one spawn:
     // each resets to 0, then the first to reach the check writes the timestamp and the others suppress.
-    if (!options?.implicit) { this._userStopped = false; this._lastSpawnAt = 0; }
+    if (!options?.implicit) {
+      this._userStopped = false;
+      this._lastSpawnAt = 0;
+      // The on-disk twin of the latch: "I want it on" must also lift the stop sentinel that other
+      // clients read, or a start that fails for a transient reason leaves them all blocked behind
+      // "stopped on purpose". Best-effort — it must never fail a start.
+      try { rmSync(path.join(this.configDir, 'daemon.stopped'), { force: true }); } catch { /* best-effort */ }
+    }
     const deadline = Date.now() + (options?.timeoutMs ?? 15_000);
     let spawnedThisCall = false;
     while (Date.now() < deadline) {
@@ -269,6 +341,32 @@ export class DaemonManager implements vscode.Disposable {
   }
 
   /**
+   * Leave `<configDir>/daemon.stopped` behind after a deliberate user Stop.
+   *
+   * Every stdio MCP client (Claude Code, Windsurf, Devin) now finds OR STARTS the shared daemon, and
+   * refuses to start one only when this file exists. `_userStopped` lives in this process and is
+   * invisible to them, so without the file a Stop lasts until the next request from any attached
+   * client. Same shape the server writes (stop-sentinel.js); `startDaemon()` clears it on the next
+   * start. A failed write must never fail the stop itself — the daemon is already gone — so it is
+   * logged once and swallowed.
+   */
+  private async _writeStopSentinel(daemon: Pick<DaemonStatus, 'pid' | 'uuid'> | null): Promise<void> {
+    if (!this.configDir) return;
+    try {
+      const record = {
+        stoppedAt: new Date().toISOString(),
+        pid: daemon?.pid ?? null,
+        uuid: daemon?.uuid ?? null,
+        by: 'extension',
+        reason: null,
+      };
+      await writeTextAtomic(path.join(this.configDir, 'daemon.stopped'), JSON.stringify(record, null, 2) + '\n');
+    } catch (e) {
+      console.warn('[DaemonManager] could not write the stop sentinel:', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  /**
    * Stop the daemon and only report success once it is actually gone.
    *
    * Mirrors the CLI launcher's stopDaemon semantics: graceful HTTP shutdown
@@ -277,10 +375,31 @@ export class DaemonManager implements vscode.Disposable {
    * escalate to killing the recorded pid when the daemon answers but won't
    * exit, and reclaim stale lockfiles so the UI can't get stuck showing a
    * dead daemon as "running".
+   *
+   * A successful stop also leaves the stop sentinel (see `_writeStopSentinel`) — it is "the user
+   * asked for it to be off". `restartDaemon` passes `writeSentinel: false`: a restart whose start
+   * phase fails or is still in flight must not make every other client report "stopped on purpose".
    */
-  async stopDaemon(): Promise<StopResult> {
+  async stopDaemon(options?: { writeSentinel?: boolean }): Promise<StopResult> {
     this._userStopped = true;
     const status = await this.getDaemonStatus();
+    const writeSentinel = options?.writeSentinel !== false;
+    // BEFORE the shutdown request, not after the lock is gone: in the gap between the daemon releasing
+    // its lock and the file landing, an attached client that gets connection-refused sees no lock and
+    // no sentinel, starts a new daemon, and that daemon's startDaemon() then deletes the sentinel that
+    // arrives a moment later. Readers ignore the file while a healthy daemon exists, so early is safe.
+    if (writeSentinel) await this._writeStopSentinel(status);
+    const result = await this._carryOutStop(status);
+    // The daemon is still running: this was not a stop, so it must not read as one afterwards.
+    if (writeSentinel && !result.stopped) this._removeStopSentinel();
+    return result;
+  }
+
+  private _removeStopSentinel(): void {
+    try { rmSync(path.join(this.configDir, 'daemon.stopped'), { force: true }); } catch { /* best-effort */ }
+  }
+
+  private async _carryOutStop(status: DaemonStatus): Promise<StopResult> {
     if (!status.running) return { stopped: true, forced: false };
 
     // 1) Graceful shutdown request. Distinguish: accepted / rejected (the
@@ -386,6 +505,10 @@ export class DaemonManager implements vscode.Disposable {
       );
     }
     const reason = notes.length > 0 ? notes.join(' ') : undefined;
+
+    // stopDaemon() already left the sentinel when its own stop succeeded; this covers the case where
+    // only the orphan sweep got rid of the daemon.
+    if (!result.stopped && sweep.killed.length > 0) await this._writeStopSentinel(null);
 
     return {
       stopped: result.stopped || sweep.killed.length > 0,
@@ -1180,7 +1303,7 @@ export class DaemonManager implements vscode.Disposable {
   }
 
   async restartDaemon(): Promise<DaemonConnectionInfo> {
-    const stop = await this.stopDaemon();
+    const stop = await this.stopDaemon({ writeSentinel: false });
     if (!stop.stopped) {
       // Proceeding would let ensureDaemon() find the old daemon's lockfile
       // and "restart" by reconnecting to the very process that refused to die.
