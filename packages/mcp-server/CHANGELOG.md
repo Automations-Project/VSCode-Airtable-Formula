@@ -2,6 +2,193 @@
 
 ## [Unreleased]
 
+### Fixed (2026-12-10 — daemon self-heal)
+
+Reported against extension 2.2.3 / server 2.5.1: a client the extension had configured (Claude Code, Devin,
+Windsurf — they all run `~/.airtable-user-mcp/start.mjs`) failed every Airtable call with
+`DIRECT_LOGIN_CREDENTIALS_MISSING` although the credentials were saved in the extension, and
+`manage_daemon action=start` timed out after 15 s with no reason.
+
+- **The bundled server can start its own daemon.** In the extension's single-file bundle esbuild inlines
+  every module into `dist/mcp/index.mjs`, so `import.meta.url` is that one file for every module.
+  `resolveCliEntry()` (`daemon/launcher.js`) returned `../index.js`, which resolves to `dist/index.js`, a
+  file that does not exist; the detached child died with `MODULE_NOT_FOUND` and the parent waited out its
+  whole start timeout. It now tries `./index.mjs` (bundle) and `../index.js` (source / npm) and throws
+  `DAEMON_ENTRY_NOT_FOUND`, listing both paths, when neither exists. Source and npm layouts were never
+  affected, which is why no test caught it; `scripts/smoke-bundled-daemon.mjs` now runs the bundle itself
+  (see below).
+- **A daemon that fails to start says why.** The detached child used to run with `stdio: 'ignore'`, so the
+  only symptom was `Timed out waiting for daemon startup`. Its stderr now goes to
+  `<configDir>/daemon-spawn.log` (mode 0600). Each spawn appends one header line
+  (`--- daemon spawn requested by pid N at <time> ---`) and then the child's output; the file is always
+  opened for append and is emptied only when a spawn finds it larger than 256 KiB. A start failure quotes
+  only what the failed child wrote after its own marker, and says `Last output: (none)` when it wrote
+  nothing, so another client's spawn cannot be mistaken for the cause. Appending matters because several clients can start at
+  once: when each truncated the file, the loser's "Unable to start daemon" overwrote the winner's lines and
+  a later error quoted the wrong process. `ensureDaemon` stops waiting as soon as the child has exited with
+  no daemon running and throws `DAEMON_SPAWN_FAILED`: `Daemon failed to start in <dir> (exit code N). Last
+  output: <last lines of the log>`. A daemon that is still not up at the deadline throws
+  `DAEMON_START_TIMEOUT` with the same output tail.
+- **`npx airtable-user-mcp` starts the shared daemon when none is running.** The stdio entry used to try to
+  attach only when a `daemon.lock` already existed and otherwise served in-process, where the credentials
+  the editor extension holds cannot reach it: the extension pushes them to a running daemon
+  (`POST /daemon/auth-credentials`), in memory, and nowhere else. The entry now calls `reacquireDaemon()`
+  (`daemon/attach-proxy.js`), which returns a healthy daemon, or starts one. Opt out with
+  `AIRTABLE_NO_DAEMON=1`. A daemon you stopped on purpose is respected: nothing starts it quietly, the call
+  fails with `DAEMON_STOPPED` and the process serves in-process, as before. `reacquireDaemon` reads the stop
+  sentinel again immediately before it spawns, so a Stop that lands while it is polling still wins. The
+  `DAEMON_STOPPED` text names who stopped the daemon (from the sentinel's `by`: the editor extension, the CLI
+  or `manage_daemon`) and tells the model to ask the user before starting it again. Only an explicit
+  `manage_daemon` with `action=start` or `restart` clears the sentinel and starts one.
+- **Every deliberate Stop writes the stop sentinel first.** `daemon.stopped` is written BEFORE the daemon is
+  asked to shut down, and removed again if the stop fails. The daemon releases its lock and closes its
+  listener on the way out; with the sentinel written afterwards there is a window with no lock and no
+  sentinel in which an attached client whose request was just refused starts a replacement daemon, and that
+  daemon's `startDaemon()` then deletes the sentinel that arrives a moment later: "Daemon stopped" while a
+  new one runs. Readers ignore the sentinel while a healthy daemon exists, so writing it early costs nothing.
+  This holds for `stopDaemonDeliberately()` in `daemon/launcher.js` (used by `daemon stop`), `doStop` in
+  `daemon/manage.js` (for a `manage_daemon stop` that is not served by the daemon itself; the daemon
+  answering its own stop writes it in `server.js` before closing), and the extension's `stopDaemon()`.
+- **An attached client survives a daemon restart.** The proxy process used to exit the first time a send to
+  the daemon failed, so every restart (Restart in the dashboard, a settings change such as the auth mode,
+  `manage_daemon action=restart`) and every daemon crash cut every other client off until it was restarted by
+  hand. `createDaemonProxy` now finds the daemon again, reconnects, and resends where that is safe. There are
+  three outcomes for a failed send. The daemon answered with an HTTP status other than 401 or 503: it is
+  alive, that one request gets an error naming the status, and the connection is kept. A 401 (a rotated
+  token), a 503 (a daemon that is shutting down; see below) or a connection-level failure: reconnect; the
+  401 and the 503 are refusals made before anything ran. Resend: a message that failed to reach the daemon
+  is resent, except that a `tools/call` is resent only when the failure proves the daemon never received it
+  (connection refused, the 401 or the 503). When a resent `tools/call` fails a second time without proof
+  that it was not delivered, the client gets the "may or may not have completed" answer too. If the connection dropped while a tool call was running, the
+  client gets "the shared daemon went away while <tool> was running, so it may or may not have completed",
+  and the connection is restored for the next call; the proxy cannot tell a read-only tool from a write, and
+  running `create_records` twice would duplicate rows. That answer is given even when the reconnect then
+  fails (the text then appends why), so a write that may have run is never reported as not run. A failed send
+  retires the old connection instead of closing it: closing aborts every other call in flight on it, so a
+  rotated token or one slow call would tell healthy calls the daemon "went away"; the old connection closes
+  when its last call finishes. When no daemon can be reached the client gets a JSON-RPC error naming the
+  cause and saying to call `manage_daemon action=start`. When the client closes its stdin (end, close or
+  error), the proxy first answers the requests still in flight (waiting at most 5 minutes) and then exits,
+  so a client that writes its requests and half-closes stdin still gets every reply.
+- **A vanished daemon is given five seconds to come back before the proxy starts one.** When the daemon
+  disappears under an attached client, the likeliest cause is that someone is restarting it, normally the
+  extension, which stops it and spawns its own with the editor's settings and port. A daemon started from the
+  client runs under that client's launch-time environment and could win the lock, so `reacquireDaemon` takes
+  `waitForOtherMs` (the proxy passes 5000) and polls every 250 ms for someone else's healthy daemon first. The order inside `reacquireDaemon`: a stop on
+  record is refused at once (`DAEMON_STOPPED`) and an explicit `manage_daemon` `start` / `restart` goes
+  straight to starting; the wait runs only when there is no stop on record and no explicit start, and ends
+  immediately if a stop appears during it. The first attach at process start does not wait.
+- **A stop or restart answers the calls still running.** `stop()` in `daemon/server.js` closes idle
+  connections, gives in-flight requests two seconds (`stopGraceMs`), and then closes the remaining
+  connections. Closing a per-request MCP server never settles its pending response in JSON-response mode,
+  so before this a client whose call was running during a stop or restart waited for its own five-minute
+  timeout (and `httpServer.close()` waited on that socket too, delaying a restart's replacement). The
+  client now gets its answer, or "may or may not have completed", within seconds. A daemon that has started
+  closing also refuses new work: `/mcp` answers new requests with HTTP 503 (`daemon_shutting_down`) before
+  any client or browser is created, and `/daemon/health` keeps answering 200 but reports `closing: true`.
+  The refusal exists because a call arriving during shutdown could otherwise start a new session inside
+  the exiting process (in browser mode a new Chromium, on the profile the replacement daemon needs).
+  `getDaemonStatus` counts a closing daemon as running but not healthy, so clients wait for its replacement,
+  while the identity check a force-kill needs (a 200 carrying the uuid) still works for a daemon hung in
+  `stop()`.
+- **An unreadable or half-written `daemon.lock` no longer throws.** `acquire()` creates the file before it
+  writes it, so a client polling at that moment read zero bytes and `getDaemonStatus` threw, which sent the
+  process in-process for life. A lockfile that does not parse and is younger than five seconds now reads as
+  "running, not healthy yet"; an older one is stale and is removed when the caller asked to reclaim stale
+  locks.
+- **An in-process server hands a call to the daemon when only the daemon can serve it.** A process that fell
+  back to in-process serving never used a daemon that appeared later, and `manage_daemon action=start`
+  answered "attached" while the process kept failing. When a tool call fails with
+  `DIRECT_LOGIN_CREDENTIALS_MISSING` or `BYO_CREDENTIALS_MISSING` (and `AIRTABLE_NO_DAEMON` is not set), the
+  server now finds or starts the daemon and forwards that one call to it (`forwardToolCall`). If the call
+  never reached the daemon, the original error is returned with `(Tried the shared daemon instead: <cause>.)`
+  appended. `forwardToolCall` says "could not reach the daemon" only for a refused connection; any other
+  failure after the request was sent (a reset, `terminated`, a timeout) means the tool may have been running,
+  and `forwardFailureText` then leads with "the connection to the daemon dropped while <tool> was running, so
+  it may or may not have completed. Check the result before calling it again." so that the original
+  "credentials missing" cannot be read as "nothing ran". A forwarded call has no timeout of its own: it is
+  bounded by Node fetch's five-minute response-header timeout, because the daemon sends headers only when the
+  call completes.
+- **A new daemon waits for the editor's credential push.** The extension sends credentials about 1 s after it
+  sees a new `daemon.lock`; a call that arrived in that window failed with `*_CREDENTIALS_MISSING` although
+  the credentials were on their way. `startDaemonServer` now opens a 10 s window (`armPushGrace` in
+  `daemon/cred-store.js`). A call that finds credentials missing waits until they are pushed or the window
+  ends, whichever is first, and then looks once more. It waits only after a missing-credentials failure, so
+  a daemon with credentials, or one past the window, answers at once.
+- **The missing-credentials errors say where saved credentials live.** `DIRECT_LOGIN_CREDENTIALS_MISSING`
+  and `BYO_CREDENTIALS_MISSING` listed only the environment variables and files, which a user who saved
+  their login in the editor never set. Both now add that credentials saved in the Airtable Formula editor
+  extension are delivered only to the shared daemon while the editor is running, and to open the editor and
+  call `manage_daemon` with `action="status"` (or `action="start"`). The message prefixes are unchanged.
+- **`manage_daemon action=start` no longer claims to have attached.** When a healthy daemon is already
+  running it returns `noop` with a note that this MCP server process is serving in-process and is not a
+  proxy to it, that calls needing the daemon's credentials are forwarded to it automatically, and that
+  restarting this MCP server attaches fully. The tool description says `start` "reuses" a healthy daemon.
+- **The bundle reports the server's version and provenance.** The version lookup used `../package.json`,
+  which in the bundle is the extension's manifest, so the daemon lockfile and the MCP `initialize` answer
+  reported the extension version (2.2.3) as the server's, and `--version` / `--help` read a manifest that is
+  not there. `src/server-version.js` is now the one resolver: it reads `version.json` (bundle), then
+  `../package.json` only when its `name` is `airtable-user-mcp` (source / npm), else `unknown`. `index.js`,
+  `cli.js`, `daemon/launcher.js` and `daemon/server.js` use it. Separately, `manage_daemon action=status`
+  reported null package name, build time and git SHA for the bundled build because `resolveProvenance` read
+  keys the bundler does not write; it now reads `mcpServerName`, `bundledAt` and `bundledFromGitSha`.
+- **`pnpm build` runs the bundle.** `scripts/smoke-bundled-daemon.mjs` (also `pnpm smoke:bundled-daemon`)
+  starts `packages/extension/dist/mcp/index.mjs` against a temporary config dir with no credentials and
+  fails unless the bundle started its own detached daemon: `daemon.lock` appears, its pid is alive and is not
+  the stdio process, `/daemon/health` answers `ok`, `tools/list` is answered through the proxy, and the
+  lockfile version equals `version.json`. It runs right after `bundle-mcp.mjs` and stops the daemon it
+  started. Against the released 2.2.3 bundle it fails at "no daemon.lock appeared"; on a failure it prints
+  the step that failed, the tail of `daemon-spawn.log` and the server's stderr.
+- **Test hygiene.** Tests that start the server or the CLI as a process now remove every `AIRTABLE_*`
+  variable from the child's environment (`test/scrub-env.js`): `logout` deletes the profile directory named
+  by `AIRTABLE_PROFILE_DIR`, so a test inheriting it from a developer's shell could delete the real browser
+  profile.
+
+### Changed (2026-12-10 — daemon self-heal)
+
+- **`npx airtable-user-mcp` with no daemon running now starts the shared daemon instead of serving
+  in-process.** The daemon is a detached background process that outlives the client that started it; it
+  keeps running after you close that client, and later clients attach to it (and run under its configuration,
+  see "Sharing one daemon across clients" in the README). Set `AIRTABLE_NO_DAEMON=1` for the previous
+  behaviour: one in-process server per client, nothing left running. `AIRTABLE_NO_DAEMON` now also prevents
+  the in-process forwarding described above.
+- **A Stop now sticks.** Because every stdio client starts a daemon when none is running, the stop sentinel
+  `<configDir>/daemon.stopped` is the only thing that makes a deliberate Stop last across processes. It is
+  written by `manage_daemon action=stop` (`by: 'manage_daemon'`), `npx airtable-user-mcp daemon stop`
+  (`by: 'cli'`) and the extension's Stop command and dashboard Stop (`by: 'extension'`), always before the
+  daemon is asked to shut down (see above). It is not written by the extension's restart,
+  `manage_daemon action=restart`, `logout`, or a stop that failed. It is removed when a daemon is started
+  deliberately: `startDaemon()` clears it when it takes the lock, the extension's Start and Restart clear it
+  before they start, and `manage_daemon` `start` / `restart` clear it.
+
+### Known limits (2026-12-10 — daemon self-heal)
+
+- **With the editor closed, a `direct-login` or `byo` daemon has nobody to push credentials to it.** The
+  extension keeps them in SecretStorage and delivers them only to a running daemon, in memory; nothing caches
+  a session on disk. A call then still fails with the missing-credentials error, which now says why. Supply
+  the credentials another way: `login.json` / `credentials.json` in the config directory, or
+  `AIRTABLE_EMAIL` / `AIRTABLE_PASSWORD` / `AIRTABLE_TOTP_SECRET` or `AIRTABLE_COOKIE` in the client's `env`.
+- **A daemon runs under the environment of whichever process started it.** One started by an MCP client uses
+  that client's launch-time `AIRTABLE_AUTH_MODE` and `AIRTABLE_HTTP_CLIENT`, and an automatic port instead of
+  `airtableFormula.mcp.daemonPort` (only the extension's own spawn passes `--port`). The extension re-reads
+  the port from the lockfile and warns once per daemon when `authMode` / `httpClient` differ from its
+  settings; anything else that pinned the fixed port (an HTTP consumer on `127.0.0.1:8723`) must restart the
+  daemon from the dashboard.
+- **With `airtableFormula.mcp.useDaemon` off, a daemon started by a client is never given the editor's
+  credentials:** the extension's credential push and its settings-mismatch warning both return early when
+  that setting is off.
+- **Tool calls that run longer than five minutes fail through the proxy** (Node fetch's response-header
+  timeout; the daemon answers a tool call with plain JSON only when it completes). Long work must be a
+  background job polled by a short call, as `sync_base` does.
+- `daemon-spawn.log` is emptied only past 256 KiB, and a running daemon keeps appending its stderr to it
+  for as long as it lives; it is not rotated.
+- Not fixed here, found while checking bundle-relative paths: the language-server spawn in
+  `daemon/launcher.js` looks for `lsp/index.mjs` and `lsp-server/dist/index.mjs` relative to the module, and
+  neither directory exists in the source tree, so a daemon never starts the TCP language server and logs
+  `airtable-user-lsp binary not found; LSP features unavailable` on every start (into `daemon-spawn.log`).
+  And `login.js` decides it was "invoked directly" by comparing its own `import.meta.url` with `argv[1]`;
+  in the bundle that is also true for `node dist/mcp/index.mjs login`, so the login would run twice.
+
 ### Added (2026-11-07 - `lint_airtable_code`)
 
 - **`lint_airtable_code` tool: offline diagnostics for Airtable code.** Checks a formula, a Scripting-extension

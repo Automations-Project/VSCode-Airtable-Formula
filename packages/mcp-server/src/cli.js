@@ -1,15 +1,10 @@
-import { createRequire } from 'module';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { execFileSync } from 'child_process';
 import { getHomeDir, getProfileDir } from './paths.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
+import { resolveServerVersion } from './server-version.js';
 
 function getVersion() {
-  const pkg = require('../package.json');
-  return pkg.version;
+  return resolveServerVersion();
 }
 
 function printHelp() {
@@ -362,8 +357,14 @@ export async function runCli(args) {
     }
 
     if (subcmd === 'stop') {
-      const { stopDaemon } = await import('./daemon/launcher.js');
-      await stopDaemon({ configDir: process.env.AIRTABLE_USER_MCP_HOME });
+      const { stopDaemonDeliberately } = await import('./daemon/launcher.js');
+      const configDir = process.env.AIRTABLE_USER_MCP_HOME;
+      // Every stdio MCP client now starts the daemon on its own when it finds none;
+      // the sentinel is the only thing that tells them this Stop was deliberate.
+      // Written whether or not a daemon was running (the intent is "stay stopped"),
+      // BEFORE the stop is requested (see stopDaemonDeliberately), and only here:
+      // `logout` also stops the daemon but is not that request.
+      await stopDaemonDeliberately({ configDir, by: 'cli' });
       process.stdout.write('Daemon stopped.\n');
       return true;
     }

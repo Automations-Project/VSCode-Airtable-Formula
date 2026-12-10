@@ -6,6 +6,40 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — external MCP clients lost their Airtable login, and a daemon that failed to start gave no reason (2026-12-10)
+
+- **Clients the extension configured for other tools authenticate again without manual steps.** Claude
+  Code, Devin, Windsurf and the other clients the extension sets up could fail every Airtable call with
+  `DIRECT_LOGIN_CREDENTIALS_MISSING` although your login was saved in the extension, and
+  `manage_daemon` `start` timed out after 15 seconds. The bundled server could not start its shared daemon,
+  and a client only receives your saved credentials from a running daemon. A client now finds that daemon
+  or starts it, and a call that arrives while the daemon is still starting waits for your credentials
+  instead of failing.
+- **Those clients keep working when the daemon restarts.** Restarting the daemon (Restart in the
+  dashboard, a change of authentication mode, `manage_daemon` `restart`) or a daemon crash used to cut every
+  attached client off until you restarted it by hand. The client now reconnects on its next request. A tool
+  call that was running at the moment the daemon went away reports that it may or may not have completed,
+  rather than being run a second time, and it gets that answer within a few seconds of a Stop or Restart.
+- **A daemon that cannot start now tells you why.** The error carries the exit code and the last lines of
+  the daemon's output, which is also kept in `daemon-spawn.log` in the `~/.airtable-user-mcp` folder.
+- **The daemon reports its own version.** It showed the extension's version instead of the MCP server's.
+- **Stop in the dashboard now stays stopped, even while other AI clients are connected.** Those clients
+  start the shared daemon when they find none, so a Stop used to last only until their next request. Stop
+  (the command and the dashboard button) now leaves a `daemon.stopped` marker in the `~/.airtable-user-mcp`
+  folder, written before the daemon is asked to shut down and removed again if the stop fails; the clients
+  respect it, and **Start** (or Restart) lifts it. A client that is told the daemon was stopped on purpose is
+  told to ask you before starting it again. `manage_daemon` `stop` and
+  `airtable-user-mcp daemon stop` do the same, and `manage_daemon` `start` or `airtable-user-mcp daemon start`
+  lift it.
+- **A warning when the running daemon does not use this editor's settings.** Any AI client can start the
+  shared daemon, and it then runs under that client's environment. When the daemon the editor finds reports
+  a different authentication mode or HTTP client than your settings, the editor shows one warning for that
+  daemon with a **Restart daemon** button. It never restarts the daemon by itself. Nothing is shown when the
+  daemon setting `airtableFormula.mcp.useDaemon` is off.
+- Known limit: with the editor closed, a `direct-login` or `byo` daemon cannot receive your saved
+  credentials, so calls still report missing credentials (the message now says why) unless you also provide
+  `login.json` / `credentials.json` or the `AIRTABLE_*` environment variables.
+
 ### Added — MCP clients from add-mcp (2026-11-07)
 
 **Added**

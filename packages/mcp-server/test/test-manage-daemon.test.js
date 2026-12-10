@@ -572,6 +572,40 @@ describe('manage_daemon drives the daemon through its own routes', () => {
       await srv.stop().catch(() => {});
     }
   });
+
+  it('a delegated stop writes the sentinel BEFORE it asks the daemon to shut down', async () => {
+    const { srv } = await startFixtureDaemon(dir);
+    try {
+      let sentinelAtShutdownRequest = null;
+      const request = async (record, path, options) => {
+        if (path === '/daemon/shutdown') sentinelAtShutdownRequest = readStopSentinel({ configDir: dir });
+        return adminRequest(record, path, options);
+      };
+      const out = await manageDaemon({ action: 'stop' }, { configDir: dir, auth: fakeAuth(), request });
+      assert.equal(out.stopped, true);
+      assert.ok(
+        sentinelAtShutdownRequest,
+        'the daemon releases its lock while shutting down; a sentinel written after that leaves a window in which a client restarts it',
+      );
+      assert.equal(sentinelAtShutdownRequest.by, 'manage_daemon');
+    } finally {
+      await srv.stop().catch(() => {});
+    }
+  });
+
+  it('a delegated stop whose shutdown request fails leaves no sentinel and rethrows', async () => {
+    const { srv } = await startFixtureDaemon(dir);
+    try {
+      const request = async () => { throw new Error('Daemon admin request failed (500): boom'); };
+      await assert.rejects(
+        manageDaemon({ action: 'stop' }, { configDir: dir, auth: fakeAuth(), request }),
+        /boom/,
+      );
+      assert.equal(readStopSentinel({ configDir: dir }), null, 'nothing was stopped, so nothing may be held stopped');
+    } finally {
+      await srv.stop().catch(() => {});
+    }
+  });
 });
 
 // ─── stop sentinel ────────────────────────────────────────────

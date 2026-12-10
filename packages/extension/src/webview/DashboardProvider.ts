@@ -251,7 +251,32 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
     void this._initLockfileWatch();
     // A daemon already running at activation (byo/direct-login) needs its creds delivered
     // without waiting for the dashboard to open. setAuthManager runs first, so authManager is set.
-    void this._pushDaemonCredsIfNeeded();
+    void this._pushDaemonCredsIfNeeded().then(() => this._warnOnDaemonConfigMismatch());
+  }
+
+  /**
+   * Any MCP client can start the shared daemon now, and it runs under THAT process's environment, so the
+   * daemon this editor adopts may not be using this editor's authMode / httpClient (credentials pushed to
+   * it are then silently ignored). Visibility, not refusal: say so once per daemon and offer the restart;
+   * never restart on our own. Never throws — it runs inside the lockfile-watch chain.
+   */
+  private async _warnOnDaemonConfigMismatch(): Promise<void> {
+    try {
+      const dm = this._daemonManager;
+      const mcp = getSettings().mcp;
+      if (!dm || !mcp.useDaemon) return;
+      const message = await dm.takeConfigMismatchWarning({ authMode: mcp.authMode, httpClient: mcp.httpClient });
+      if (!message) return;
+      // Not awaited: the toast stays up until dismissed, and the callers chain more work behind us.
+      void Promise.resolve(vscode.window.showWarningMessage(message, 'Restart daemon')).then(async (choice) => {
+        if (choice !== 'Restart daemon') return;
+        try { await dm.restartDaemon(); } catch (err) {
+          vscode.window.showErrorMessage(`Daemon restart failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
+    } catch (err) {
+      console.warn('[DashboardProvider] daemon config check failed:', err instanceof Error ? err.message : 'unknown error');
+    }
   }
 
   /** The MCP-definitions change emitter — firing it makes VS Code re-provision the MCP servers,
@@ -280,7 +305,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
             // also loses the daemon's in-memory creds — re-deliver them FIRST (push-then-sync), so the
             // daemon has creds before VS Code reconnects on the (possibly new) port.
             if (!this._daemonStarting) {
-              void (async () => { await this._pushDaemonCredsIfNeeded(); await this._syncMcpDefinition(); })();
+              void (async () => { await this._pushDaemonCredsIfNeeded(); await this._syncMcpDefinition(); await this._warnOnDaemonConfigMismatch(); })();
             }
           }, 250);
         }
@@ -1189,7 +1214,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
           // A (re)start with an ephemeral daemonPort (default 0) yields a NEW port —
           // fire mcpChanged so VS Code re-queries the definition provider and rebuilds
           // the HTTP URI from the current daemon.lock, instead of keeping the stale one.
-          .then(async () => { this._daemonStarting = false; void this._initLockfileWatch(); await this._pushDaemonCredsIfNeeded(); await this._fireMcpChanged(); return this.pushState(); })
+          .then(async () => { this._daemonStarting = false; void this._initLockfileWatch(); await this._pushDaemonCredsIfNeeded(); await this._warnOnDaemonConfigMismatch(); await this._fireMcpChanged(); return this.pushState(); })
           .catch(err => {
             this._daemonStarting = false;
             vscode.window.showErrorMessage(`Daemon start failed: ${err instanceof Error ? err.message : String(err)}`);
