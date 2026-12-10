@@ -222,7 +222,7 @@ describe('loadByoCredentials — injected in-memory store (daemon runtime channe
 
 describe('loadByoCredentials — fresh daemon waits for the editor push', () => {
   const SENTENCE =
-    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
   let env, tmpHome;
   beforeEach(() => {
     env = snapshotEnv();
@@ -270,7 +270,7 @@ describe('loadByoCredentials — fresh daemon waits for the editor push', () => 
 
 describe('loadByoCredentials — the secure-store slot', () => {
   const HINT =
-    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
   const MISSING =
     'BYO_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=byo requires a session cookie, but none was found. ' +
     'Save it once with `npx airtable-user-mcp credentials set --mode byo` (kept in the operating system\'s secret store), ' +

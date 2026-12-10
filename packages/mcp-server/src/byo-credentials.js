@@ -76,7 +76,7 @@ export function isBotChallenge(html) {
 // to the shared daemon in memory; a stdio server never sees them. Without this
 // sentence the error points only at env/files the user never set up.
 export const DAEMON_DELIVERY_HINT =
-  ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or action="start").';
+  ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
 
 /**
  * Trailing clause for a *_CREDENTIALS_MISSING message when the secret store holds

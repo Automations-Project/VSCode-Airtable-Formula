@@ -12,6 +12,7 @@ import {
   TOOL_CATEGORIES,
   CATEGORY_LABELS,
   BUILTIN_PROFILES,
+  ALWAYS_ON_ACTIONS,
 } from '../src/tool-config.js';
 
 // Sandbox the WHOLE file: switchProfile()/toggleTool()/toggleCategory() all
@@ -409,5 +410,218 @@ describe('legacy on-disk custom config — new categories must not silently wide
 
     assert.ok(mgr.enabledToolNames().has('sync_base'));
     assert.equal(notifyCount, 1, 'tools/list_changed must fire — the category actually changed');
+  });
+});
+
+// ─── manage_daemon: status and doctor in every profile ────────────────────
+
+const ALL_ACTIONS = ['status', 'start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate', 'doctor'];
+const ALWAYS_ON = ['status', 'doctor'];
+const NEW_PARAGRAPH = (profile) =>
+  `In the active profile ("${profile}") only action="status" and action="doctor" are available. ` +
+  'The other actions need the "daemon" tool category.';
+
+/** A stand-in shaped like the real definition (an 8-value enum, annotations, sibling properties). */
+function daemonDef() {
+  return {
+    name: 'manage_daemon',
+    description: 'Inspect and control the MCP daemon.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...ALL_ACTIONS], description: 'What to do.' },
+        probe: { type: 'boolean', description: 'doctor only.' },
+      },
+      required: ['action'],
+    },
+  };
+}
+const toolsList = () => [{ name: 'get_base_schema', description: 'x' }, daemonDef(), { name: 'create_table', description: 'y' }];
+
+/** A manager loaded from a real tools-config.json in a private temporary home. */
+async function managerFor(config) {
+  const prev = process.env.AIRTABLE_USER_MCP_HOME;
+  const home = join(tmpdir(), `tool-config-always-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  await mkdir(home, { recursive: true });
+  process.env.AIRTABLE_USER_MCP_HOME = home;
+  try {
+    await writeFile(join(home, 'tools-config.json'), JSON.stringify(config), 'utf8');
+    const mgr = new ToolConfigManager();
+    await mgr.load();
+    return mgr;
+  } finally {
+    if (prev === undefined) delete process.env.AIRTABLE_USER_MCP_HOME;
+    else process.env.AIRTABLE_USER_MCP_HOME = prev;
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+// Every way manage_daemon can be off.
+const OFF_CONFIGS = {
+  'read-only': { activeProfile: 'read-only' },
+  'safe-write': { activeProfile: 'safe-write' },
+  'custom with no key for the tool': { activeProfile: 'custom', customTools: { get_base_schema: true } },
+  'custom with an explicit false': { activeProfile: 'custom', customTools: { manage_daemon: false } },
+  'an unknown profile name (fails closed)': { activeProfile: 'totally-bogus' },
+};
+
+describe('ALWAYS_ON_ACTIONS', () => {
+  it('lists exactly status and doctor for manage_daemon, and is frozen', () => {
+    assert.deepEqual(ALWAYS_ON_ACTIONS, { manage_daemon: ALWAYS_ON });
+    assert.ok(Object.isFrozen(ALWAYS_ON_ACTIONS));
+    assert.ok(Object.isFrozen(ALWAYS_ON_ACTIONS.manage_daemon));
+  });
+
+  it('changes neither the category nor the profile membership of manage_daemon (counts stay 11 / 55 / 73)', async () => {
+    assert.equal(TOOL_CATEGORIES.manage_daemon, 'daemon');
+    for (const name of ['read-only', 'safe-write']) assert.ok(!BUILTIN_PROFILES[name].categories.includes('daemon'));
+    const counts = {};
+    for (const profile of ['read-only', 'safe-write', 'full']) {
+      counts[profile] = (await managerFor({ activeProfile: profile })).enabledToolNames().size;
+    }
+    assert.deepEqual(counts, { 'read-only': 11, 'safe-write': 55, full: 73 });
+    for (const [label, config] of Object.entries(OFF_CONFIGS)) {
+      const mgr = await managerFor(config);
+      assert.ok(!mgr.isToolEnabled('manage_daemon'), `${label}: still not enabled`);
+      assert.ok(!mgr.enabledToolNames().has('manage_daemon'), label);
+    }
+  });
+});
+
+describe('filterTools(): the restricted manage_daemon', () => {
+  for (const [label, config] of Object.entries(OFF_CONFIGS)) {
+    it(`${label}: lists manage_daemon with only status and doctor, in its original position`, async () => {
+      const mgr = await managerFor(config);
+      const source = toolsList();
+      const snapshot = JSON.parse(JSON.stringify(source));
+      const listed = mgr.filterTools(source);
+      const names = listed.map((t) => t.name);
+      assert.ok(names.includes('manage_daemon'), names.join(','));
+      assert.ok(!names.includes('create_table') || mgr.isToolEnabled('create_table'));
+      // Original order: get_base_schema (if listed) comes before manage_daemon.
+      assert.ok(names.indexOf('manage_daemon') === names.length - (names.includes('create_table') ? 2 : 1));
+
+      const tool = listed.find((t) => t.name === 'manage_daemon');
+      assert.deepEqual(tool.inputSchema.properties.action.enum, ALWAYS_ON);
+      assert.ok(
+        tool.description.endsWith(`\n\n${NEW_PARAGRAPH(mgr.activeProfile)}`),
+        'description ends with the new paragraph: ' + tool.description,
+      );
+      assert.ok(tool.description.startsWith('Inspect and control the MCP daemon.'));
+      // Nothing else changes.
+      assert.deepEqual(tool.annotations, snapshot[1].annotations);
+      assert.deepEqual(tool.inputSchema.properties.probe, snapshot[1].inputSchema.properties.probe);
+      assert.deepEqual(tool.inputSchema.required, ['action']);
+      assert.equal(tool.inputSchema.properties.action.type, 'string');
+      assert.equal(tool.inputSchema.properties.action.description, 'What to do.');
+      // The source definition was not mutated.
+      assert.deepEqual(source, snapshot);
+      assert.deepEqual(source[1].inputSchema.properties.action.enum, ALL_ACTIONS);
+    });
+  }
+
+  it('the description names the active profile it was built for', async () => {
+    const mgr = await managerFor({ activeProfile: 'read-only' });
+    const tool = mgr.filterTools(toolsList()).find((t) => t.name === 'manage_daemon');
+    assert.match(tool.description, /In the active profile \("read-only"\) only action="status" and action="doctor" are available\. The other actions need the "daemon" tool category\.$/);
+  });
+
+  it('full: the very same definition object comes back, with all eight actions', async () => {
+    const mgr = await managerFor({ activeProfile: 'full' });
+    const source = toolsList();
+    const listed = mgr.filterTools(source);
+    assert.equal(listed.length, 3);
+    assert.strictEqual(listed[1], source[1]);
+    assert.deepEqual(listed[1].inputSchema.properties.action.enum, ALL_ACTIONS);
+    assert.ok(!listed[1].description.includes('In the active profile'));
+  });
+
+  it('a custom profile that turns the tool on lists the original too', async () => {
+    const mgr = await managerFor({ activeProfile: 'custom', customTools: { manage_daemon: true } });
+    const source = toolsList();
+    assert.strictEqual(mgr.filterTools(source).find((t) => t.name === 'manage_daemon'), source[1]);
+  });
+
+  it('a tool without always-on actions is still omitted when off, and an unlisted name such as "constructor" is not matched', async () => {
+    const mgr = await managerFor({ activeProfile: 'read-only' });
+    const names = mgr.filterTools([{ name: 'delete_table' }, { name: 'constructor' }, { name: '__proto__' }, { name: 'toString' }]).map((t) => t.name);
+    assert.deepEqual(names, []);
+  });
+});
+
+describe('callRefusal(): the single gate for tools/call', () => {
+  const REFUSED = (action, profile) =>
+    `Action "${action}" of manage_daemon is not available in the active profile ("${profile}"): only status and doctor are. ` +
+    'The other actions need the "daemon" tool category, which is off. Ask the user before enabling it with manage_tools.';
+
+  it('an enabled tool runs, whatever its arguments', async () => {
+    const full = await managerFor({ activeProfile: 'full' });
+    assert.equal(full.callRefusal('manage_daemon', { action: 'stop' }), null);
+    assert.equal(full.callRefusal('manage_daemon', undefined), null);
+    assert.equal(full.callRefusal('delete_table', {}), null);
+    const safe = await managerFor({ activeProfile: 'safe-write' });
+    assert.equal(safe.callRefusal('create_table', {}), null);
+    assert.equal(safe.callRefusal('manage_tools', { action: 'list_profiles' }), null);
+  });
+
+  for (const [label, config] of Object.entries(OFF_CONFIGS)) {
+    it(`${label}: status and doctor run; every other action, a missing or an unknown one is refused with the exact text`, async () => {
+      const mgr = await managerFor(config);
+      for (const action of ALWAYS_ON) assert.equal(mgr.callRefusal('manage_daemon', { action }), null, action);
+      assert.equal(mgr.callRefusal('manage_daemon', { action: 'doctor', probe: true }), null);
+      for (const action of ['start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate', 'frobnicate', 'STATUS', 'status ']) {
+        assert.equal(mgr.callRefusal('manage_daemon', { action }), REFUSED(action, mgr.activeProfile), action);
+      }
+      // Missing action (no args, empty args, null args, a non-string action).
+      for (const args of [undefined, null, {}, { action: undefined }, { action: 7 }, { action: ['status'] }, { action: { toString: 'status' } }]) {
+        assert.equal(mgr.callRefusal('manage_daemon', args), REFUSED('(none)', mgr.activeProfile), JSON.stringify(args));
+      }
+    });
+
+    it(`${label}: an ordinary disabled tool keeps the old text`, async () => {
+      const mgr = await managerFor(config);
+      const name = mgr.isToolEnabled('delete_table') ? 'sync_base' : 'delete_table';
+      assert.equal(
+        mgr.callRefusal(name, { action: 'status' }),
+        `Tool "${name}" is currently disabled. Active profile: "${mgr.activeProfile}". Use manage_tools to change profile or re-enable this tool.`,
+      );
+    });
+  }
+
+  it('a name that merely exists on Object.prototype is an ordinary disabled tool', async () => {
+    const mgr = await managerFor({ activeProfile: 'read-only' });
+    for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      assert.match(mgr.callRefusal(name, { action: 'status' }), /^Tool ".*" is currently disabled\./);
+    }
+  });
+
+  it('a very long action name is cut in the refusal rather than echoed whole', async () => {
+    const mgr = await managerFor({ activeProfile: 'safe-write' });
+    const text = mgr.callRefusal('manage_daemon', { action: 'x'.repeat(5000) });
+    assert.ok(text.length < 500, text.length);
+  });
+});
+
+describe('getToolStatus(): always-on actions', () => {
+  it('the manage_daemon row carries alwaysOnActions and every other row is unchanged', async () => {
+    for (const [label, config] of [['safe-write', { activeProfile: 'safe-write' }], ['full', { activeProfile: 'full' }]]) {
+      const status = (await managerFor(config)).getToolStatus();
+      assert.equal(status.length, 73);
+      const row = status.find((r) => r.name === 'manage_daemon');
+      assert.deepEqual(row.alwaysOnActions, ALWAYS_ON, label);
+      assert.equal(row.category, 'daemon');
+      assert.equal(row.enabled, label === 'full');
+      for (const other of status.filter((r) => r.name !== 'manage_daemon')) {
+        assert.ok(!('alwaysOnActions' in other), other.name);
+        assert.deepEqual(Object.keys(other), ['name', 'category', 'categoryLabel', 'enabled']);
+      }
+    }
+  });
+
+  it('the row holds a copy, not the frozen table itself', async () => {
+    const row = (await managerFor({ activeProfile: 'safe-write' })).getToolStatus().find((r) => r.name === 'manage_daemon');
+    row.alwaysOnActions.push('stop');
+    assert.deepEqual(ALWAYS_ON_ACTIONS.manage_daemon, ALWAYS_ON);
   });
 });

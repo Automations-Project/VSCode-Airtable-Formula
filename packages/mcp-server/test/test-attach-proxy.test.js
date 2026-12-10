@@ -10,6 +10,9 @@ import {
 
 // Fakes only: no process, no socket, no real daemon.
 
+// What a DAEMON_STOPPED text tells the reader to do: a way that works in every profile.
+const TO_START = 'To start it: manage_daemon with action="start" (needs the "daemon" tool category), the Start button in the editor\'s Airtable dashboard, or `npx airtable-user-mcp daemon start`.';
+
 const TOKEN = 'tok-SECRET-0123456789abcdef';
 
 function connection(tag, token = TOKEN) {
@@ -54,7 +57,7 @@ describe('reacquireDaemon', () => {
         assert.equal(err.code, 'DAEMON_STOPPED');
         assert.equal(
           err.message,
-          'the shared daemon was stopped on purpose (with manage_daemon action="stop"). Ask the user before starting it again; to start it, call manage_daemon with action="start".',
+          'the shared daemon was stopped on purpose (with manage_daemon action="stop"). Ask the user before starting it again. ' + TO_START,
         );
         return true;
       },
@@ -75,7 +78,7 @@ describe('reacquireDaemon', () => {
       await assert.rejects(
         () => reacquireDaemon({ configDir: '/x', msg: null, deps: f.deps }),
         (err) => err.code === 'DAEMON_STOPPED' && err.message ===
-          `the shared daemon was stopped on purpose (${who}). Ask the user before starting it again; to start it, call manage_daemon with action="start".`,
+          `the shared daemon was stopped on purpose (${who}). Ask the user before starting it again. ${TO_START}`,
       );
     });
   }
@@ -86,7 +89,7 @@ describe('reacquireDaemon', () => {
     await assert.rejects(
       () => reacquireDaemon({ configDir: '/x', msg: null, deps: f.deps }),
       (err) => err.code === 'DAEMON_STOPPED' && err.message ===
-        'the shared daemon was stopped on purpose (from the editor extension, at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start".',
+        'the shared daemon was stopped on purpose (from the editor extension, at 2026-12-10T09:30:00.000Z). Ask the user before starting it again. ' + TO_START,
     );
   });
 
@@ -227,6 +230,68 @@ describe('reacquireDaemon', () => {
     assert.equal(f.calls.ensureDaemon.length, 0);
   });
 
+  describe('explicitStartAllowed: a start the tool gate will refuse is not an explicit start', () => {
+    for (const action of ['start', 'restart']) {
+      it(`allowed=false + sentinel + no daemon + manage_daemon ${action}: DAEMON_STOPPED, sentinel kept, nothing spawned`, async () => {
+        const f = fakeDeps({ sentinel: true });
+        f.deps.spawnDaemon = async () => assert.fail('must not spawn');
+        await assert.rejects(
+          () => reacquireDaemon({
+            configDir: '/x', msg: toolCall('manage_daemon', { action }), explicitStartAllowed: () => false, deps: f.deps,
+          }),
+          (err) => err.code === 'DAEMON_STOPPED' && err.message.endsWith(' Ask the user before starting it again. ' + TO_START),
+        );
+        assert.equal(f.sentinelPresent(), true, 'the user\'s Stop must survive');
+        assert.equal(f.calls.clearStopSentinel, 0);
+        assert.equal(f.calls.ensureDaemon.length, 0);
+      });
+    }
+
+    it('allowed=false is also refused when the answer is a promise, and when the check throws', async () => {
+      for (const check of [async () => false, () => { throw new Error('config unreadable'); }, async () => { throw new Error('x'); }]) {
+        const f = fakeDeps({ sentinel: true });
+        await assert.rejects(
+          () => reacquireDaemon({ configDir: '/x', msg: toolCall('manage_daemon', { action: 'start' }), explicitStartAllowed: check, deps: f.deps }),
+          (err) => err.code === 'DAEMON_STOPPED',
+        );
+        assert.equal(f.sentinelPresent(), true);
+        assert.equal(f.calls.ensureDaemon.length, 0);
+      }
+    });
+
+    it('allowed=false with no stop on record behaves like any other message (the courtesy wait applies)', async () => {
+      const f = fakeDeps();
+      let slept = 0;
+      f.deps.sleep = async () => { slept++; };
+      await reacquireDaemon({
+        configDir: '/x', msg: toolCall('manage_daemon', { action: 'start' }), waitForOtherMs: 500, explicitStartAllowed: () => false, deps: f.deps,
+      });
+      assert.equal(slept, 2, 'waited for someone else\'s daemon, as for a non-start message');
+    });
+
+    for (const [label, allowed] of [['() => true', () => true], ['async () => true', async () => true], ['absent', undefined]]) {
+      it(`allowed=${label}: today's behaviour (sentinel cleared, daemon started)`, async () => {
+        const f = fakeDeps({ sentinel: true });
+        const conn = await reacquireDaemon({
+          configDir: '/x', msg: toolCall('manage_daemon', { action: 'start' }), explicitStartAllowed: allowed, deps: f.deps,
+        });
+        assert.equal(conn.tag, 'ensured');
+        assert.equal(f.sentinelPresent(), false);
+        assert.equal(f.calls.ensureDaemon.length, 1);
+      });
+    }
+
+    it('the check is not asked for messages that are not a manage_daemon start', async () => {
+      const f = fakeDeps({ sentinel: true });
+      await assert.rejects(
+        () => reacquireDaemon({
+          configDir: '/x', msg: toolCall('manage_daemon', { action: 'status' }), explicitStartAllowed: () => assert.fail('not asked'), deps: f.deps,
+        }),
+        (err) => err.code === 'DAEMON_STOPPED',
+      );
+    });
+  });
+
   it('a start request for another tool does not lift the sentinel', async () => {
     const f = fakeDeps({ sentinel: true });
     await assert.rejects(
@@ -285,7 +350,7 @@ function fakeStdio() {
 const tick = () => new Promise((r) => setImmediate(r));
 async function settle() { for (let i = 0; i < 10; i++) await tick(); }
 
-function harness({ transports, reacquire }) {
+function harness({ transports, reacquire, explicitStartAllowed }) {
   const stdio = fakeStdio();
   const logs = [];
   const connects = [];
@@ -299,6 +364,7 @@ function harness({ transports, reacquire }) {
       return t;
     },
     reacquire,
+    explicitStartAllowed,
     log: (line) => logs.push(line),
   });
   return { stdio, logs, connects, proxy };
@@ -355,7 +421,7 @@ describe('createDaemonProxy', () => {
     assert.equal(reply.id, 11);
     assert.equal(reply.error.code, -32000);
     assert.match(reply.error.message, /^airtable-user-mcp: the shared daemon is unavailable \(/);
-    assert.match(reply.error.message, /\)\. Call manage_daemon with action="start", or restart this MCP server\.$/);
+    assert.match(reply.error.message, /\)\. Restart this MCP server, or call manage_daemon with action="start" \(needs the "daemon" tool category\)\.$/);
     assert.ok(!reply.error.message.includes('\n'), 'cause collapsed to one line');
     assert.match(reply.error.message, /\(exit code 1\)\. \| Last output: boom/);
 
@@ -695,7 +761,7 @@ describe('createDaemonProxy: what is resent and what is not', () => {
 
   it('a Stop pressed while a write was running: still "may or may not have completed", with the stop as the cause', async () => {
     const t1 = fakeTransport({ failSend: reset() });
-    const stopped = Object.assign(new Error('the shared daemon was stopped on purpose (from the editor extension). Ask the user before starting it again; to start it, call manage_daemon with action="start".'), { code: 'DAEMON_STOPPED' });
+    const stopped = Object.assign(new Error('the shared daemon was stopped on purpose (from the editor extension). Ask the user before starting it again. ' + TO_START), { code: 'DAEMON_STOPPED' });
     const h = harness({ transports: [t1], reacquire: async () => { throw stopped; } });
     await h.proxy.start();
     h.stdio.onmessage({ ...CALL, id: 3 });
@@ -707,7 +773,7 @@ describe('createDaemonProxy: what is resent and what is not', () => {
 
   it('a DAEMON_STOPPED for a plain request is sent alone, without "or restart this MCP server"', async () => {
     const t1 = fakeTransport({ failSend: refused() });
-    const msg = 'the shared daemon was stopped on purpose (with the CLI (daemon stop)). Ask the user before starting it again; to start it, call manage_daemon with action="start".';
+    const msg = 'the shared daemon was stopped on purpose (with the CLI (daemon stop)). Ask the user before starting it again. ' + TO_START;
     const h = harness({ transports: [t1], reacquire: async () => { throw Object.assign(new Error(msg), { code: 'DAEMON_STOPPED' }); } });
     await h.proxy.start();
     h.stdio.onmessage({ ...LIST, id: 1 });
@@ -834,7 +900,7 @@ describe('createDaemonProxy: what is resent and what is not', () => {
         seen.push(msg.id);
         await settle();
         if (msg.params?.name === 'manage_daemon') return connection('second');
-        throw Object.assign(new Error('the shared daemon was stopped on purpose (with manage_daemon action="stop"). Ask the user before starting it again; to start it, call manage_daemon with action="start".'), { code: 'DAEMON_STOPPED' });
+        throw Object.assign(new Error('the shared daemon was stopped on purpose (with manage_daemon action="stop"). Ask the user before starting it again. ' + TO_START), { code: 'DAEMON_STOPPED' });
       },
     });
     await h.proxy.start();
@@ -843,6 +909,48 @@ describe('createDaemonProxy: what is resent and what is not', () => {
     for (let i = 0; i < 6; i++) await settle();
     assert.deepEqual(seen, [1, 2]);
     assert.match(h.stdio.sent.find((m) => m.id === 1).error.message, /stopped on purpose/);
+    assert.deepEqual(h.stdio.sent.find((m) => m.id === 2), { jsonrpc: '2.0', id: 2, result: { from: 'second' } });
+  });
+});
+
+describe('createDaemonProxy: a manage_daemon start the gate refuses', () => {
+  const stoppedErr = () => Object.assign(new Error('the shared daemon was stopped on purpose (with manage_daemon action="stop"). Ask the user before starting it again. ' + TO_START), { code: 'DAEMON_STOPPED' });
+  const startMsg = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'manage_daemon', arguments: { action: 'start' } } };
+
+  it('does not get its own second recovery when explicitStartAllowed says no', async () => {
+    const t1 = fakeTransport({ failSend: refused() });
+    const seen = [];
+    const h = harness({
+      transports: [t1],
+      explicitStartAllowed: () => false,
+      reacquire: async (msg) => { seen.push(msg.id); throw stoppedErr(); },
+    });
+    await h.proxy.start();
+    h.stdio.onmessage(startMsg);
+    for (let i = 0; i < 6; i++) await settle();
+    assert.deepEqual(seen, [2], 'one recovery, refused, no retry as an explicit start');
+    const reply = h.stdio.sent.find((m) => m.id === 2);
+    assert.equal(reply.error.code, -32000);
+    assert.equal(reply.error.message, 'airtable-user-mcp: ' + stoppedErr().message);
+  });
+
+  it('keeps today\'s second recovery when explicitStartAllowed says yes', async () => {
+    const t1 = fakeTransport({ failSend: refused() });
+    const t2 = fakeTransport();
+    const seen = [];
+    const h = harness({
+      transports: [t1, t2],
+      explicitStartAllowed: async () => true,
+      reacquire: async (msg) => {
+        seen.push(msg.id);
+        if (seen.length === 1) throw stoppedErr();
+        return connection('second');
+      },
+    });
+    await h.proxy.start();
+    h.stdio.onmessage(startMsg);
+    for (let i = 0; i < 6; i++) await settle();
+    assert.deepEqual(seen, [2, 2]);
     assert.deepEqual(h.stdio.sent.find((m) => m.id === 2), { jsonrpc: '2.0', id: 2, result: { from: 'second' } });
   });
 });
@@ -918,7 +1026,7 @@ describe('createDaemonProxy: drain, logging', () => {
     h.stdio.onmessage({ ...LIST, id: 1 });
     await settle();
     assert.ok(!h.stdio.sent[0].error.message.includes('.).'), h.stdio.sent[0].error.message);
-    assert.match(h.stdio.sent[0].error.message, /startup in \/x\)\. Call manage_daemon/);
+    assert.match(h.stdio.sent[0].error.message, /startup in \/x\)\. Restart this MCP server, or call manage_daemon/);
   });
 });
 
@@ -983,12 +1091,12 @@ describe('forwardFailureText (what the in-process catch returns)', () => {
 
   it('a daemon stopped on purpose leads with the real reason, whole, and drops the missing-credentials advice', () => {
     const stopped = Object.assign(
-      new Error('the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start".'),
+      new Error('the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again. ' + TO_START),
       { code: 'DAEMON_STOPPED' },
     );
     assert.equal(
       forwardFailureText('list_tables', original, stopped),
-      'Error in list_tables: the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start". (This server found no credentials of its own either.)',
+      'Error in list_tables: the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again. ' + TO_START + ' (This server found no credentials of its own either.)',
     );
     assert.ok(!forwardFailureText('list_tables', original, stopped).includes('DIRECT_LOGIN_CREDENTIALS_MISSING'));
   });

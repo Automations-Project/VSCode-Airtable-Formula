@@ -660,7 +660,7 @@
           "scope": "application",
           "type": "boolean",
           "default": false,
-          "description": "Daemon Control tool: manage_daemon (inspect and administer the MCP daemon itself — not Airtable). action=status is read-only and reports daemon liveness, transport, uptime, tunnel URL and the live session/browser state; action=doctor is a read-only health check (daemon, server version, configuration, credentials, Airtable session) that says what to fix; start, restart, stop, tunnel_enable, tunnel_disable and token_rotate control the running process. Off by default: this lets an AI agent stop or restart the server it is talking through."
+          "description": "Gates the control actions of the manage_daemon tool (inspect and administer the MCP daemon itself — not Airtable): start, restart, stop, tunnel_enable, tunnel_disable and token_rotate. Off by default: these let an AI agent stop or restart the server it is talking through. action=status (read-only: daemon liveness, transport, uptime, tunnel URL, the live session/browser state) and action=doctor (a read-only health check that says what to fix) are always available, whatever this is set to."
         },
         "airtableFormula.mcp.categories.localWrite": {
           "scope": "application",

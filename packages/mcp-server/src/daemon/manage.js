@@ -55,6 +55,12 @@ const LOCAL_ONLY_ACTIONS = Object.freeze(new Set([
 
 const CLI = 'npx airtable-user-mcp';
 
+// A fix that tells a model to call a CONTROL action must also name a way that works when
+// the "daemon" tool category is off (the default safe-write profile refuses these actions;
+// only status and doctor are always available). There is no CLI restart: stop, then start.
+const START_VIA = `manage_daemon with action="start" (needs the "daemon" tool category; otherwise \`${CLI} daemon start\`)`;
+const RESTART_VIA = `manage_daemon with action="restart" (needs the "daemon" tool category; otherwise \`${CLI} daemon stop\` then \`${CLI} daemon start\`)`;
+
 /** What to run instead, per action, when a tunnel caller is refused. */
 const LOCAL_ONLY_HINT = Object.freeze({
   start:          `\`${CLI} daemon start\``,
@@ -125,7 +131,7 @@ export async function manageDaemon(params = {}, deps = {}) {
     return refusal(
       action,
       `"${action}" is local-only and this request arrived through the tunnel. A tunnel caller can reach /mcp and nothing else; daemon administration stays on the loopback plane.`,
-      `${LOCAL_ONLY_HINT[action]} — on the machine hosting the daemon. From there, manage_daemon action="${action}" also works.`,
+      `${LOCAL_ONLY_HINT[action]} — on the machine hosting the daemon. From there, manage_daemon action="${action}" also works when the "daemon" tool category is on.`,
     );
   }
 
@@ -704,7 +710,7 @@ function checkLockfile(ctx) {
       ? {
           status: 'warn',
           detail: 'The lockfile is stale: the daemon it names is gone or no longer answers as itself.',
-          fix: 'Call manage_daemon with action="start"; it reclaims a stale lockfile.',
+          fix: `Call ${START_VIA}; it reclaims a stale lockfile.`,
         }
       : { status: 'pass', detail: 'A valid lockfile is present.' };
   }
@@ -712,14 +718,14 @@ function checkLockfile(ctx) {
     return {
       status: 'warn',
       detail: 'A lockfile exists but cannot be read yet; a daemon may be writing it right now.',
-      fix: 'Run doctor again in a few seconds. If it persists, call manage_daemon with action="start", which reclaims it.',
+      fix: `Run doctor again in a few seconds. If it persists, call ${START_VIA}, which reclaims it.`,
     };
   }
   if (stale) {
     return {
       status: 'warn',
       detail: 'A lockfile exists but cannot be parsed (a writer that crashed left it behind).',
-      fix: 'Call manage_daemon with action="start"; it reclaims an unparsable lockfile.',
+      fix: `Call ${START_VIA}; it reclaims an unparsable lockfile.`,
     };
   }
   return { status: 'pass', detail: 'No lockfile: no daemon is registered.' };
@@ -752,13 +758,13 @@ function checkDaemon(ctx) {
       return {
         status: 'warn',
         detail: `A daemon is running${where} but is shutting down; it refuses new work.`,
-        fix: 'Wait a few seconds for it to finish, then call manage_daemon with action="start".',
+        fix: `Wait a few seconds for it to finish, then call ${START_VIA}.`,
       };
     }
     return {
       status: 'warn',
       detail: `A daemon is running${where} but is not healthy: it does not answer its health check as the process the lockfile names.`,
-      fix: 'Call manage_daemon with action="restart".',
+      fix: `Call ${RESTART_VIA}.`,
     };
   }
   const stoppedOnPurpose = safe(() => ctx.sentinel(), null);
@@ -766,8 +772,8 @@ function checkDaemon(ctx) {
     status: 'warn',
     detail: 'No daemon is running. This process is an in-process server and serves calls itself.',
     fix: stoppedOnPurpose
-      ? 'The daemon was stopped on purpose (see the stop-sentinel check): ask the user before calling manage_daemon with action="start".'
-      : 'Call manage_daemon with action="start" to start the shared daemon.',
+      ? `The daemon was stopped on purpose (see the stop-sentinel check): ask the user before calling ${START_VIA}.`
+      : `Call ${START_VIA} to start the shared daemon.`,
   };
 }
 
@@ -812,7 +818,7 @@ function checkVersion(ctx) {
       // Restarting a daemon that belongs to another application would respawn it under THIS
       // client's environment and settings; only the process that is the daemon may be told to.
       fix: ctx.state.isHolder
-        ? 'Call manage_daemon with action="restart" so the daemon runs the newer version.'
+        ? `Call ${RESTART_VIA} so the daemon runs the newer version.`
         : 'The daemon is older than this client. Restart it from the application that owns it (the Airtable Formula extension restarts an outdated daemon by itself).',
     };
   }
@@ -841,7 +847,7 @@ function checkStopSentinel(ctx) {
   return {
     status: 'warn',
     detail: `The daemon was stopped on purpose (${describeStopper(sentinel.by)}${at}).${reason}`,
-    fix: 'Ask the user before starting it again; to start it, call manage_daemon with action="start".',
+    fix: `Ask the user before starting it again. To start it: ${START_VIA}, or the Start button in the editor's Airtable dashboard.`,
   };
 }
 

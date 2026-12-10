@@ -19,6 +19,25 @@ function isDaemonStartRequest(msg) {
   return params?.name === 'manage_daemon' && ['start', 'restart'].includes(params?.arguments?.action);
 }
 
+/**
+ * Does this request count as an EXPLICIT start (one that may lift a deliberate stop)?
+ * Only a `manage_daemon` start/restart that the tool gate will actually let run: the
+ * proxy acts on such a request BEFORE any gate sees it, so without this a model in a
+ * profile without the "daemon" category (where the call is refused) could still undo
+ * the user's Stop. `allowed` is the caller's answer to "would the gate let a control
+ * action of manage_daemon run right now?" (absent: yes, which keeps every existing
+ * caller's behaviour). A check that throws counts as "no": a start is a mutation.
+ */
+async function isExplicitStart(msg, allowed) {
+  if (!isDaemonStartRequest(msg)) return false;
+  if (typeof allowed !== 'function') return true;
+  try {
+    return (await allowed()) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Who stopped the daemon, worded from the sentinel's `by`. */
 export function describeStopper(by) {
   return by === 'extension' ? 'from the editor extension'
@@ -31,7 +50,7 @@ export function describeStopper(by) {
 function stoppedError(record) {
   const at = typeof record?.stoppedAt === 'string' && record.stoppedAt ? `, at ${record.stoppedAt}` : '';
   const err = new Error(
-    `the shared daemon was stopped on purpose (${describeStopper(record?.by)}${at}). Ask the user before starting it again; to start it, call manage_daemon with action="start".`,
+    `the shared daemon was stopped on purpose (${describeStopper(record?.by)}${at}). Ask the user before starting it again. To start it: manage_daemon with action="start" (needs the "daemon" tool category), the Start button in the editor's Airtable dashboard, or \`npx airtable-user-mcp daemon start\`.`,
   );
   err.code = 'DAEMON_STOPPED';
   return err;
@@ -49,6 +68,12 @@ const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * DAEMON_START_TIMEOUT, DAEMON_ENTRY_NOT_FOUND) carry the real cause and are not
  * rewrapped.
  *
+ * `explicitStartAllowed` (optional, sync or async, returns a boolean): a `manage_daemon`
+ * start/restart message counts as an explicit start only when this returns true; absent
+ * means it does. When it returns false the message is handled like any other: with a stop
+ * on record and no healthy daemon it is answered DAEMON_STOPPED, the sentinel stays and
+ * nothing is spawned.
+ *
  * `waitForOtherMs` (default 0): when a daemon VANISHES under an attached client the
  * likeliest cause is that someone is restarting it (the extension stops it, waits,
  * and spawns its own with the right settings and port). A spawn from here would use
@@ -57,7 +82,7 @@ const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * ponytail: a fixed five-second courtesy wait (the caller picks the number);
  * upgrade path is the extension announcing a restart in the lockfile.
  */
-export async function reacquireDaemon({ configDir, msg = null, waitForOtherMs = 0, deps = {} }) {
+export async function reacquireDaemon({ configDir, msg = null, waitForOtherMs = 0, explicitStartAllowed, deps = {} }) {
   let { getDaemonStatus, ensureDaemon, spawnDaemon } = deps;
   if (!getDaemonStatus || !ensureDaemon || !spawnDaemon) {
     const launcher = await import('./launcher.js');
@@ -70,7 +95,7 @@ export async function reacquireDaemon({ configDir, msg = null, waitForOtherMs = 
   const sleep = deps.sleep ?? realSleep;
   const isHealthy = (status) => Boolean(status?.running && status?.healthy);
 
-  const explicitStart = isDaemonStartRequest(msg);
+  const explicitStart = await isExplicitStart(msg, explicitStartAllowed);
   let status = await getDaemonStatus({ configDir });
 
   if (!isHealthy(status)) {
@@ -187,10 +212,12 @@ export function classifySendFailure(err, msg) {
  * @param {object} p.daemon     initial daemon connection
  * @param {(daemon: object) => object} p.connect  builds an (unstarted) HTTP transport
  * @param {(msg: object) => Promise<object>} p.reacquire  returns a daemon connection
+ * @param {() => boolean | Promise<boolean>} [p.explicitStartAllowed]  the same test `reacquire` applies
+ *   to a manage_daemon start/restart (see reacquireDaemon); absent = allowed
  * @param {(line: string) => void} [p.log]
  * @returns {{ start(): Promise<void>, drain(): Promise<void>, closed: Promise<void> }}
  */
-export function createDaemonProxy({ stdio, daemon, connect, reacquire, log = () => {} }) {
+export function createDaemonProxy({ stdio, daemon, connect, reacquire, explicitStartAllowed, log = () => {} }) {
   // Each daemon transport is an entry { t, inflight, retired }. A transport that a
   // recovery replaced is RETIRED, not closed: closing aborts every other fetch on it,
   // so one failed send (a rotated token, one slow call) would tell healthy in-flight
@@ -289,7 +316,7 @@ export function createDaemonProxy({ stdio, daemon, connect, reacquire, log = () 
     try {
       await recover(msg);
     } catch (err) {
-      if (err?.code === 'DAEMON_STOPPED' && isDaemonStartRequest(msg)) await recover(msg);
+      if (err?.code === 'DAEMON_STOPPED' && await isExplicitStart(msg, explicitStartAllowed)) await recover(msg);
       else throw err;
     }
   }
@@ -373,7 +400,7 @@ export function createDaemonProxy({ stdio, daemon, connect, reacquire, log = () 
                 // server" would repeat the advice and does not help (it serves in-process).
                 ? `airtable-user-mcp: ${scrub(err.message, 1000)}`
                 : `airtable-user-mcp: the shared daemon is unavailable (${cause.replace(/\.$/, '')}). ` +
-                'Call manage_daemon with action="start", or restart this MCP server.',
+                'Restart this MCP server, or call manage_daemon with action="start" (needs the "daemon" tool category).',
           },
         }).catch(() => {});
       }

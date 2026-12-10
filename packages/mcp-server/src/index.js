@@ -20,6 +20,22 @@ if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
   const { getHomeDir } = await import('./paths.js');
 
   const configDir = getHomeDir();
+  // Would the tool gate let a CONTROL action of manage_daemon run right now? The proxy
+  // answers a manage_daemon start/restart BEFORE any gate sees it (it lifts a deliberate
+  // stop and starts a daemon), so it asks this first: in a profile without the "daemon"
+  // category such a call is refused by the gate and must not have started anything.
+  // Answered from the tool configuration ON DISK at the time of the call, because this
+  // process never builds the in-process server and the profile can change while it runs.
+  // ToolConfigManager's constructor has no side effect (no watcher, no timer, no write)
+  // and load() only reads (a missing or corrupt file resolves to its defaults, i.e. the
+  // same answer the server itself would give), so the gate's own resolution is reused
+  // rather than a second rule invented here.
+  const explicitStartAllowed = async () => {
+    const { ToolConfigManager } = await import('./tool-config.js');
+    const tc = new ToolConfigManager();
+    await tc.load();
+    return tc.callRefusal('manage_daemon', { action: 'start' }) === null;
+  };
   // No lockfile no longer means "serve in-process": the credentials of a client the
   // editor extension configured live only in the daemon, so an in-process server
   // answers every call with *_CREDENTIALS_MISSING. reacquireDaemon finds a daemon,
@@ -88,7 +104,8 @@ if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
         // A vanished daemon is most likely being restarted by the extension, which spawns
         // its own with the right settings: give it five seconds before starting one from
         // THIS client's launch-time environment (see reacquireDaemon).
-        reacquire: (msg) => reacquireDaemon({ configDir, msg, waitForOtherMs: 5000 }),
+        reacquire: (msg) => reacquireDaemon({ configDir, msg, waitForOtherMs: 5000, explicitStartAllowed }),
+        explicitStartAllowed,
         log: (line) => process.stderr.write(line + '\n'),
       });
 
@@ -137,7 +154,7 @@ import {
   GetPromptRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { AirtableAuth } from './auth.js';
-import { ToolConfigManager, TOOL_CATEGORIES, CATEGORY_LABELS, BUILTIN_PROFILES } from './tool-config.js';
+import { ToolConfigManager, TOOL_CATEGORIES, CATEGORY_LABELS, BUILTIN_PROFILES, ALWAYS_ON_ACTIONS, joinWithAnd } from './tool-config.js';
 import { AirtableClient } from './client.js';
 import { ICON_DATA_URI } from './icon.js';
 import { trace, traceToolHandler } from './debug-tracer.js';
@@ -1775,6 +1792,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
     description:
       'Inspect and control the MCP daemon this server runs in. action="status" is the diagnostic to reach for FIRST when tools start failing: it reports whether a daemon is running and whether YOU are it, the transport, uptime, version/provenance, the tunnel URL, and — the part nothing else exposes — the live session state (sessionDead, the last circuit-breaker trip INCLUDING Airtable\'s own response body, and the browser/auth busy queue). That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing. ' +
       'action="doctor" is the interpreted version: ONE call that checks the lockfile, the daemon, the file a daemon starts from, the versions, a deliberate-stop marker, the daemon\'s configuration, whether credentials exist for the auth mode in effect (names the source, never a value) and the Airtable session, and returns for each check pass / warn / fail / skip with what to do about it. It is read-only and sends nothing to Airtable unless probe=true, which tests the login for real (in browser mode that can open a browser). ' +
+      'Availability: status and doctor work in every tool profile; the control actions below need the "daemon" tool category (the full profile, or custom with it on). ' +
       'Control actions: start (idempotent; reuses a healthy daemon rather than starting a second one), restart, stop (writes a sentinel so the VS Code extension does not silently respawn it), tunnel_enable, tunnel_disable, token_rotate. ' +
       'stop/restart answer first and exit afterwards, so this call returns normally and the daemon goes away a moment later. token_rotate and tunnel_* are loopback-only and are refused for callers arriving through the tunnel; status is returned to them with host-identifying fields blanked. The bearer token is never returned to anyone. ' +
       'Interactive tunnel setup (cloudflared login, creating a named tunnel) is deliberately NOT here — use the CLI or the VS Code dashboard.',
@@ -1785,7 +1803,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
         action: {
           type: 'string',
           enum: ['status', 'start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate', 'doctor'],
-          description: 'What to do. Start with "status" (raw state) or "doctor" (a verdict and a fix per check) — both are read-only and never touch the lockfile.',
+          description: 'What to do. Start with "status" (raw state) or "doctor" (a verdict and a fix per check) — both are read-only, never touch the lockfile, and are available in every tool profile; every other action needs the "daemon" tool category.',
         },
         probe: {
           type: 'boolean',
@@ -1853,6 +1871,39 @@ const MANAGE_TOOLS_DEF = {
     required: ['action'],
   },
 };
+
+/**
+ * The manage_tools definition with the profile summary appended: what the active
+ * profile hides, so a model that scans the listing can still discover it (the
+ * 2026-04-30 report §1.2: hidden tools look "missing"). One function for the
+ * in-process server and the daemon, so the two cannot drift.
+ *
+ * "Hidden" comes from enabledToolNames(), NOT from the filtered listing: a tool whose
+ * always-on actions stay available (manage_daemon: status, doctor) is listed in its
+ * restricted form but is still off, and its control actions are what the profile hides.
+ */
+function buildManageToolsDef(tc) {
+  const enabled = tc.enabledToolNames();
+  const hiddenByCategory = {};
+  for (const [tool, cat] of Object.entries(TOOL_CATEGORIES)) {
+    if (enabled.has(tool)) continue;
+    const always = Object.hasOwn(ALWAYS_ON_ACTIONS, tool) ? ALWAYS_ON_ACTIONS[tool] : null;
+    (hiddenByCategory[cat] ??= []).push(
+      always ? `${tool} (control actions; ${joinWithAnd(always)} stay available)` : tool,
+    );
+  }
+  const hiddenSummary = Object.entries(hiddenByCategory)
+    .map(([cat, tools]) => `${cat}: ${tools.join(', ')}`)
+    .join(' | ');
+  return {
+    ...MANAGE_TOOLS_DEF,
+    description: hiddenSummary
+      ? `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${tc.activeProfile}". ` +
+        `Hidden by current profile (call get_tool_status to inspect, switch_profile or ` +
+        `toggle_category to enable): ${hiddenSummary}.`
+      : `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${tc.activeProfile}" — all tools enabled.`,
+  };
+}
 
 // ─── Tool Router ──────────────────────────────────────────────
 
@@ -2813,9 +2864,19 @@ const handlers = {
             enabled: toolConfig.enabledToolNames().size,
             disabledByCategory,
           },
+          // A tool with always-on actions (manage_daemon: status, doctor) is listed, so it
+          // is not "hidden": say what is missing from it instead.
           hint: Object.keys(disabledByCategory).length
-            ? `${Object.values(disabledByCategory).flat().length} tool(s) are hidden. ` +
-              `Use switch_profile (full = all tools) or toggle_category to enable them.`
+            ? (() => {
+                const partly = status.filter((t) => !t.enabled && t.alwaysOnActions);
+                const fully = Object.values(disabledByCategory).flat().length - partly.length;
+                const parts = [];
+                if (fully > 0) parts.push(`${fully} tool(s) are hidden.`);
+                for (const t of partly) {
+                  parts.push(`${t.name} is partly available: ${joinWithAnd(t.alwaysOnActions)} work, its other actions are hidden.`);
+                }
+                return `${parts.join(' ')} Use switch_profile (full = all tools) or toggle_category to enable them.`;
+              })()
             : 'All tools are enabled.',
         });
       }
@@ -2843,32 +2904,10 @@ const handlers = {
 // ─── Request Handlers ─────────────────────────────────────────
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
-  // Filter tools based on active profile, always include manage_tools.
-  // Build a dynamic manage_tools description that names every tool currently
-  // hidden by the active profile so an LLM that scans the listing can still
-  // discover them (e.g. delete_table / delete_field / delete_view in
-  // safe-write). Without this, hidden tools look "missing" — the actual
-  // problem behind 2026-04-30 user report §1.2.
-  const enabledTools = toolConfig.filterTools(TOOLS);
-  const enabledNames = new Set(enabledTools.map(t => t.name));
-  const hiddenByCategory = {};
-  for (const [tool, cat] of Object.entries(TOOL_CATEGORIES)) {
-    if (!enabledNames.has(tool)) {
-      (hiddenByCategory[cat] ??= []).push(tool);
-    }
-  }
-  const hiddenSummary = Object.entries(hiddenByCategory)
-    .map(([cat, tools]) => `${cat}: ${tools.join(', ')}`)
-    .join(' | ');
-  const manageDef = {
-    ...MANAGE_TOOLS_DEF,
-    description: hiddenSummary
-      ? `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${toolConfig.activeProfile}". ` +
-        `Hidden by current profile (call get_tool_status to inspect, switch_profile or ` +
-        `toggle_category to enable): ${hiddenSummary}.`
-      : `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${toolConfig.activeProfile}" — all tools enabled.`,
-  };
-  return { tools: [...enabledTools, manageDef] };
+  // Filter tools based on active profile (a tool with always-on actions comes back in
+  // its restricted form), always include manage_tools with its summary of what the
+  // profile hides.
+  return { tools: [...toolConfig.filterTools(TOOLS), buildManageToolsDef(toolConfig)] };
 });
 
 // ─── Tool-Call Concurrency Semaphore ──────────────────────────────────────
@@ -2922,12 +2961,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       return err(`Unknown tool: ${name}`);
     }
 
-    if (!toolConfig.isToolEnabled(name)) {
-      return err(
-        `Tool "${name}" is currently disabled. Active profile: "${toolConfig.activeProfile}". ` +
-        `Use manage_tools to change profile or re-enable this tool.`
-      );
-    }
+    const refusal = toolConfig.callRefusal(name, args);
+    if (refusal) return err(refusal);
 
     try {
       await _acquireToolSlot();
@@ -2996,38 +3031,13 @@ async function main() {
       // One AirtableAuth for health pageBusy, park, and tool handlers.
       auth,
       client,
-      getTools: (tc) => {
-        const enabledTools = tc.filterTools(TOOLS);
-        const enabledNames = new Set(enabledTools.map(t => t.name));
-        const hiddenByCategory = {};
-        for (const [tool, cat] of Object.entries(TOOL_CATEGORIES)) {
-          if (!enabledNames.has(tool)) {
-            (hiddenByCategory[cat] ??= []).push(tool);
-          }
-        }
-        const hiddenSummary = Object.entries(hiddenByCategory)
-          .map(([cat, tools]) => `${cat}: ${tools.join(', ')}`)
-          .join(' | ');
-        const manageDef = {
-          ...MANAGE_TOOLS_DEF,
-          description: hiddenSummary
-            ? `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${tc.activeProfile}". ` +
-              `Hidden by current profile (call get_tool_status to inspect, switch_profile or ` +
-              `toggle_category to enable): ${hiddenSummary}.`
-            : `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${tc.activeProfile}" — all tools enabled.`,
-        };
-        return [...enabledTools, manageDef];
-      },
+      getTools: (tc) => [...tc.filterTools(TOOLS), buildManageToolsDef(tc)],
       callTool: async (request, _getClient, tc) => {
         const { name, arguments: args } = request.params;
         const handler = handlers[name];
         if (!handler) return err(`Unknown tool: ${name}`);
-        if (!tc.isToolEnabled(name)) {
-          return err(
-            `Tool "${name}" is currently disabled. Active profile: "${tc.activeProfile}". ` +
-            `Use manage_tools to change profile or re-enable this tool.`
-          );
-        }
+        const refusal = tc.callRefusal(name, args);
+        if (refusal) return err(refusal);
         try {
           await _acquireToolSlot();
         } catch (slotErr) {

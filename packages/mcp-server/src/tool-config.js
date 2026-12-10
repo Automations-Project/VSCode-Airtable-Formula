@@ -150,6 +150,43 @@ export const CATEGORY_LABELS = {
 };
 
 /**
+ * Actions of a multi-action tool that stay callable in EVERY profile, even when the
+ * tool's own category is off. The category then gates only the OTHER actions of that
+ * tool (`manage_daemon`: the `daemon` category gates start, restart, stop, tunnel_*
+ * and token_rotate, while status and doctor are always there).
+ *
+ * CONTRACT: an action may be listed here ONLY if it changes nothing (no process is
+ * started or stopped, no file or setting written, no credential or token touched, and
+ * nothing is sent to Airtable unless the caller asks for a probe that the tool itself
+ * documents). Precisely: nothing in the daemon's state, the lockfile, the stop sentinel,
+ * the tool configuration or Airtable data changes; the one effect beyond reading is the
+ * session probe a caller explicitly asks for (`doctor` with `probe: true`), which sends a
+ * request to Airtable, can open a browser in browser mode and can attempt a login (a failed
+ * one is recorded in login-guard.json), exactly as any read tool does when the session is
+ * dead. It is what keeps the diagnosis reachable in the default profile
+ * (safe-write), exactly where a user whose tools fail needs it. Listing a state-changing
+ * action here would silently widen every profile, `read-only` included.
+ *
+ * This is deliberately NOT a change to TOOL_CATEGORIES, BUILTIN_PROFILES or the tool
+ * counts: the tool keeps its one category and is still "not enabled" in profiles
+ * without it (enabledToolNames / isToolEnabled are unchanged). Only filterTools (the
+ * listing) and callRefusal (the call gate) read this table.
+ */
+export const ALWAYS_ON_ACTIONS = Object.freeze({
+  manage_daemon: Object.freeze(['status', 'doctor']),
+});
+
+/** `a`, `a and b`, `a, b and c` */
+export function joinWithAnd(items) {
+  if (items.length <= 1) return items.join('');
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
+// Own-property lookup: a tool name such as "constructor" must not resolve to Object.prototype.
+const alwaysOnActionsOf = (toolName) =>
+  Object.hasOwn(ALWAYS_ON_ACTIONS, toolName) ? ALWAYS_ON_ACTIONS[toolName] : null;
+
+/**
  * The categories that existed back when per-tool `customTools` overrides
  * were first introduced. Frozen — do NOT add to this list when a new
  * category ships; leave it exactly as-is.
@@ -365,21 +402,89 @@ export class ToolConfigManager {
     return this.enabledToolNames().has(toolName);
   }
 
-  /** Filter an array of tool definitions to only enabled ones */
+  /**
+   * Filter an array of tool definitions to the ones the active profile lists.
+   *
+   * A tool that is NOT enabled but has always-on actions (ALWAYS_ON_ACTIONS) is listed
+   * too, as a restricted COPY in its original position: its `action` enum is cut to
+   * those actions and its description says what the profile leaves out. The caller's
+   * definition is never mutated; an enabled tool is returned as the very same object.
+   */
   filterTools(allTools) {
     const enabled = this.enabledToolNames();
-    return allTools.filter(t => enabled.has(t.name));
+    const out = [];
+    for (const tool of allTools) {
+      if (enabled.has(tool.name)) {
+        out.push(tool);
+        continue;
+      }
+      const actions = alwaysOnActionsOf(tool.name);
+      if (actions) out.push(this._restrictedDefinition(tool, actions));
+    }
+    return out;
+  }
+
+  /** A copy of `tool` offering only `actions`; copies just the path it changes. */
+  _restrictedDefinition(tool, actions) {
+    const list = actions.map((a) => `action="${a}"`);
+    const category = TOOL_CATEGORIES[tool.name];
+    const properties = tool.inputSchema?.properties ?? {};
+    return {
+      ...tool,
+      description:
+        `${tool.description}\n\n` +
+        `In the active profile ("${this.activeProfile}") only ${joinWithAnd(list)} are available. ` +
+        `The other actions need the "${category}" tool category.`,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...properties,
+          action: { ...properties.action, enum: [...actions] },
+        },
+      },
+    };
+  }
+
+  /**
+   * The single gate for `tools/call`: null when the call may run, otherwise the text to
+   * answer with. A tool that is off still runs its always-on actions (ALWAYS_ON_ACTIONS);
+   * every other action of it, a missing or unknown one included, is refused.
+   */
+  callRefusal(toolName, args) {
+    if (this.isToolEnabled(toolName)) return null;
+    const actions = alwaysOnActionsOf(toolName);
+    if (actions) {
+      const action = args?.action;
+      if (typeof action === 'string' && actions.includes(action)) return null;
+      const shown = typeof action === 'string' && action ? action.slice(0, 40) : '(none)';
+      return (
+        `Action "${shown}" of ${toolName} is not available in the active profile ("${this.activeProfile}"): ` +
+        `only ${joinWithAnd(actions)} are. ` +
+        `The other actions need the "${TOOL_CATEGORIES[toolName]}" tool category, which is off. ` +
+        `Ask the user before enabling it with manage_tools.`
+      );
+    }
+    return (
+      `Tool "${toolName}" is currently disabled. Active profile: "${this.activeProfile}". ` +
+      `Use manage_tools to change profile or re-enable this tool.`
+    );
   }
 
   /** Get status of every tool (for display) */
   getToolStatus() {
     const enabled = this.enabledToolNames();
-    return Object.entries(TOOL_CATEGORIES).map(([name, category]) => ({
-      name,
-      category,
-      categoryLabel: CATEGORY_LABELS[category],
-      enabled: enabled.has(name),
-    }));
+    return Object.entries(TOOL_CATEGORIES).map(([name, category]) => {
+      const row = {
+        name,
+        category,
+        categoryLabel: CATEGORY_LABELS[category],
+        enabled: enabled.has(name),
+      };
+      const actions = alwaysOnActionsOf(name);
+      // Not simply "off": these actions answer in every profile.
+      if (actions) row.alwaysOnActions = [...actions];
+      return row;
+    });
   }
 
   // ── Mutations (with notification) ──

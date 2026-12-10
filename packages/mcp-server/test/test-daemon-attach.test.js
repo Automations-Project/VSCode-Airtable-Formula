@@ -284,7 +284,7 @@ describe('stdio entry heals itself around the shared daemon', () => {
     const text = textOf(res);
     // The real reason leads, with who and when; the long missing-credentials advice is gone
     // (following it would start a daemon a person stopped).
-    assert.match(text, /^Error in list_tables: the shared daemon was stopped on purpose \(by: test, at \d{4}-\d\d-\d\dT[\d:.]+Z\)\. Ask the user before starting it again; to start it, call manage_daemon with action="start"\. \(This server found no credentials of its own either\.\)$/, JSON.stringify(res).slice(0, 500) + ' stderr: ' + client.stderr().slice(-300));
+    assert.match(text, /^Error in list_tables: the shared daemon was stopped on purpose \(by: test, at \d{4}-\d\d-\d\dT[\d:.]+Z\)\. Ask the user before starting it again\. To start it: manage_daemon with action="start" \(needs the "daemon" tool category\), the Start button in the editor's Airtable dashboard, or `npx airtable-user-mcp daemon start`\. \(This server found no credentials of its own either\.\)$/, JSON.stringify(res).slice(0, 500) + ' stderr: ' + client.stderr().slice(-300));
     assert.doesNotMatch(text, /DIRECT_LOGIN_CREDENTIALS_MISSING|Tried the shared daemon instead/);
     assert.equal(existsSync(join(home, 'daemon.lock')), false);
   });

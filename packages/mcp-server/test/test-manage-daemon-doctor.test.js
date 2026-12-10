@@ -1001,3 +1001,40 @@ describe('manage_daemon doctor: no credential value is ever in the answer', () =
     scan(out);
   });
 });
+
+describe('manage_daemon doctor: a fix that names a control action also names a way without the "daemon" category', () => {
+  // The default profile (safe-write) refuses start/restart/stop; only status and doctor are always on.
+  const sentinel = { by: 'extension', stoppedAt: '2026-12-10T09:30:00.000Z', reason: null };
+  const staleRecord = healthyDaemon().record;
+  const scenarios = {
+    'stale lockfile': { getDaemonStatus: async () => ({ running: false, healthy: false, stale: true, record: staleRecord, health: null }) },
+    'lockfile being written': { getDaemonStatus: async () => ({ running: true, healthy: false, stale: false, record: null, health: null }) },
+    'unparsable lockfile': { getDaemonStatus: async () => ({ running: false, healthy: false, stale: true, record: null, health: null }) },
+    'daemon shutting down': { getDaemonStatus: async () => ({ ...healthyDaemon({}, { closing: true }), healthy: false }) },
+    'daemon not healthy': { getDaemonStatus: async () => ({ ...healthyDaemon(), healthy: false, health: null }) },
+    'no daemon': { getDaemonStatus: async () => noDaemon() },
+    'no daemon, stopped on purpose': { getDaemonStatus: async () => noDaemon(), readStopSentinel: () => sentinel },
+    'older daemon this process holds': { getDaemonStatus: async () => asHolder({ version: '2.0.0' }) },
+  };
+  for (const [name, over] of Object.entries(scenarios)) {
+    it(`${name}`, async () => {
+      const { out } = await doctor(over);
+      const fixes = out.checks.map((c) => c.fix).filter((f) => typeof f === 'string' && /action="(start|restart|stop)"/.test(f));
+      assert.ok(fixes.length > 0, 'the scenario must produce a fix that names a control action');
+      for (const fix of fixes) {
+        assert.match(fix, /needs the "daemon" tool category/, fix);
+        assert.match(fix, /npx airtable-user-mcp daemon (start|stop)/, fix);
+      }
+    });
+  }
+
+  it('a restart fix names stop THEN start, because the CLI has no restart', async () => {
+    const { check } = await doctor({ getDaemonStatus: async () => ({ ...healthyDaemon(), healthy: false, health: null }) });
+    assert.match(check('daemon').fix, /npx airtable-user-mcp daemon stop`? then `?npx airtable-user-mcp daemon start/);
+  });
+
+  it('the deliberate-stop fix still leads with asking the user and adds the dashboard button', async () => {
+    const { check } = await doctor({ getDaemonStatus: async () => noDaemon(), readStopSentinel: () => sentinel });
+    assert.match(check('stop-sentinel').fix, /^Ask the user before starting it again\. To start it: manage_daemon with action="start" \(needs the "daemon" tool category; otherwise `npx airtable-user-mcp daemon start`\), or the Start button in the editor's Airtable dashboard\.$/);
+  });
+});
