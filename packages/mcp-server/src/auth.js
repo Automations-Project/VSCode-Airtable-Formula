@@ -899,7 +899,7 @@ export class AirtableAuth {
           // status-0 TLS/proxy failure otherwise tells a byo user to re-paste a
           // cookie that was never the problem.
           throw new Error(
-            `BYO_CREDENTIALS_EXPIRED: cookie no longer valid — paste a fresh cookie into ~/.airtable-user-mcp/credentials.json or AIRTABLE_COOKIE.\nResponse: ${sessionErrorDetail(result)}`
+            `BYO_CREDENTIALS_EXPIRED: cookie no longer valid — save a fresh cookie with "npx airtable-user-mcp credentials set --mode byo" (or paste it into the Airtable Formula extension, or set AIRTABLE_COOKIE).\nResponse: ${sessionErrorDetail(result)}`
           );
         }
         this.isLoggedIn = true;

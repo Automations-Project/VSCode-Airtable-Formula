@@ -64,7 +64,7 @@ function parseArgs() {
     if (REJECTED.has(args[i])) {
       process.stderr.write(
         `${args[i]} is not supported: command-line arguments are world-readable via the process list.\n` +
-        'Set AIRTABLE_PASSWORD / AIRTABLE_OTP_SECRET in the environment. For login.json, use AIRTABLE_AUTH_MODE=direct-login.\n',
+        'Set AIRTABLE_PASSWORD / AIRTABLE_OTP_SECRET in the environment. For a browser-free login, use AIRTABLE_AUTH_MODE=direct-login and save the credentials with "npx airtable-user-mcp credentials set".\n',
       );
       process.exit(2);
     }

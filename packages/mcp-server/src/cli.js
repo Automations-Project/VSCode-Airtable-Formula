@@ -14,7 +14,13 @@ function printHelp() {
 Usage:
   npx airtable-user-mcp                  Start MCP server (stdio)
   npx airtable-user-mcp login            Log in via browser
-  npx airtable-user-mcp logout           Clear saved session
+  npx airtable-user-mcp logout           Clear saved session and saved credentials
+  npx airtable-user-mcp credentials set [--mode direct-login|byo] [--stdin-json]
+                                         Save credentials in the OS secret store (typed at a hidden prompt)
+  npx airtable-user-mcp credentials status [--json]
+                                         Show what is saved, where, and what the daemon holds (no values)
+  npx airtable-user-mcp credentials clear
+                                         Remove the saved credentials (and tell a running daemon)
   npx airtable-user-mcp status           Show what's on disk (makes no session claim)
   npx airtable-user-mcp doctor           Run diagnostics + probe whether you're signed in
   npx airtable-user-mcp install-browser  Download Chromium (~170MB)
@@ -26,6 +32,8 @@ Usage:
                                                               Set up a Cloudflare named tunnel
   npx airtable-user-mcp --version        Print version
   npx airtable-user-mcp --help           Show this help
+
+Passwords, TOTP secrets and cookies are never taken from the command line (other processes can read it).
 
 Environment:
   AIRTABLE_USER_MCP_HOME    Override config dir (default: ~/.airtable-user-mcp)
@@ -154,6 +162,13 @@ export async function runCli(args) {
     return true;
   }
 
+  if (cmd === 'credentials') {
+    const { runCredentialsCommand } = await import('./credentials-cli.js');
+    const { exitCode } = await runCredentialsCommand(args.slice(1));
+    if (exitCode) process.exitCode = exitCode;
+    return true;
+  }
+
   if (cmd === 'logout') {
     const fs = await import('node:fs/promises');
     const profileDir = getProfileDir();
@@ -197,6 +212,21 @@ export async function runCli(args) {
       await (await import('node:fs/promises')).unlink(sessionPath);
     } catch {
       // ignore
+    }
+
+    // The copy kept in the operating system's secret store (`credentials set`, or
+    // the editor's "keep credentials" setting). The daemon was stopped above, so it
+    // cannot write the copy back.
+    try {
+      const { removeSavedCredentials } = await import('./credentials-cli.js');
+      const saved = await removeSavedCredentials({ home: getConfigDir() });
+      if (!saved.ok) process.exitCode = 1;
+    } catch (err) {
+      process.stdout.write(
+        `Warning: the saved credentials could not be removed (${err instanceof Error ? err.message : String(err)}). ` +
+        'Run "npx airtable-user-mcp credentials clear" to retry.\n',
+      );
+      process.exitCode = 1;
     }
 
     // The browser profile is only ONE of the credential sources. In byo /
