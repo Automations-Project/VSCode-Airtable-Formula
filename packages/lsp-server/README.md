@@ -16,8 +16,10 @@ Works with editors that let you register a language server by command — Neovim
 No installation required:
 
 ```bash
-npx airtable-user-lsp --stdio
+npx airtable-user-lsp@latest --stdio
 ```
+
+Without a version, `npx` accepts any copy of the package it already has, so it keeps running the one it downloaded the first time and never receives an update. The examples here therefore use `@latest`, which makes `npx` ask the registry for the newest release each time the editor starts the server (the editor needs network access at that moment). To pin a release instead, write an exact version (`airtable-user-lsp@<version>`). A global install is updated with `npm i -g airtable-user-lsp@latest`.
 
 Or install globally:
 
@@ -34,7 +36,7 @@ airtable-user-lsp --stdio
 
 ```lua
 require('lspconfig').airtable_formula.setup({
-  cmd = { 'npx', 'airtable-user-lsp', '--stdio' },
+  cmd = { 'npx', 'airtable-user-lsp@latest', '--stdio' },
   filetypes = { 'formula', 'airtable-formula', 'airtable-script', 'airtable-automation' },
   root_dir = function(fname)
     return require('lspconfig').util.find_git_ancestor(fname) or vim.fn.getcwd()
@@ -59,7 +61,7 @@ In `~/.config/claude-code/settings.json` or project `.claude/settings.json`:
   "languageServers": {
     "airtable-formula": {
       "command": "npx",
-      "args": ["airtable-user-lsp", "--stdio"],
+      "args": ["airtable-user-lsp@latest", "--stdio"],
       "filetypes": [".formula", ".fx", ".ats", ".script", ".ata", ".automation"]
     }
   }
@@ -77,7 +79,7 @@ language-servers = ["airtable-lsp"]
 
 [language-server.airtable-lsp]
 command = "npx"
-args = ["airtable-user-lsp", "--stdio"]
+args = ["airtable-user-lsp@latest", "--stdio"]
 ```
 
 ## Supported File Types

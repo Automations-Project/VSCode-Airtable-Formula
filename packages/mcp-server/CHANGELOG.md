@@ -186,6 +186,56 @@
   writing rows as warnings until the breaker latches. These errors reach the caller unwrapped (not as
   `SESSION_INVALID`), so the abort now matches them by code.
 
+### Changed (2026-12-10 — `status` and `doctor` in every tool profile)
+
+- **`manage_daemon` `action=status` and `action=doctor` can be called in every tool profile.** The `daemon`
+  category (on only in `full`, off by default for `custom`) used to hide the whole tool, so in the default
+  `safe-write` profile the tool that tells "daemon gone" from "session dead" from "browser busy" was not there
+  when a user's calls started failing. The category now gates the six control actions (`start`, `restart`,
+  `stop`, `tunnel_enable`, `tunnel_disable`, `token_rotate`). In `read-only`, `safe-write`, a `custom`
+  profile with the category off and an unknown profile name (which fails closed to `read-only`),
+  `tools/list` returns `manage_daemon` with its `action` enum cut to `status` and `doctor` and a last
+  paragraph in its description saying what the profile leaves out; a `custom` profile with the category off
+  therefore lists the tool too. The list of such actions is `ALWAYS_ON_ACTIONS` in `tool-config.js`; an
+  action may be in it only if it changes nothing. The tool counts (11 / 55 / 73) and the profile definitions
+  do not change: they count category-enabled tools, and the restricted `manage_daemon` is listed in
+  addition, as `manage_tools` is. `get_tool_status` rows for the tool carry `alwaysOnActions`, and the
+  hidden-by-profile summary in the `manage_tools` description reads `daemon: manage_daemon (control actions;
+  status and doctor stay available)`.
+- **A control action called in a profile without the category is refused with a text that says so.**
+  `Action "stop" of manage_daemon is not available in the active profile ("safe-write"): only status and
+  doctor are. The other actions need the "daemon" tool category, which is off. Ask the user before enabling it
+  with manage_tools.` A missing `action` is shown as `(none)`. One function (`callRefusal` in
+  `tool-config.js`) is the `tools/call` gate for both the in-process server and the daemon; every other
+  disabled tool keeps its old text.
+- **An explicit `manage_daemon` `start` / `restart` no longer lifts a deliberate stop when the active profile
+  does not allow it.** The stdio proxy acts on such a call before any gate sees it. It now asks the same gate
+  first (`explicitStartAllowed`, passed to `reacquireDaemon` and `createDaemonProxy`, answered from
+  `tools-config.json` at the time of the call), and a call the gate would refuse is handled like any other
+  message: with a stop on record and no healthy daemon it is answered `DAEMON_STOPPED`, `daemon.stopped`
+  stays and nothing is started. A check that fails counts as "not allowed". A caller that passes nothing keeps
+  the earlier behaviour.
+- **The "stopped on purpose" message now names the ways to start the daemon that work in every profile.**
+  `DAEMON_STOPPED` ends `Ask the user before starting it again. To start it: manage_daemon with action="start"
+  (needs the "daemon" tool category), the Start button in the editor's Airtable dashboard, or `npx
+  airtable-user-mcp daemon start`.` The `doctor` fixes that told a model to call `start` or `restart`
+  now name the CLI as well (there is no CLI restart: `daemon stop`, then `daemon start`); the "shared daemon
+  is unavailable" text now reads `Restart this MCP server, or call manage_daemon with action="start" (needs the
+  "daemon" tool category).`; and the `*_CREDENTIALS_MISSING` hint says `(or, with the "daemon" tool category,
+  action="start")`.
+
+### Docs (2026-12-10 — `@latest` in the `npx` examples)
+
+- **The client configuration examples and quick-start commands use `airtable-user-mcp@latest`** (and
+  `airtable-user-lsp@latest` where an editor launches the language server). With no version `npx` accepts any
+  copy of the package it already has, so it keeps running the one it downloaded the first time and a
+  standalone user never receives an update; `@latest` makes it ask the registry for the newest release each
+  time the client starts the server, which needs network access then. A client entry that names the package
+  without a version keeps the copy it has until you change the entry. To pin a release, write an exact version
+  (`airtable-user-mcp@<version>`); a global install is updated with `npm i -g airtable-user-mcp@latest`. The
+  one-off commands (`login`, `doctor`, `credentials …`, `daemon …`) stay as the server's own messages print
+  them, and take `@latest` the same way.
+
 ### Fixed (2026-12-10 — credentials without the editor, bounded logins, `doctor`)
 
 - **A wrong password is no longer sent to Airtable on every tool call.** See the login limit above: before it,

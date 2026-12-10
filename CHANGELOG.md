@@ -76,6 +76,26 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
   `AIRTABLE_*` environment variables. `login.json` and `credentials.json` are still read, as a last resort,
   and the server writes one stderr line the first time it takes credentials from one.
 
+### Changed — `manage_daemon` `status` and `doctor` work in every tool profile (2026-12-10)
+
+- **The `daemon` tool category now gates only the control actions.** `status` and `doctor` can be called in
+  every profile (`read-only`, `safe-write`, `custom`, `full`); `start`, `restart`, `stop`,
+  `tunnel_enable`, `tunnel_disable` and `token_rotate` still need the category, which is on only in `full`
+  and off by default for `custom`. In the other profiles the server lists `manage_daemon` with only those two
+  actions and refuses the rest with a text that says why. The tool counts (11 / 55 / 73) are unchanged: they
+  count category-enabled tools. The description of `airtableFormula.mcp.categories.daemon` and the "Daemon
+  Control" row in the Settings tab now say this. An explicit `manage_daemon` `start` or `restart` from a
+  client also no longer lifts a deliberate Stop when the profile does not allow it, and the "stopped on purpose"
+  message names the Start button and `npx airtable-user-mcp daemon start` as ways to start it in any profile.
+
+### Docs — `@latest` in the `npx` examples (2026-12-10)
+
+- **The README examples that launch the server or the language server through `npx` use
+  `airtable-user-mcp@latest` / `airtable-user-lsp@latest`.** With no version `npx` accepts any copy of the
+  package it already has, so it keeps running the one it downloaded the first time and never receives an
+  update. A client entry that names the package without a version keeps the copy it has until you change the
+  entry. Each README says how to pin an exact version and how to update a global install.
+
 ### Fixed — OpenCode duplicates and Cline overrides in Setup (2026-12-10)
 
 - **Setup no longer misses a hand-written `airtable-user-mcp` entry hiding behind ours in OpenCode, and a
