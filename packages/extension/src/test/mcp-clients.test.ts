@@ -343,4 +343,18 @@ describe('Cline custom root detection paths', () => {
     expect(row.detect({ ...ctx, env: { ...ctx.env, CLINE_DIR: '   ' } })).toEqual(defaults);
     expect(row.detect({ ...ctx, env: { ...ctx.env, CLINE_DIR: defaults[0] } })).toEqual(defaults);
   });
+
+  it.each([L, M, W])('$platform detects the settings file and data directory overrides first, trimmed', ctx => {
+    const row = MCP_CLIENT_BY_ID.cline;
+    const win = ctx.platform === 'win32';
+    const root = win ? 'D:\\custom-cline' : '/custom-cline';
+    const data = win ? 'D:\\custom-data' : '/custom-data';
+    const file = win ? 'D:\\custom\\mcp.json' : '/custom/mcp.json';
+    const defaults = row.detect(ctx);
+    const detect = (env: Record<string, string>) => row.detect({ ...ctx, env: { ...ctx.env, ...env } });
+    expect(detect({ CLINE_DATA_DIR: `  ${data}  ` })).toEqual([data, ...defaults]);
+    expect(detect({ CLINE_MCP_SETTINGS_PATH: `  ${file}  ` })).toEqual([file, ...defaults]);
+    expect(detect({ CLINE_MCP_SETTINGS_PATH: file, CLINE_DATA_DIR: data, CLINE_DIR: root })).toEqual([file, data, root, ...defaults]);
+    expect(detect({ CLINE_MCP_SETTINGS_PATH: '   ', CLINE_DATA_DIR: '', CLINE_DIR: ' ' })).toEqual(defaults);
+  });
 });

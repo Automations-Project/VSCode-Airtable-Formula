@@ -196,12 +196,20 @@ export const MCP_CLIENTS: readonly McpClientRow[] = [
   // Unlike the pinned add-mcp helper, honor all three, as Cline itself does in
   // sdk/packages/shared/src/storage/paths.ts. No legacy location: a default file
   // beside an override can be a separate setup and must stay untouched.
+  // Detection accepts every place an installation can live, so an override that
+  // resolves the right file is never refused as "not detected": the settings FILE
+  // named by CLINE_MCP_SETTINGS_PATH (never its parent directory, which can be
+  // ~/.config and exists on every machine), the CLINE_DATA_DIR directory, then
+  // CLINE_DIR, the default ~/.cline and the extension's globalStorage folder.
   { id: 'cline', upstream: 'cline',
     label: 'Cline', docsUrl: 'https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev',
     format: 'json', serversPath: ['mcpServers'], shape: 'cline', official: 'url',
     globalPath: (c) => clineCliConfigPath(c),
     // Keep default/extension detection even when a custom CLI root is selected.
-    detect: (c) => [...new Set([c.env.CLINE_DIR?.trim() || h(c, '.cline'), h(c, '.cline'), dirname(c, clineExtensionConfigPath(c))])],
+    detect: (c) => [...new Set([
+      c.env.CLINE_MCP_SETTINGS_PATH?.trim(), c.env.CLINE_DATA_DIR?.trim(),
+      c.env.CLINE_DIR?.trim() || h(c, '.cline'), h(c, '.cline'), dirname(c, clineExtensionConfigPath(c)),
+    ].filter((p): p is string => !!p))],
   },
 
   // ours (not in add-mcp). ampcode.com/docs/customize/mcp, read 2026-11-07:

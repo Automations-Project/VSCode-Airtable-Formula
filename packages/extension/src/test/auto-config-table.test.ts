@@ -833,6 +833,39 @@ describe('Cline custom-root installation detection regression', () => {
     const custom: WriterDeps = { ...deps, ctx: { ...deps.ctx, env: { ...deps.ctx.env, CLINE_DIR: path.join(home, 'absent') } } };
     expect((await getIdeStatus('cline', custom)).detected).toBe(true);
   });
+
+  const withEnv = (extra: Record<string, string>): WriterDeps => ({ ...deps, ctx: { ...deps.ctx, env: { ...deps.ctx.env, ...extra } } });
+  const entry = () => ({ command: 'node', args: [deps.launcher.script], env: ourEnv() });
+
+  it('detects an installation that exists only as the CLINE_DATA_DIR directory', async () => {
+    const data = path.join(home, 'only-data');
+    fs.mkdirSync(data, { recursive: true });
+    const custom = withEnv({ CLINE_DATA_DIR: `  ${data}  ` });
+    expect((await getIdeStatus('cline', custom)).detected).toBe(true);
+    await configureMcpForIde('cline', '/unused', entry(), custom);
+    const selected = path.join(data, 'settings', 'cline_mcp_settings.json');
+    expect(parse(fs.readFileSync(selected, 'utf8')).mcpServers['airtable-user-mcp']).toBeDefined();
+    expect(fs.existsSync(path.join(home, '.cline'))).toBe(false);
+  });
+
+  it('detects an installation that exists only as the CLINE_MCP_SETTINGS_PATH file', async () => {
+    const file = path.join(home, 'elsewhere', 'mcp.json');
+    write(file, '{}');
+    const custom = withEnv({ CLINE_MCP_SETTINGS_PATH: `  ${file}  ` });
+    expect((await getIdeStatus('cline', custom)).detected).toBe(true);
+    await configureMcpForIde('cline', '/unused', entry(), custom);
+    expect(parse(fs.readFileSync(file, 'utf8')).mcpServers['airtable-user-mcp']).toBeDefined();
+    expect(fs.existsSync(path.join(home, '.cline'))).toBe(false);
+  });
+
+  it('does not detect Cline from the parent directory of a CLINE_MCP_SETTINGS_PATH file that is absent', async () => {
+    const file = path.join(home, 'elsewhere', 'mcp.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const custom = withEnv({ CLINE_MCP_SETTINGS_PATH: file });
+    expect((await getIdeStatus('cline', custom)).detected).toBe(false);
+    await expect(configureMcpForIde('cline', '/unused', entry(), custom)).rejects.toThrow();
+    expect(fs.existsSync(file)).toBe(false);
+  });
 });
 
 describe('OpenCode confirmed replacement versus automatic update regression', () => {
