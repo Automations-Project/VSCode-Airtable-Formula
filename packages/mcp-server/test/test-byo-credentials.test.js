@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadByoCredentials, scrapeCsrf, getCredentialsPath } from '../src/byo-credentials.js';
 import { setInjectedCredentials, clearInjectedCredentials, armPushGrace } from '../src/daemon/cred-store.js';
+import { keepEventLoopAlive } from './keep-alive.js';
+
+keepEventLoopAlive();
 
 /**
  * BYO (bring-your-own) cookie credentials for AIRTABLE_AUTH_MODE=byo.

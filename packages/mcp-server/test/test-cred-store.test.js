@@ -7,6 +7,9 @@ import {
   armPushGrace,
   waitForPushGrace,
 } from '../src/daemon/cred-store.js';
+import { keepEventLoopAlive } from './keep-alive.js';
+
+keepEventLoopAlive();
 
 /**
  * In-memory injected credential store (SECURITY-CRITICAL): the daemon's runtime

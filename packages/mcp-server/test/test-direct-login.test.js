@@ -6,6 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { directLogin, resolveCredentialsWithGrace } from '../src/direct-login.js';
 import { setInjectedCredentials, clearInjectedCredentials, armPushGrace } from '../src/daemon/cred-store.js';
+import { keepEventLoopAlive } from './keep-alive.js';
+
+keepEventLoopAlive();
 
 /**
  * Phase B — browser-free direct login (impit + TOTP), replicating the

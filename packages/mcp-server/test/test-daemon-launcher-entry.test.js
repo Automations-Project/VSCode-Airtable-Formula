@@ -14,6 +14,9 @@ import {
 } from '../src/daemon/launcher.js';
 import { acquire, getLockfilePath } from '../src/daemon/lockfile.js';
 import { withoutAirtableEnv } from './scrub-env.js';
+import { keepEventLoopAlive } from './keep-alive.js';
+
+keepEventLoopAlive();
 
 const tmpDirs = [];
 function freshDir() {
