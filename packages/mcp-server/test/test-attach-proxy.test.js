@@ -80,6 +80,16 @@ describe('reacquireDaemon', () => {
     });
   }
 
+  it('the DAEMON_STOPPED text says when, from the sentinel\'s stoppedAt', async () => {
+    const f = fakeDeps({ sentinel: true });
+    f.deps.readStopSentinel = () => ({ by: 'extension', stoppedAt: '2026-12-10T09:30:00.000Z' });
+    await assert.rejects(
+      () => reacquireDaemon({ configDir: '/x', msg: null, deps: f.deps }),
+      (err) => err.code === 'DAEMON_STOPPED' && err.message ===
+        'the shared daemon was stopped on purpose (from the editor extension, at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start".',
+    );
+  });
+
   it('a Stop that lands between the sentinel check and the spawn wins: DAEMON_STOPPED, the real spawner is not called', async () => {
     let reads = 0;
     let spawned = 0;
@@ -969,6 +979,18 @@ describe('forwardFailureText (what the in-process catch returns)', () => {
       forwardFailureText('list_tables', original, e),
       'Error in list_tables: DIRECT_LOGIN_CREDENTIALS_MISSING: needs an email + password. (Tried the shared daemon instead: could not reach the daemon at http://127.0.0.1:9 (connect ECONNREFUSED).)',
     );
+  });
+
+  it('a daemon stopped on purpose leads with the real reason, whole, and drops the missing-credentials advice', () => {
+    const stopped = Object.assign(
+      new Error('the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start".'),
+      { code: 'DAEMON_STOPPED' },
+    );
+    assert.equal(
+      forwardFailureText('list_tables', original, stopped),
+      'Error in list_tables: the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start". (This server has no credentials of its own: they are delivered to the daemon.)',
+    );
+    assert.ok(!forwardFailureText('list_tables', original, stopped).includes('DIRECT_LOGIN_CREDENTIALS_MISSING'));
   });
 
   it('an uncertain call leads with that, so the text cannot be read as "nothing ran"', () => {

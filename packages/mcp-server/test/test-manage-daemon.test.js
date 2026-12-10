@@ -226,7 +226,7 @@ describe('manage_daemon refusals', () => {
   beforeEach(() => { dir = tmp('refuse'); });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  const MUTATING = MANAGE_DAEMON_ACTIONS.filter((a) => a !== 'status');
+  const MUTATING = MANAGE_DAEMON_ACTIONS.filter((a) => a !== 'status' && a !== 'doctor');
 
   for (const action of MUTATING) {
     it(`refuses "${action}" for a tunnel-origin caller and says what to run instead`, async () => {
@@ -238,6 +238,18 @@ describe('manage_daemon refusals', () => {
       assert.ok(out.runInstead && out.runInstead.length > 0, 'a refusal must name the alternative');
     });
   }
+
+  it('still answers "doctor" for a tunnel caller (it is read-only, like status)', async () => {
+    // The secret store is faked: the real one is never read by this suite.
+    const out = await manageDaemon({ action: 'doctor' }, {
+      configDir: dir, origin: 'tunnel', auth: fakeAuth(), env: {},
+      primeStoredCredentials: async () => ({}),
+      getStoredCredentialsStatus: () => ({ state: 'empty', backend: null, reason: null }),
+    });
+    assert.equal(out.refused, undefined);
+    assert.equal(out.action, 'doctor');
+    assert.ok(Array.isArray(out.checks));
+  });
 
   it('still answers "status" for a tunnel caller (refusal is not the default)', async () => {
     const out = await manageDaemon({ action: 'status' }, { configDir: dir, origin: 'tunnel', auth: fakeAuth() });

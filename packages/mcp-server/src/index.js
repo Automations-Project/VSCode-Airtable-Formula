@@ -1774,6 +1774,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
     name: 'manage_daemon',
     description:
       'Inspect and control the MCP daemon this server runs in. action="status" is the diagnostic to reach for FIRST when tools start failing: it reports whether a daemon is running and whether YOU are it, the transport, uptime, version/provenance, the tunnel URL, and — the part nothing else exposes — the live session state (sessionDead, the last circuit-breaker trip INCLUDING Airtable\'s own response body, and the browser/auth busy queue). That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing. ' +
+      'action="doctor" is the interpreted version: ONE call that checks the lockfile, the daemon, the file a daemon starts from, the versions, a deliberate-stop marker, the daemon\'s configuration, whether credentials exist for the auth mode in effect (names the source, never a value) and the Airtable session, and returns for each check pass / warn / fail / skip with what to do about it. It is read-only and sends nothing to Airtable unless probe=true, which tests the login for real (in browser mode that can open a browser). ' +
       'Control actions: start (idempotent; reuses a healthy daemon rather than starting a second one), restart, stop (writes a sentinel so the VS Code extension does not silently respawn it), tunnel_enable, tunnel_disable, token_rotate. ' +
       'stop/restart answer first and exit afterwards, so this call returns normally and the daemon goes away a moment later. token_rotate and tunnel_* are loopback-only and are refused for callers arriving through the tunnel; status is returned to them with host-identifying fields blanked. The bearer token is never returned to anyone. ' +
       'Interactive tunnel setup (cloudflared login, creating a named tunnel) is deliberately NOT here — use the CLI or the VS Code dashboard.',
@@ -1783,8 +1784,12 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate'],
-          description: 'What to do. Start with "status" — it is read-only and never launches a browser or touches the lockfile.',
+          enum: ['status', 'start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate', 'doctor'],
+          description: 'What to do. Start with "status" (raw state) or "doctor" (a verdict and a fix per check) — both are read-only and never touch the lockfile.',
+        },
+        probe: {
+          type: 'boolean',
+          description: 'Used only by action="doctor". Default false: nothing is sent to Airtable. true: also test the login now (a request to Airtable; in browser mode this can open a browser).',
         },
         provider: {
           type: 'string',
@@ -2748,12 +2753,12 @@ const handlers = {
 
   // ── Meta: Daemon Control ──
 
-  async manage_daemon({ action, provider, domain, reason }) {
+  async manage_daemon({ action, provider, domain, reason, probe }) {
     // Dynamic import so the stdio path never pulls express + the daemon stack
     // into startup just to have this handler defined.
     const { manageDaemon } = await import('./daemon/manage.js');
     const result = await manageDaemon(
-      { action, provider, domain, reason },
+      { action, provider, domain, reason, probe },
       {
         auth,
         runtime: _daemonRuntime,

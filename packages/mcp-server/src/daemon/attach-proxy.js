@@ -19,16 +19,19 @@ function isDaemonStartRequest(msg) {
   return params?.name === 'manage_daemon' && ['start', 'restart'].includes(params?.arguments?.action);
 }
 
-/** The error for "a person stopped the daemon on purpose", worded from who wrote the sentinel. */
-function stoppedError(record) {
-  const by = record?.by;
-  const who =
-    by === 'extension' ? 'from the editor extension'
+/** Who stopped the daemon, worded from the sentinel's `by`. */
+export function describeStopper(by) {
+  return by === 'extension' ? 'from the editor extension'
     : by === 'cli' ? 'with the CLI (daemon stop)'
     : by === 'manage_daemon' ? 'with manage_daemon action="stop"'
     : `by: ${by ?? 'unknown'}`;
+}
+
+/** The error for "a person stopped the daemon on purpose", worded from who wrote the sentinel and when. */
+function stoppedError(record) {
+  const at = typeof record?.stoppedAt === 'string' && record.stoppedAt ? `, at ${record.stoppedAt}` : '';
   const err = new Error(
-    `the shared daemon was stopped on purpose (${who}). Ask the user before starting it again; to start it, call manage_daemon with action="start".`,
+    `the shared daemon was stopped on purpose (${describeStopper(record?.by)}${at}). Ask the user before starting it again; to start it, call manage_daemon with action="start".`,
   );
   err.code = 'DAEMON_STOPPED';
   return err;
@@ -476,8 +479,13 @@ export async function forwardToolCall({ daemon, name, args, fetchImpl = fetch })
  * A call that was never delivered keeps the original error and says why the daemon was
  * not used. A call that MAY have run leads with that instead: appended after
  * "CREDENTIALS_MISSING" it would read as "nothing ran" and invite a repeat.
+ * A daemon stopped on purpose leads with that, whole: the long missing-credentials advice
+ * would send the model to start a daemon a person stopped, so it is dropped.
  */
 export function forwardFailureText(name, originalMessage, forwardErr) {
+  if (forwardErr?.code === 'DAEMON_STOPPED') {
+    return `Error in ${name}: ${oneLine(forwardErr.message)} (This server has no credentials of its own: they are delivered to the daemon.)`;
+  }
   const cause = oneLine(forwardErr?.message ?? forwardErr).replace(/\.$/, '');
   if (forwardErr?.code === 'DAEMON_CALL_UNCERTAIN') {
     return `Error in ${name}: ${cause}. Check the result before calling it again. (This process had first failed with: ${originalMessage})`;

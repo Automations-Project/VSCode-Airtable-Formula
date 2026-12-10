@@ -14,16 +14,26 @@
  *    /daemon/session-health (it can launch Chromium via ensureLoggedIn()).
  * 3. `bearerToken` is never returned to anyone, in any mode — matching the CLI
  *    (`daemon status` redacts it) and the dashboard (DashboardProvider excludes it).
+ *
+ * `doctor` is `status` interpreted (a verdict and a fix per check). It follows the same
+ * three rules, and adds one read `status` does not make: it loads the operating
+ * system's secret store (see the doctor section below).
  */
-import { getHomeDir } from '../paths.js';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { getHomeDir, getProfileDir } from '../paths.js';
 import { getLockfilePath } from './lockfile.js';
-import { getDaemonStatus, adminRequest, ensureDaemon, restartDaemon, spawnDetachedDaemon } from './launcher.js';
+import { getDaemonStatus, adminRequest, ensureDaemon, restartDaemon, spawnDetachedDaemon, resolveCliEntry } from './launcher.js';
+import {
+  getInjectedCredentials, getStoredCredentials, getStoredCredentialsStatus, primeStoredCredentials,
+} from './cred-store.js';
+import { describeStopper } from './attach-proxy.js';
 import { readTunnelSettings } from './tunnel-providers/index.js';
 import { requestDaemonExit } from './exit-intent.js';
 import { clearStopSentinel, readStopSentinel, writeStopSentinel } from './stop-sentinel.js';
 
 export const MANAGE_DAEMON_ACTIONS = Object.freeze([
-  'status', 'start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate',
+  'status', 'start', 'restart', 'stop', 'tunnel_enable', 'tunnel_disable', 'token_rotate', 'doctor',
 ]);
 
 /**
@@ -87,7 +97,7 @@ function exitAlreadyStaged(action, pending) {
 }
 
 /**
- * @param {{action:string, provider?:string, domain?:string, reason?:string}} params
+ * @param {{action:string, provider?:string, domain?:string, reason?:string, probe?:boolean}} params
  * @param {{
  *   configDir?: string,
  *   auth?: any,
@@ -119,6 +129,10 @@ export async function manageDaemon(params = {}, deps = {}) {
     );
   }
 
+  // doctor reads the daemon state itself: a state that cannot be read is one skipped
+  // check, not a failed call.
+  if (action === 'doctor') return await doDoctor(params, origin, deps);
+
   const status = await readDaemonState(configDir, deps);
 
   switch (action) {
@@ -141,7 +155,7 @@ export async function manageDaemon(params = {}, deps = {}) {
  * and no status read in this tool is allowed to mutate anything.
  */
 async function readDaemonState(configDir, deps) {
-  const state = await getDaemonStatus({ configDir, healthTimeoutMs: 2_000 });
+  const state = await (deps.getDaemonStatus ?? getDaemonStatus)({ configDir, healthTimeoutMs: 2_000 });
   const record = state.record;
   const runtimeUuid = deps.runtime?.uuid ?? null;
   // Am-I-the-holder needs BOTH halves. `runtime.uuid` is set only by the process
@@ -494,5 +508,426 @@ async function doTokenRotate(state, deps) {
     version: result?.version ?? null,
     // The token itself is deliberately absent, in every mode.
     note: 'The new token is on disk at <configDir>/daemon.token and in the lockfile. Clients still holding the previous bearer will now get 401 and must re-read it; the VS Code extension picks it up from its lockfile watcher.',
+  };
+}
+
+// ─── doctor ───────────────────────────────────────────────────
+
+/**
+ * `doctor` is `status` interpreted: eight checks, each with a verdict and, when it is
+ * not a pass, the one concrete thing to do. It sends nothing to Airtable unless the
+ * caller passes `probe: true`, and it never mutates (no reclaimStale, no sentinel
+ * clearing). The one read `status` avoids and this allows is priming the operating
+ * system's secret store, which may start an OS tool for under a second.
+ *
+ * Nothing in an answer is a credential: the checks name sources and variable NAMES,
+ * never values. A tunnel caller gets the same verdicts with every path, pid, port and
+ * config dir left out (the same class of fields doStatus blanks).
+ */
+
+/** The fix when no source holds credentials (the exact text other docs and tests quote). */
+const CREDENTIALS_FIX =
+  'Save them once with "npx airtable-user-mcp credentials set", or turn on "Keep credentials for the daemon" in the Airtable Formula extension\'s settings, or open the editor so it can deliver them to the daemon.';
+
+const DOCTOR_SKIP_NOT_TESTED =
+  'Not tested. Call manage_daemon with action="doctor" and probe=true to test the login now.';
+
+const brief = (value, max = 300) => {
+  const line = String(value ?? '').trim().replace(/\s*\r?\n\s*/g, ' | ');
+  return line.length > max ? `${line.slice(0, max)}...` : line;
+};
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** -1 | 0 | 1 comparing two x.y.z versions numerically, or null when either is not one (pre-release tags are ignored). */
+function compareVersions(a, b) {
+  const parse = (v) => /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? ''))?.slice(1).map(Number) ?? null;
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < 3; i++) {
+    if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** What to do about a rejected or expired login, per auth mode. */
+function reauthAdvice(authMode) {
+  if (authMode === 'direct-login') {
+    return 'Re-enter the credentials in the Airtable Formula extension or run "npx airtable-user-mcp credentials set".';
+  }
+  if (authMode === 'byo') return 'Paste a fresh cookie with "npx airtable-user-mcp credentials set --mode byo".';
+  return `Sign in again with "${CLI} login".`;
+}
+
+const CHECK_LABELS = Object.freeze({
+  lockfile: 'Daemon lockfile',
+  daemon: 'Shared daemon',
+  'spawn-entry': 'Daemon start entry',
+  version: 'Server version',
+  'stop-sentinel': 'Deliberate stop marker',
+  config: 'Daemon configuration',
+  credentials: 'Credentials',
+  session: 'Airtable session',
+});
+
+async function doDoctor(params, origin, deps) {
+  const configDir = deps.configDir ?? getHomeDir();
+  const env = deps.env ?? process.env;
+  const authModeRaw = String(env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase();
+  const authMode = authModeRaw === 'byo' || authModeRaw === 'direct-login' ? authModeRaw : 'browser';
+
+  let state = null;
+  let stateError = null;
+  try {
+    state = await readDaemonState(configDir, deps);
+  } catch (error) {
+    stateError = error;
+  }
+
+  const ctx = {
+    configDir, env, deps, state, stateError, authMode,
+    redact: origin === 'tunnel',
+    probe: params.probe === true,
+  };
+  ctx.sentinel = () => (deps.readStopSentinel ?? readStopSentinel)({ configDir });
+
+  const checks = [];
+  for (const [id, run] of [
+    ['lockfile', checkLockfile],
+    ['daemon', checkDaemon],
+    ['spawn-entry', checkSpawnEntry],
+    ['version', checkVersion],
+    ['stop-sentinel', checkStopSentinel],
+    ['config', checkConfig],
+    ['credentials', checkCredentials],
+    ['session', checkSession],
+  ]) {
+    checks.push(await runCheck(id, run, ctx));
+  }
+
+  const failed = checks.filter((c) => c.status === 'fail');
+  const warned = checks.filter((c) => c.status === 'warn');
+  const summary =
+    (failed.length ? `${failed.length} problem(s): ${failed.map((c) => c.label).join(', ')}.` : 'All checks passed.') +
+    (warned.length ? ` ${warned.length} warning(s).` : '');
+  return { action: 'doctor', ok: failed.length === 0, summary, checks };
+}
+
+/** One check: its result, or a skip that says why it could not run. Never throws. */
+async function runCheck(id, run, ctx) {
+  const label = CHECK_LABELS[id];
+  try {
+    const { status, detail, fix } = await run(ctx);
+    return { id, label, status, detail, ...(fix && status !== 'pass' ? { fix } : {}) };
+  } catch (error) {
+    const why = ctx.redact ? '' : `: ${brief(error instanceof Error ? error.message : error, 200)}`;
+    return { id, label, status: 'skip', detail: `This check could not run${why}.` };
+  }
+}
+
+const needState = (ctx) => {
+  if (ctx.state) return null;
+  const why = ctx.redact ? '' : ` (${brief(ctx.stateError instanceof Error ? ctx.stateError.message : ctx.stateError, 200)})`;
+  return { status: 'skip', detail: `The daemon state could not be read${why}.` };
+};
+
+function checkLockfile(ctx) {
+  const missing = needState(ctx);
+  if (missing) return missing;
+  const { record, running, stale } = ctx.state;
+  if (record) {
+    return stale
+      ? {
+          status: 'warn',
+          detail: 'The lockfile is stale: the daemon it names is gone or no longer answers as itself.',
+          fix: 'Call manage_daemon with action="start"; it reclaims a stale lockfile.',
+        }
+      : { status: 'pass', detail: 'A valid lockfile is present.' };
+  }
+  if (running) {
+    return {
+      status: 'warn',
+      detail: 'A lockfile exists but cannot be read yet; a daemon may be writing it right now.',
+      fix: 'Run doctor again in a few seconds. If it persists, call manage_daemon with action="start", which reclaims it.',
+    };
+  }
+  if (stale) {
+    return {
+      status: 'warn',
+      detail: 'A lockfile exists but cannot be parsed (a writer that crashed left it behind).',
+      fix: 'Call manage_daemon with action="start"; it reclaims an unparsable lockfile.',
+    };
+  }
+  return { status: 'pass', detail: 'No lockfile: no daemon is registered.' };
+}
+
+function checkDaemon(ctx) {
+  const missing = needState(ctx);
+  if (missing) return missing;
+  const { state, redact } = ctx;
+  const { record, running, healthy, isHolder } = state;
+
+  if (running && healthy && record) {
+    const where = redact ? '' : ` (pid ${record.pid}, port ${record.port})`;
+    const up = formatDuration(uptimeMsFrom(record.startedAt));
+    const who = isHolder ? 'This process is the daemon.' : 'This process is an in-process server next to it.';
+    return { status: 'pass', detail: `A daemon is running and healthy${where}${up ? `, up ${up}` : ''}. ${who}` };
+  }
+  if (running && !record) {
+    return {
+      status: 'warn',
+      detail: 'A daemon is starting: its lockfile cannot be read yet.',
+      fix: 'Run doctor again in a few seconds.',
+    };
+  }
+  if (running) {
+    const where = redact ? '' : ` (pid ${record.pid})`;
+    if (state.health?.closing === true) {
+      return {
+        status: 'warn',
+        detail: `A daemon is running${where} but is shutting down; it refuses new work.`,
+        fix: 'Wait a few seconds for it to finish, then call manage_daemon with action="start".',
+      };
+    }
+    return {
+      status: 'warn',
+      detail: `A daemon is running${where} but is not healthy: it does not answer its health check as the process the lockfile names.`,
+      fix: 'Call manage_daemon with action="restart".',
+    };
+  }
+  const stoppedOnPurpose = safe(() => ctx.sentinel(), null);
+  return {
+    status: 'warn',
+    detail: 'No daemon is running. This process is an in-process server and serves calls itself.',
+    fix: stoppedOnPurpose
+      ? 'The daemon was stopped on purpose (see the stop-sentinel check): ask the user before calling manage_daemon with action="start".'
+      : 'Call manage_daemon with action="start" to start the shared daemon.',
+  };
+}
+
+function checkSpawnEntry(ctx) {
+  const resolveEntry = ctx.deps.resolveEntry ?? resolveCliEntry;
+  try {
+    const entry = resolveEntry();
+    return {
+      status: 'pass',
+      detail: ctx.redact ? 'The file a daemon would be started from exists.' : `A daemon would be started from ${entry}.`,
+    };
+  } catch (error) {
+    if (error?.code !== 'DAEMON_ENTRY_NOT_FOUND') throw error;
+    return {
+      status: 'fail',
+      detail: ctx.redact
+        ? 'The file a daemon would be started from does not exist.'
+        : `${brief(error.message, 600)}`,
+      fix: 'Reinstall or update the extension (or the airtable-user-mcp package): this install is missing the file a daemon starts from, so every start would die silently.',
+    };
+  }
+}
+
+function checkVersion(ctx) {
+  const missing = needState(ctx);
+  if (missing) return missing;
+  const { record, running } = ctx.state;
+  const mine = ctx.deps.version;
+  if (!record || !running) return { status: 'skip', detail: 'No daemon is running, so there is no daemon version to compare.' };
+  const theirs = record.version;
+  const order = compareVersions(mine, theirs);
+  if (order === null) {
+    return { status: 'skip', detail: `The versions cannot be compared (this server: ${mine ?? 'unknown'}, daemon: ${theirs ?? 'unknown'}).` };
+  }
+  if (order === 0) return { status: 'pass', detail: `This server and the daemon are both ${mine}.` };
+  if (order > 0) {
+    return {
+      status: 'warn',
+      detail: `The daemon (${theirs}) is older than this server (${mine}).`,
+      fix: 'Call manage_daemon with action="restart" so the daemon runs the newer version.',
+    };
+  }
+  return {
+    status: 'warn',
+    detail: `This server (${mine}) is older than the daemon (${theirs}).`,
+    fix: 'Update this client (the extension or the airtable-user-mcp package) to the daemon\'s version or newer.',
+  };
+}
+
+function checkStopSentinel(ctx) {
+  const sentinel = ctx.sentinel();
+  if (!sentinel) return { status: 'pass', detail: 'No stop marker: the daemon was not stopped on purpose.' };
+  const live = Boolean(ctx.state?.running && ctx.state?.healthy);
+  if (live) {
+    return {
+      status: 'pass',
+      detail: 'A stop marker from an earlier deliberate stop exists, but a daemon is running, and a running daemon outranks it.',
+    };
+  }
+  const at = typeof sentinel.stoppedAt === 'string' && sentinel.stoppedAt ? `, at ${sentinel.stoppedAt}` : '';
+  const reason = typeof sentinel.reason === 'string' && sentinel.reason.trim() ? ` Reason given: ${brief(sentinel.reason, 200)}.` : '';
+  return {
+    status: 'warn',
+    detail: `The daemon was stopped on purpose (${describeStopper(sentinel.by)}${at}).${reason}`,
+    fix: 'Ask the user before starting it again; to start it, call manage_daemon with action="start".',
+  };
+}
+
+function checkConfig(ctx) {
+  const missing = needState(ctx);
+  if (missing) return missing;
+  const { state, env, authMode } = ctx;
+  if (!state.record || !state.running || !state.healthy) return { status: 'skip', detail: 'No healthy daemon to compare with.' };
+  if (state.isHolder) return { status: 'skip', detail: 'This process is the daemon, so its settings are the ones in force.' };
+  const mine = { authMode, httpClient: env.AIRTABLE_HTTP_CLIENT || 'fetch' };
+  const theirs = state.health ?? {};
+  const reported = Object.keys(mine).filter((key) => theirs[key] !== undefined);
+  if (reported.length === 0) return { status: 'skip', detail: 'The daemon does not report its configuration.' };
+  const differing = reported.filter((key) => theirs[key] !== mine[key]);
+  if (differing.length === 0) {
+    return { status: 'pass', detail: `The daemon in another process runs with the same settings (${reported.map((k) => `${k}=${mine[k]}`).join(', ')}).` };
+  }
+  return {
+    status: 'warn',
+    detail: `The daemon in another process runs with different settings, and ITS settings apply to attached clients: ${differing.map((k) => `${k}=${theirs[k]} (this process: ${mine[k]})`).join(', ')}.`,
+    fix: 'Restart the daemon from the app whose settings should apply (stop it, then start it from that app).',
+  };
+}
+
+async function checkCredentials(ctx) {
+  const { deps, env, configDir, redact, authMode } = ctx;
+  const fileExists = deps.fileExists ?? existsSync;
+
+  if (authMode === 'browser') {
+    const dir = (deps.getProfileDir ?? getProfileDir)();
+    const where = redact ? '' : ` (${dir})`;
+    return fileExists(dir)
+      ? { status: 'pass', detail: `The browser profile exists${where}: a login was completed on this machine.` }
+      : {
+          status: 'fail',
+          detail: `The browser profile does not exist${where}: no login has been completed on this machine.`,
+          fix: `Run "${CLI} login".`,
+        };
+  }
+
+  const needs = authMode === 'byo' ? ['cookie'] : ['email', 'password'];
+  const complete = (creds) => Boolean(creds) && typeof creds === 'object' && needs.every((k) => typeof creds[k] === 'string' && creds[k].trim());
+  const envNames = authMode === 'byo' ? ['AIRTABLE_COOKIE', 'AIRTABLE_CSRF'] : ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET'];
+  const envNeeded = authMode === 'byo' ? ['AIRTABLE_COOKIE'] : ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD'];
+  const isSet = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
+  const fileName = authMode === 'byo' ? 'credentials.json' : 'login.json';
+
+  const fromEditor = complete((deps.getInjectedCredentials ?? getInjectedCredentials)());
+  const setNames = envNames.filter(isSet);
+  const fromEnv = envNeeded.every(isSet);
+
+  // Reading the store can start an OS tool for under a second: allowed here, not in `status`.
+  await (deps.primeStoredCredentials ?? primeStoredCredentials)({ configDir });
+  const store = (deps.getStoredCredentialsStatus ?? getStoredCredentialsStatus)();
+  const fromStore = store.state === 'loaded' && complete((deps.getStoredCredentials ?? getStoredCredentials)());
+  const storeWhat = `the operating system's secret store (${store.backend ?? 'no backend'})`;
+  const storeText = store.state === 'loaded' && !fromStore
+    ? `${storeWhat}: loaded, but it does not hold what ${authMode} needs`
+    : `${storeWhat}: ${store.state}${store.reason && !redact ? ` (${brief(store.reason, 200)})` : ''}`;
+
+  const fileFound = Boolean(fileExists(join(configDir, fileName)));
+
+  const sources = [
+    { used: fromEditor, label: 'the editor (in memory)', line: `the editor (in memory): ${fromEditor ? 'delivered' : 'nothing delivered'}` },
+    { used: fromEnv, label: `the environment (${setNames.join(', ')})`, line: `the environment: ${setNames.length ? `${setNames.join(', ')} set` : 'none set'}` },
+    { used: fromStore, label: storeWhat, line: storeText },
+    { used: fileFound, label: `the plaintext file ${fileName}`, line: `the plaintext file ${fileName}: ${fileFound ? 'present' : 'absent'}` },
+  ];
+  const checked = `Checked, in order: ${sources.map((s) => s.line).join('; ')}.`;
+  const winner = sources.find((s) => s.used);
+  if (!winner) {
+    return { status: 'fail', detail: `No source holds credentials for ${authMode}. ${checked}`, fix: CREDENTIALS_FIX };
+  }
+
+  const fixes = [];
+  if (fileFound) {
+    fixes.push(`Move them to the operating system's secret store with "npx airtable-user-mcp credentials set" and delete ${fileName}.`);
+  }
+  if (store.state === 'unreadable') {
+    fixes.push('The secret store holds saved credentials that could not be decrypted; save them again with "npx airtable-user-mcp credentials set".');
+  }
+  return {
+    status: fixes.length ? 'warn' : 'pass',
+    detail: `Credentials for ${authMode} will come from ${winner.label}. ${checked}`,
+    fix: fixes.join(' '),
+  };
+}
+
+async function checkSession(ctx) {
+  const { deps, authMode, redact, probe, state } = ctx;
+  const elsewhere = state?.record && state.running && state.healthy && !state.isHolder
+    ? ` This process serves in-process; the daemon in ${redact ? 'another process' : `pid ${state.record.pid}`} holds the session that attached clients use.`
+    : '';
+  const auth = deps.auth ?? null;
+  if (!auth) return { status: 'skip', detail: `This process has no session to inspect.${elsewhere}` };
+
+  const parts = []; // { status, detail, fix? }
+
+  // What is already known: no request is sent for any of it.
+  if (auth.isSessionDead?.() === true) {
+    const trip = auth.getLastTrip?.() ?? null;
+    const retryAt = auth.getBreakerRetryAt?.() ?? null;
+    const throttled = trip?.status === 429 || trip?.status === 503;
+    parts.push({
+      status: 'fail',
+      detail:
+        `The session breaker is latched${trip ? ` (HTTP ${trip.status ?? 'unknown'}, reason ${trip.reason ?? 'unknown'})` : ''}.` +
+        (trip?.body ? ` Airtable's response: ${brief(trip.body, 300)}.` : '') +
+        (retryAt ? ` The server tries again by itself after ${retryAt}.` : ''),
+      fix: throttled
+        ? `Airtable is throttling or unavailable: wait${retryAt ? ` until ${retryAt}` : ''}. The next call after that retries by itself; no new login is needed.`
+        : reauthAdvice(authMode),
+    });
+  }
+  const guard = authMode === 'direct-login' ? auth.getLoginGuardState?.() ?? null : null;
+  if (guard && (guard.state === 'rejected' || guard.state === 'blocked')) {
+    parts.push({
+      status: 'fail',
+      detail:
+        `The login guard reports "${guard.state}" after ${guard.failures ?? 0} failed login(s); last code ${guard.lastCode ?? 'unknown'}${guard.lastAt ? ` at ${guard.lastAt}` : ''}.` +
+        (guard.retryAt ? ` The next attempt is allowed after ${guard.retryAt}.` : ''),
+      fix: `${reauthAdvice(authMode)} Retrying with the same credentials is refused by the guard.`,
+    });
+  } else if (guard && (guard.state === 'backing-off' || guard.state === 'challenged')) {
+    parts.push({
+      status: 'warn',
+      detail:
+        `The login guard is ${guard.state}${guard.lastCode ? ` (last code ${guard.lastCode})` : ''}.` +
+        (guard.retryAt ? ` The next login attempt is allowed after ${guard.retryAt}.` : ''),
+      fix: `Wait${guard.retryAt ? ` until ${guard.retryAt}` : ''}; the guard lets the next attempt through by itself. Do not repeat the call in a loop.`,
+    });
+  }
+
+  // Only because the caller asked: this sends a request to Airtable (and in browser mode can open a browser).
+  if (probe) {
+    const result = await auth.checkSessionHealth();
+    parts.push(result?.valid
+      ? { status: 'pass', detail: 'The session was tested just now and Airtable accepted it.' }
+      : {
+          status: 'fail',
+          detail: `The session was tested just now and Airtable did not accept it: ${brief(result?.error ?? (result?.status ? `HTTP ${result.status}` : 'no reason given'), 300)}`,
+          fix: reauthAdvice(authMode),
+        });
+  }
+
+  if (parts.length === 0) return { status: 'skip', detail: `${DOCTOR_SKIP_NOT_TESTED}${elsewhere}` };
+  const rank = { fail: 3, warn: 2, pass: 1 };
+  const status = parts.reduce((worst, p) => (rank[p.status] > rank[worst] ? p.status : worst), 'pass');
+  return {
+    status,
+    detail: `${parts.map((p) => p.detail).join(' ')}${elsewhere}`,
+    fix: parts.filter((p) => p.fix).map((p) => p.fix).join(' '),
   };
 }

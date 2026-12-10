@@ -253,6 +253,22 @@ async function run() {
   await manageDaemon({ action: 'status' }, CALL_TIMEOUT_MS,
     'the daemon\'s own control tool (manage_daemon) does not work in the bundle, so neither the model nor the extension can see or administer the daemon');
 
+  // 1b. The bundle can diagnose itself: doctor answers, the file a daemon starts from
+  // exists (the bundle once resolved one that did not, and every start died silently),
+  // and the daemon is up. No probe: nothing is sent to Airtable.
+  {
+    const { payload, text } = await manageDaemon({ action: 'doctor' }, CALL_TIMEOUT_MS,
+      'the doctor does not answer in the bundle, so nothing can tell the model what is wrong with its daemon');
+    const checks = Array.isArray(payload?.checks) ? payload.checks : null;
+    if (!checks) fail(`manage_daemon doctor did not return a checks list (${text.slice(0, 300)}): the diagnosis does not work in the bundle`);
+    for (const id of ['spawn-entry', 'daemon']) {
+      const check = checks.find((c) => c.id === id);
+      if (!check || check.status !== 'pass') {
+        fail(`doctor check "${id}" is ${check ? check.status : 'missing'} (${JSON.stringify(check ?? null).slice(0, 300)}): the bundle cannot diagnose itself or its daemon entry path does not exist`);
+      }
+    }
+  }
+
   // 2. Restart: a new daemon, and the SAME client keeps working.
   {
     const { payload, text } = await manageDaemon({ action: 'restart' }, CALL_TIMEOUT_MS,

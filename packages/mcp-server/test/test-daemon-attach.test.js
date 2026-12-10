@@ -275,15 +275,17 @@ describe('stdio entry heals itself around the shared daemon', () => {
   const callListTables = (client) => client.request('tools/call', { name: 'list_tables', arguments: { appId: 'appAAAAAAAAAAAAAA' } }, 55_000);
   const textOf = (res) => (res.result?.content ?? []).map((c) => c.text).join('\n');
 
-  it('in-process call missing credentials, daemon stopped on purpose: the original error names why the daemon was not used', { timeout: TEST_TIMEOUT }, async () => {
+  it('in-process call missing credentials, daemon stopped on purpose: the error leads with who stopped it and when', { timeout: TEST_TIMEOUT }, async () => {
     const home = newHome();
     writeStopSentinel({ configDir: home, by: 'test' });
     const client = startClient(home, { AIRTABLE_AUTH_MODE: 'direct-login' });
     await client.initialize();
     const res = await callListTables(client);
     const text = textOf(res);
-    assert.match(text, /^Error in list_tables: DIRECT_LOGIN_CREDENTIALS_MISSING/, JSON.stringify(res).slice(0, 400) + ' stderr: ' + client.stderr().slice(-300));
-    assert.match(text, /\(Tried the shared daemon instead: the shared daemon was stopped on purpose \(.*\)\. Ask the user before starting it again.*action="start"\.\)$/);
+    // The real reason leads, with who and when; the long missing-credentials advice is gone
+    // (following it would start a daemon a person stopped).
+    assert.match(text, /^Error in list_tables: the shared daemon was stopped on purpose \(by: test, at \d{4}-\d\d-\d\dT[\d:.]+Z\)\. Ask the user before starting it again; to start it, call manage_daemon with action="start"\. \(This server has no credentials of its own: they are delivered to the daemon\.\)$/, JSON.stringify(res).slice(0, 500) + ' stderr: ' + client.stderr().slice(-300));
+    assert.doesNotMatch(text, /DIRECT_LOGIN_CREDENTIALS_MISSING|Tried the shared daemon instead/);
     assert.equal(existsSync(join(home, 'daemon.lock')), false);
   });
 
