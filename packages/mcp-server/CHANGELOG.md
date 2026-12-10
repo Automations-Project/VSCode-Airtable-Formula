@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed — dates written to date fields (2026-12-11)
+
+- **`create_records` and `update_records` now accept `YYYY-MM-DD` and any ISO 8601 timestamp with a zone for date
+  fields.** They convert the value to the form Airtable's internal API requires (`YYYY-MM-DDTHH:mm:ss.sssZ`; a bare
+  date becomes midnight UTC, a timestamp with an offset becomes the same instant in UTC). Before, a bare date failed
+  with a 403 that read like a permission error. Only date columns are touched (a text field holding `2026-12-11`
+  keeps it), and the table is looked up only when a value needs converting. An impossible date (`2026-02-30`) now
+  fails that row with a clear message and sends nothing for it. A response that contains a `FIELD_FORBIDDEN` failure
+  carries one `hint` saying the 403 also means "wrong value format", not only "no permission". New module
+  `src/record-cells.js`; the sync engine is unaffected.
+
 ### Added (2026-12-10 — credentials without the editor, bounded logins, `doctor`)
 
 - **Credentials can be kept in the operating system's secret store, so a daemon restarted while the editor is

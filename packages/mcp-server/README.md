@@ -587,6 +587,8 @@ filterByFormula: "FIND('John Smith', {Name Lookup})"   // returns 0 results
 | `update_records` | Update primitive / single-select cells of existing records via `cellValuesByColumnId`. Array cells (multi-select, links, attachments) are not set here. Per-row isolation. |
 | `upload_attachment` | Upload attachments into an attachment cell by URL — Airtable's servers fetch each URL directly (bytes are never proxied through this server). The only way to set `multipleAttachments` fields; `update_records` cannot. Appends to the cell (calling twice adds two). |
 
+Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a bare date is written as midnight UTC.
+
 ### Record Destructive (1)
 
 | Tool | Description |

@@ -202,6 +202,7 @@ const headerSafe = (s) => String(s).replace(/[\r\n]+/g, ' ').replace(/"/g, "'");
 import { stripHeader } from './formula-header.js';
 import { formulaRefsToNames, buildFieldNameMap } from './formula-refs.js';
 import { uploadAttachmentsByUrl } from './attachments.js';
+import { forbiddenHint } from './record-cells.js';
 import { lintAirtableCode, MAX_TEXT_LENGTH as LINT_MAX_TEXT_LENGTH } from './lint.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1672,7 +1673,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'create_records',
-    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal.',
+    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1692,7 +1693,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'update_records',
-    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. (Array cells — multi-select, links, attachments — are not set here.) Per-row isolation.',
+    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. (Array cells — multi-select, links, attachments — are not set here.) Per-row isolation. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -2665,12 +2666,14 @@ const handlers = {
 
   async create_records({ appId, tableId, viewId, records, debug }) {
     const result = await client.createRecords(appId, tableId, records, { viewId });
-    return ok(result, result, debug);
+    const hint = forbiddenHint(result.failed);
+    return ok(hint ? { ...result, hint } : result, result, debug);
   },
 
   async update_records({ appId, tableId, updates, debug }) {
     const result = await client.updateRecords(appId, tableId, updates);
-    return ok(result, result, debug);
+    const hint = forbiddenHint(result.failed);
+    return ok(hint ? { ...result, hint } : result, result, debug);
   },
 
   async upload_attachment({ appId, updates, debug }) {

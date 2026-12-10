@@ -328,6 +328,8 @@ Configure legacy form views (public-facing, so gated separately from other view-
 | `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Does NOT set array cells (multi-select, links, attachments) — those need `upload_attachment` or an Official MCP record update. |
 | `upload_attachment` | Set a `multipleAttachments` cell by URL — Airtable fetches the URL server-side. The only tool that can write attachment cells; `update_records` cannot. |
 
+Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a bare date is written as midnight UTC.
+
 ---
 
 ### Category 14: Record Destructive (1 tool)
