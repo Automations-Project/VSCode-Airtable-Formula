@@ -34,7 +34,7 @@ vi.mock('vscode', () => ({
 
 // RED state — DaemonManager import will fail (module not yet created in 05-06-PLAN.md)
 // and createHttpDefinition is not yet exported from registration.ts (05-07-PLAN.md).
-import { DaemonManager, describeDaemonConfigMismatch, isDaemonOlder } from '../mcp/daemon-manager.js';
+import { DaemonManager, DAEMON_TOO_OLD_FOR_STORE, describeDaemonConfigMismatch, isDaemonOlder } from '../mcp/daemon-manager.js';
 import { createHttpDefinition } from '../mcp/registration.js';
 
 // Test scaffolds for EXT-01 (HTTP definition duck-type) and EXT-03 (buildDaemonEnv)
@@ -1863,6 +1863,96 @@ describe('DaemonManager.takeStaleDaemonRestart', () => {
   });
 });
 
+describe('DaemonManager.takeStaleDaemonAction: only the editor\'s own kind of daemon is restarted on its own', () => {
+  // A daemon started by a standalone client (Claude Desktop, Cursor via npx) runs under THAT client's
+  // environment. Replacing it from the editor would silently drop that client's configuration, so an
+  // older daemon is restarted automatically only when it is evidently ours; otherwise the user is told.
+  const configDir = path.join(os.tmpdir(), 'test-daemon-stale-action-never-created');
+  const editor = { authMode: 'byo', httpClient: 'fetch' };
+  const ours = { uuid: 'u1', version: '2.5.1', authMode: 'byo', httpClient: 'fetch', configDir };
+  let dm: InstanceType<typeof DaemonManager>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-10T10:00:00Z'));
+    dm = new DaemonManager(configDir, '/tmp/test-ext-path');
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('same authMode, httpClient and configDir: restart, reporting the daemon\'s own version', () => {
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)).toEqual({ action: 'restart', daemonVersion: '2.5.1' });
+  });
+
+  it('a trailing separator on the configDir is the same directory', () => {
+    expect(dm.takeStaleDaemonAction({ ...ours, configDir: configDir + path.sep }, '2.6.0', editor))
+      .toEqual({ action: 'restart', daemonVersion: '2.5.1' });
+  });
+
+  it.each([
+    ['authMode differs', { authMode: 'direct-login' }],
+    ['httpClient differs', { httpClient: 'impit' }],
+    ['configDir differs', { configDir: path.join(os.tmpdir(), 'somebody-elses-dir') }],
+    ['authMode unknown', { authMode: undefined }],
+    ['httpClient unknown', { httpClient: undefined }],
+    ['configDir unknown', { configDir: undefined }],
+    ['configDir null', { configDir: null }],
+  ])('%s: warn, no restart', (_name, change) => {
+    expect(dm.takeStaleDaemonAction({ ...ours, ...change }, '2.6.0', editor))
+      .toEqual({ action: 'warn', daemonVersion: '2.5.1' });
+  });
+
+  it('warns once per daemon uuid, then stays quiet (and says it handled it), and warns again for a new daemon', () => {
+    const foreign = { ...ours, authMode: 'direct-login' };
+    expect(dm.takeStaleDaemonAction(foreign, '2.6.0', editor)?.action).toBe('warn');
+    expect(dm.takeStaleDaemonAction(foreign, '2.6.0', editor)).toEqual({ action: 'quiet', daemonVersion: '2.5.1' });
+    expect(dm.takeStaleDaemonAction({ ...foreign, uuid: 'u2' }, '2.6.0', editor)?.action).toBe('warn');
+  });
+
+  it('a foreign daemon never uses up the restart window of the editor\'s own', () => {
+    dm.takeStaleDaemonAction({ ...ours, authMode: 'direct-login' }, '2.6.0', editor);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+  });
+
+  it('an own daemon keeps the 10-minute restart window', () => {
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+    vi.advanceTimersByTime(10 * 60_000 - 1);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+  });
+
+  it('is never due for an equal or newer daemon, or when a version is unknown, whoever started it', () => {
+    for (const health of [{ ...ours, version: '2.6.0' }, { ...ours, version: '2.7.0' }, { ...ours, authMode: 'x', version: '2.6.0' }, { uuid: 'u1' }, null]) {
+      expect(dm.takeStaleDaemonAction(health, '2.6.0', editor)).toBeNull();
+    }
+    expect(dm.takeStaleDaemonAction(ours, 'unknown', editor)).toBeNull();
+  });
+
+  it('giving up (a restart that left the daemon old) stops automatic attempts for the whole session, not for 10 minutes', () => {
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)?.action).toBe('restart');
+    dm.giveUpStaleRestart('u1');
+    vi.advanceTimersByTime(24 * 60 * 60_000);
+    expect(dm.takeStaleDaemonAction(ours, '2.6.0', editor)).toBeNull();
+    expect(dm.takeStaleDaemonAction({ ...ours, uuid: 'u7' }, '2.6.0', editor)).toBeNull();
+  });
+
+  it('staleRestartPending: an older daemon is covered by the update path until a restart has been given up on', () => {
+    expect(dm.staleRestartPending(ours, '2.6.0')).toBe(true);
+    expect(dm.staleRestartPending({ ...ours, authMode: 'direct-login' }, '2.6.0')).toBe(true);   // the "restart it" warning covers it
+    expect(dm.staleRestartPending({ ...ours, version: '2.6.0' }, '2.6.0')).toBe(false);
+    expect(dm.staleRestartPending({ uuid: 'u1' }, '2.6.0')).toBe(false);
+    expect(dm.staleRestartPending(null, '2.6.0')).toBe(false);
+    dm.giveUpStaleRestart('u1');
+    expect(dm.staleRestartPending(ours, '2.6.0')).toBe(false);
+  });
+
+  it('giving up marks that daemon as already warned about; a different foreign daemon still warns', () => {
+    dm.giveUpStaleRestart('u1');
+    expect(dm.takeStaleDaemonAction({ ...ours, authMode: 'direct-login' }, '2.6.0', editor)?.action).toBe('quiet');
+    expect(dm.takeStaleDaemonAction({ ...ours, uuid: 'u2', authMode: 'direct-login' }, '2.6.0', editor)?.action).toBe('warn');
+  });
+});
+
 describe('DaemonManager.restartDaemon', () => {
   let tmpDir: string;
   let dm: InstanceType<typeof DaemonManager>;
@@ -2193,9 +2283,22 @@ describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS s
       expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: true });
     });
 
-    it('an older daemon (plain {ok:true}) after persist:false reports no error', async () => {
+    it.each([true, false])('a daemon that predates the feature (plain {ok:true}) after persist:%s says it cannot manage its stored copy', async (persist) => {
       daemonReplies({ ok: true });
-      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: true });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist }))
+        .toEqual({ delivered: true, storeError: DAEMON_TOO_OLD_FOR_STORE });
+      expect(DAEMON_TOO_OLD_FOR_STORE).toBe('daemon too old to manage its stored copy');
+      expect(showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('a push that carried no persist asks nothing of the store, so a plain {ok:true} is just delivered', async () => {
+      daemonReplies({ ok: true });
+      expect(await dm.pushAuthCredentialsDetailed(cookie)).toEqual({ delivered: true });
+    });
+
+    it('a daemon that answers persisted:true is fine for persist:true', async () => {
+      daemonReplies({ ok: true, persisted: true, store: 'dpapi' });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: true })).toEqual({ delivered: true });
     });
 
     it('persist:true with a persistError keeps its one-time warning and is not reported as a cleanup failure', async () => {
@@ -2207,6 +2310,79 @@ describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS s
     it('a rejected push is not delivered', async () => {
       calls = stubDaemonFetch(() => ({ status: 401, body: '{"error":"Unauthorized"}' }));
       expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: false });
+    });
+  });
+
+  describe('how long a push may take', () => {
+    // A push that asks the daemon to use the OS secret store can legitimately take longer (an OS tool
+    // start, a keyring unlock: the daemon allows itself 15 s); giving up at 5 s reported "the running
+    // daemon could not be updated" although it had been.
+    const timersUsedBy = async (payload: Parameters<typeof dm.pushAuthCredentials>[0]) => {
+      daemonReplies({ ok: true, persisted: true });
+      const spy = vi.spyOn(globalThis, 'setTimeout');
+      try {
+        await dm.pushAuthCredentials(payload);
+        return spy.mock.calls.map(c => c[1]).filter((ms): ms is number => typeof ms === 'number');
+      } finally { spy.mockRestore(); }
+    };
+
+    it.each([true, false])('persist:%s waits up to 20 s', async (persist) => {
+      const delays = await timersUsedBy({ ...cookie, persist });
+      expect(delays).toContain(20_000);
+      expect(delays).not.toContain(5_000);
+    });
+
+    it('a push without persist keeps the 5 s limit', async () => {
+      const delays = await timersUsedBy(cookie);
+      expect(delays).toContain(5_000);
+      expect(delays).not.toContain(20_000);
+    });
+  });
+
+  describe('a push is a complete set or no push at all', () => {
+    // The daemon answers 400 to a non-clear push that lacks what its mode needs, as non-blank strings
+    // (direct-login: email AND password; byo: cookie). The extension never sends such a push.
+    const authCalls = () => calls.filter(c => c.path === '/daemon/auth-credentials');
+
+    it.each([
+      ['direct-login with only an email', { authMode: 'direct-login' as const, email: 'a@b.test' }],
+      ['direct-login with only a password', { authMode: 'direct-login' as const, password: 'PW' }],
+      ['direct-login with a blank email', { authMode: 'direct-login' as const, email: '  ', password: 'PW' }],
+      ['direct-login with a blank password', { authMode: 'direct-login' as const, email: 'a@b.test', password: ' ' }],
+      ['byo with no cookie', { authMode: 'byo' as const }],
+      ['byo with a blank cookie', { authMode: 'byo' as const, cookie: '   ' }],
+      ['byo carrying direct-login fields instead of a cookie', { authMode: 'byo' as const, email: 'a@b.test', password: 'PW' }],
+      ['direct-login carrying a cookie instead of email and password', { authMode: 'direct-login' as const, cookie: 'COOKIE-VALUE' }],
+    ])('%s: nothing is sent', async (_name, payload) => {
+      daemonReplies({ ok: true });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(await dm.pushAuthCredentialsDetailed({ ...payload, persist: true })).toEqual({ delivered: false });
+        expect(await dm.pushAuthCredentials(payload)).toBe(false);
+        expect(authCalls()).toHaveLength(0);
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/COOKIE-VALUE|a@b\.test|PW/);
+      } finally { warn.mockRestore(); }
+    });
+
+    it('a complete direct-login set, with or without a TOTP secret, and a complete cookie are sent', async () => {
+      daemonReplies({ ok: true });
+      expect(await dm.pushAuthCredentials({ authMode: 'direct-login', email: 'a@b.test', password: 'PW' })).toBe(true);
+      expect(await dm.pushAuthCredentials({ authMode: 'direct-login', email: 'a@b.test', password: 'PW', totpSecret: 'T' })).toBe(true);
+      expect(await dm.pushAuthCredentials(cookie)).toBe(true);
+      expect(authCalls()).toHaveLength(3);
+    });
+
+    it('a 400 reply is one ordinary failed push: no retry, no notification, no secret or reply body in the log', async () => {
+      calls = stubDaemonFetch(() => ({ status: 400, body: JSON.stringify({ error: 'byo credentials need cookie COOKIE-VALUE' }) }));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(await dm.pushAuthCredentials({ ...cookie, persist: true }, { userInitiated: true })).toBe(false);
+        expect(authCalls()).toHaveLength(1);
+        expect(showWarningMessage).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toContain('HTTP 400');
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('COOKIE-VALUE');
+      } finally { warn.mockRestore(); }
     });
   });
 

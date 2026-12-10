@@ -82,7 +82,7 @@ const dependencies = vi.hoisted(() => ({
 }));
 
 // Lets one test change what getSettings() reports (the mock below spreads it over the mcp defaults).
-const settingsOverride = vi.hoisted(() => ({ mcp: {} as Record<string, unknown> }));
+const settingsOverride = vi.hoisted(() => ({ mcp: {} as Record<string, unknown>, auth: {} as Record<string, unknown> }));
 const credentialsClear = vi.hoisted(() => ({
   clearStoredCredentialsOrWarn: vi.fn(async (_target: { extensionPath: string; configDir: string }) => true),
 }));
@@ -142,6 +142,7 @@ vi.mock('../settings.js', () => ({
       refreshIntervalHours: 12,
       loginMode: 'manual',
       browserChoice: { mode: 'auto' },
+      ...settingsOverride.auth,
     },
     debug: { enabled: true, bufferSize: 1000, verboseHttp: false },
   }),
@@ -177,6 +178,7 @@ vi.mock('fs/promises', () => ({
 import * as vscode from 'vscode';
 import { parseExtensionMessage } from '@airtable-formula/shared';
 import { DashboardProvider } from '../webview/DashboardProvider.js';
+import { DaemonManager } from '../mcp/daemon-manager.js';
 
 type InboundMessage = (input: unknown) => void;
 
@@ -236,6 +238,7 @@ describe('DashboardProvider webview trust boundary', () => {
     dependencies.readFile.mockReset();
     skill.scope = 'global';
     settingsOverride.mcp = {};
+    settingsOverride.auth = {};
     credentialsClear.clearStoredCredentialsOrWarn.mockResolvedValue(true);
     vscodeMock.configValues.clear();
     for (const key of Object.keys(dependencies.ideConfigs)) delete dependencies.ideConfigs[key];
@@ -925,6 +928,175 @@ describe('DashboardProvider webview trust boundary', () => {
       expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
     });
 
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(r => { resolve = r; });
+      return { promise, resolve };
+    };
+    const persistFlags = (dm: ReturnType<typeof healthyDaemon>) => dm.pushAuthCredentialsDetailed.mock.calls.map(c => c[0].persist);
+
+    it('ON then OFF while the first effect is still pending ends OFF: the last push says persist:false', async () => {
+      setMode('byo', true);
+      const gate = deferred();
+      const dm = healthyDaemon();
+      dm.pushAuthCredentialsDetailed.mockImplementationOnce(async () => { await gate.promise; return { delivered: true }; });
+      const { provider } = wire(dm);
+
+      const first = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      await vi.waitFor(() => expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1));
+      setMode('byo', false);                                        // the user switches it off meanwhile
+      const second = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      gate.resolve();
+      await Promise.all([first, second]);
+
+      expect(persistFlags(dm)).toEqual([true, false]);
+      expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
+    });
+
+    it('ON then OFF with no daemon ends with the CLI clear', async () => {
+      setMode('byo', true);
+      const gate = deferred();
+      const dm = noDaemon();
+      dm.getDaemonStatus.mockImplementationOnce(async () => { await gate.promise; return { running: false, healthy: false }; });
+      const { provider } = wire(dm);
+
+      const first = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      await vi.waitFor(() => expect(dm.getDaemonStatus).toHaveBeenCalledTimes(1));
+      setMode('byo', false);
+      const second = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      gate.resolve();
+      await Promise.all([first, second]);
+
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+    });
+
+    it('OFF then ON while the first effect is still pending ends ON', async () => {
+      setMode('byo', false);
+      const gate = deferred();
+      const dm = healthyDaemon();
+      dm.pushAuthCredentialsDetailed.mockImplementationOnce(async () => { await gate.promise; return { delivered: true }; });
+      const { provider } = wire(dm);
+
+      const first = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      await vi.waitFor(() => expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1));
+      setMode('byo', true);
+      const second = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      gate.resolve();
+      await Promise.all([first, second]);
+
+      expect(persistFlags(dm)).toEqual([false, true]);
+    });
+
+    it('does not run again when the setting did not change meanwhile', async () => {
+      setMode('byo', true);
+      const gate = deferred();
+      const dm = healthyDaemon();
+      dm.pushAuthCredentialsDetailed.mockImplementationOnce(async () => { await gate.promise; return { delivered: true }; });
+      const { provider } = wire(dm);
+      const first = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      await vi.waitFor(() => expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1));
+      const second = provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      gate.resolve();
+      await Promise.all([first, second]);
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+    });
+
+    // A daemon that predates the feature ignores `persist` and answers a plain {ok:true}.
+    const TOO_OLD = 'daemon too old to manage its stored copy';
+    const OLD_DAEMON_WARNING = "The running Airtable MCP daemon is an older version and cannot save credentials to the operating system's secret store. Restart the daemon to apply this setting.";
+    const olderDaemon = (opts: { restartPending: boolean }) => {
+      const dm = healthyDaemon() as ReturnType<typeof healthyDaemon> & Record<string, any>;
+      dm.pushAuthCredentialsDetailed.mockResolvedValue({ delivered: true, storeError: TOO_OLD });
+      dm.getDaemonHealth = vi.fn(async () => ({ uuid: 'u1', version: '9.8.0' }));
+      dm.staleRestartPending = vi.fn(() => opts.restartPending);
+      dm.restartDaemon = vi.fn(async () => undefined);
+      return dm;
+    };
+
+    it('turning it OFF against a daemon that predates the feature still removes the stored copy with the CLI', async () => {
+      setMode('byo', false);
+      const dm = olderDaemon({ restartPending: false });
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+      expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('turning it ON against such a daemon warns once, with a Restart daemon button, when no update restart is coming', async () => {
+      setMode('byo', true);
+      const dm = olderDaemon({ restartPending: false });
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');   // and every later push
+      expect(vscodeMock.showWarningMessage).toHaveBeenCalledTimes(1);
+      expect(vscodeMock.showWarningMessage).toHaveBeenCalledWith(OLD_DAEMON_WARNING, 'Restart daemon');
+    });
+
+    it('... and says nothing when the update path is about to restart that older daemon anyway', async () => {
+      setMode('byo', true);
+      const dm = olderDaemon({ restartPending: true });
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('the button restarts the daemon', async () => {
+      setMode('byo', true);
+      const dm = olderDaemon({ restartPending: false });
+      vscodeMock.showWarningMessage.mockResolvedValueOnce('Restart daemon');
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      await vi.waitFor(() => expect(dm.restartDaemon).toHaveBeenCalledTimes(1));
+    });
+
+    describe('an incomplete set is skipped, not pushed', () => {
+      // The daemon answers 400 to a push missing what its mode needs; sending one used to replace its credentials with nothing.
+      it.each([
+        ['byo with a blank cookie', 'byo', { getCookie: vi.fn(async () => '   ') }],
+        ['byo with no cookie', 'byo', { getCookie: vi.fn(async () => undefined) }],
+        ['direct-login with no stored credentials (a missing email or password)', 'direct-login', { getCredentials: vi.fn(async () => undefined) }],
+        ['direct-login with a blank password', 'direct-login', { getCredentials: vi.fn(async () => ({ email: 'a@b.test', password: '  ' })) }],
+        ['direct-login with a blank email', 'direct-login', { getCredentials: vi.fn(async () => ({ email: ' ', password: 'PW' })) }],
+      ] as const)('%s', async (_name, mode, auth) => {
+        setMode(mode, true);
+        const dm = healthyDaemon();
+        const { provider } = wire(dm, auth);
+        expect(await (provider as any)._pushDaemonCredsIfNeeded({ userInitiated: true })).toBe(true);
+        expect(await (provider as any)._pushDaemonCreds()).toBe('skipped');
+        expect(dm.pushAuthCredentialsDetailed).not.toHaveBeenCalled();
+      });
+
+      it('a blank TOTP secret is left out of the set, not sent as an empty field', async () => {
+        setMode('direct-login', false);
+        const dm = healthyDaemon();
+        const { provider } = wire(dm, { getCredentials: vi.fn(async () => ({ email: 'a@b.test', password: 'PW', otpSecret: '  ' })) });
+        await (provider as any)._pushDaemonCredsIfNeeded();
+        expect(dm.pushAuthCredentialsDetailed.mock.calls[0][0]).toEqual({ authMode: 'direct-login', email: 'a@b.test', password: 'PW' });
+      });
+
+      it('with only a cookie stored and the mode switched to direct-login, nothing is pushed', async () => {
+        setMode('direct-login', false);
+        const dm = healthyDaemon();
+        const { provider } = wire(dm, { getCredentials: vi.fn(async () => undefined) });
+        await (provider as any)._pushDaemonCredsIfNeeded();
+        expect(dm.pushAuthCredentialsDetailed).not.toHaveBeenCalled();
+      });
+    });
+
+    it('a refused push (400) is one failed push: saving the cookie warns once and does not retry', async () => {
+      setMode('byo', false);
+      const dm = healthyDaemon();
+      dm.pushAuthCredentialsDetailed.mockResolvedValue({ delivered: false });
+      const { provider, inboundMessage } = wire(dm);
+      vi.spyOn(provider, 'pushState').mockResolvedValue(undefined);
+      inboundMessage({ type: 'auth:saveCookie', id: 'cookie400', cookie: 'COOKIE-VALUE' });
+      await waitForResult('cookie400');
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect(vscodeMock.showWarningMessage).toHaveBeenCalledTimes(1);
+      expect(String(vscodeMock.showWarningMessage.mock.calls[0][0])).not.toContain('COOKIE-VALUE');
+    });
+
     it('turning it OFF never puts a credential value in anything it hands the CLI helper', async () => {
       setMode('direct-login', false);
       const { provider } = wire(noDaemon());
@@ -1027,6 +1199,165 @@ describe('DashboardProvider webview trust boundary', () => {
       expect(saveCreds).toContain('_pushDaemonCredsIfNeeded({ userInitiated: true })');
       expect(saveCookie).toContain('_pushDaemonCredsIfNeeded({ userInitiated: true })');
       expect((src.match(/userInitiated: true/g) ?? []).length).toBe(2);
+    });
+  });
+
+  describe('a configuration effect already running when the setting changes again', () => {
+    // applyConfigurationSideEffect single-flights per key (the dashboard and onDidChangeConfiguration both
+    // fire it). The joined call must not swallow the newer value: the effect runs again until the value it
+    // acted on is the one now in force.
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(r => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    it('auth.autoRefresh: flipped while the first restart is pending, the effect runs a second time', async () => {
+      const gate = deferred();
+      const { provider } = mountProvider();
+      const restartAutoRefresh = vi.fn()
+        .mockImplementationOnce(async () => { await gate.promise; })
+        .mockImplementation(async () => undefined);
+      (provider as any).authManager = { restartAutoRefresh };
+
+      const first = provider.applyConfigurationSideEffect('auth.autoRefresh');
+      await vi.waitFor(() => expect(restartAutoRefresh).toHaveBeenCalledTimes(1));
+      settingsOverride.auth = { autoRefresh: false };
+      const second = provider.applyConfigurationSideEffect('auth.autoRefresh');
+      gate.resolve();
+      await Promise.all([first, second]);
+      expect(restartAutoRefresh).toHaveBeenCalledTimes(2);
+    });
+
+    it('mcp.authMode: changed during the daemon restart, the daemon is restarted again with the new value', async () => {
+      const gate = deferred();
+      const { provider } = mountProvider();
+      const dm = {
+        getDaemonStatus: vi.fn(async () => ({ running: true, healthy: true, port: 8723, bearerToken: 'host-only' })),
+        restartDaemon: vi.fn()
+          .mockImplementationOnce(async () => { await gate.promise; })
+          .mockImplementation(async () => undefined),
+      };
+      (provider as any)._daemonManager = dm;
+      (provider as any)._mcpChanged = { fire: vi.fn() };
+
+      const first = provider.applyConfigurationSideEffect('mcp.authMode');
+      await vi.waitFor(() => expect(dm.restartDaemon).toHaveBeenCalledTimes(1));
+      settingsOverride.mcp = { authMode: 'byo' };
+      const second = provider.applyConfigurationSideEffect('mcp.authMode');
+      gate.resolve();
+      await Promise.all([first, second]);
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops after a bounded number of repeats if the setting never settles', async () => {
+      const { provider } = mountProvider();
+      let n = 0;
+      const restartAutoRefresh = vi.fn(async () => { settingsOverride.auth = { autoRefresh: n++ % 2 !== 0 }; });
+      (provider as any).authManager = { restartAutoRefresh };
+      await provider.applyConfigurationSideEffect('auth.autoRefresh');
+      expect(restartAutoRefresh.mock.calls.length).toBeGreaterThan(1);
+      expect(restartAutoRefresh.mock.calls.length).toBeLessThanOrEqual(5);
+    });
+  });
+
+  describe('an older daemon after an extension update', () => {
+    // Real decision logic (DaemonManager.takeStaleDaemonAction) behind a scripted daemon: the bundled
+    // server here is 9.9.9 (the version.json the vscode mock serves).
+    const BUNDLED = '9.9.9';
+    const OLD_NOTICE = (daemon: string, bundled = BUNDLED) =>
+      `The Airtable MCP daemon was started by another app and runs an older server (${daemon}; this editor bundles ${bundled}). Restart it to use the new server; that will also apply this editor's settings.`;
+    const ownHealth = (version: string, uuid = 'u1') => ({ uuid, version, authMode: 'browser', httpClient: 'fetch', configDir: '/cfg' });
+
+    const setup = (healths: Array<Record<string, unknown> | null>, restart: () => Promise<void> = async () => undefined) => {
+      const real = DaemonManager.prototype as any;
+      const dm: any = Object.create(real);
+      Object.assign(dm, {
+        configDir: '/cfg',
+        _status: { uuid: null },
+        _lastStaleRestartAt: 0,
+        _staleRestartGaveUp: false,
+        _lastStaleWarnedUuid: null,
+        _lastMismatchWarnedUuid: null,
+      });
+      let call = 0;
+      dm.getDaemonHealth = vi.fn(async () => healths[Math.min(call++, healths.length - 1)]);
+      dm.restartDaemon = vi.fn(restart);
+      dm.takeConfigMismatchWarning = vi.fn(async () => null);
+      const { provider } = mountProvider();
+      (provider as any)._daemonManager = dm;
+      return { provider, dm };
+    };
+    const check = (provider: any) => provider._warnOnDaemonConfigMismatch();
+    const messages = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(c => c[0]);
+
+    it('restarts the editor\'s own older daemon and reports the versions it actually observed', async () => {
+      const { provider, dm } = setup([ownHealth('9.8.0'), ownHealth(BUNDLED, 'u2')]);
+      await check(provider);
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+      expect(messages(vscodeMock.showInformationMessage)).toEqual([
+        `Restarted the Airtable MCP daemon so it runs the updated server (9.8.0 → ${BUNDLED}).`,
+      ]);
+      expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('a restart that leaves an older daemon running claims no success, warns, and is never retried this session', async () => {
+      const { provider, dm } = setup([ownHealth('9.8.0'), ownHealth('9.8.0', 'u2')]);
+      await check(provider);
+      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
+      expect(messages(vscodeMock.showWarningMessage)).toEqual([OLD_NOTICE('9.8.0')]);
+      expect(vscodeMock.showWarningMessage.mock.calls[0][1]).toBe('Restart daemon');
+
+      // the lockfile watch (and ten minutes, and a day) later: still no second automatic attempt, no second warning
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+        dm.getDaemonHealth.mockResolvedValue(ownHealth('9.8.0', 'u2'));
+        await check(provider);
+        await check(provider);
+      } finally { vi.useRealTimers(); }
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+      expect(vscodeMock.showWarningMessage).toHaveBeenCalledTimes(1);
+      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
+    });
+
+    it('a restart after which no daemon answers is not reported as a success either', async () => {
+      const { provider, dm } = setup([ownHealth('9.8.0'), null]);
+      await check(provider);
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
+      expect(messages(vscodeMock.showWarningMessage)).toEqual([OLD_NOTICE('unknown')]);
+    });
+
+    it.each([
+      ['another authMode', { authMode: 'direct-login' }],
+      ['another httpClient', { httpClient: 'impit' }],
+      ['another configDir', { configDir: '/somebody/else' }],
+      ['no reported configDir', { configDir: undefined }],
+    ])('a daemon with %s is not restarted: one warning per daemon, with the Restart button', async (_n, change) => {
+      const { provider, dm } = setup([{ ...ownHealth('9.8.0'), ...change }]);
+      await check(provider);
+      await check(provider);
+      expect(dm.restartDaemon).not.toHaveBeenCalled();
+      expect(messages(vscodeMock.showWarningMessage)).toEqual([OLD_NOTICE('9.8.0')]);
+      expect(vscodeMock.showWarningMessage.mock.calls[0][1]).toBe('Restart daemon');
+      // the config-mismatch warning for the same daemon is not stacked on top
+      expect(dm.takeConfigMismatchWarning).not.toHaveBeenCalled();
+    });
+
+    it('the Restart daemon button restarts it', async () => {
+      const { provider, dm } = setup([{ ...ownHealth('9.8.0'), authMode: 'direct-login' }]);
+      vscodeMock.showWarningMessage.mockResolvedValueOnce('Restart daemon');
+      await check(provider);
+      await vi.waitFor(() => expect(dm.restartDaemon).toHaveBeenCalledTimes(1));
+    });
+
+    it('a daemon that is already current starts nothing', async () => {
+      const { provider, dm } = setup([ownHealth(BUNDLED)]);
+      await check(provider);
+      expect(dm.restartDaemon).not.toHaveBeenCalled();
+      expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
+      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
     });
   });
 

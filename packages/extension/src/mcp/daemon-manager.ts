@@ -121,6 +121,12 @@ export function isDaemonOlder(daemonVersion: unknown, bundledVersion: unknown): 
   return false;
 }
 
+/**
+ * `storeError` of a push that carried `persist` and was answered without a `persisted` field: the
+ * daemon predates "Keep credentials for the daemon" and ignored it (nothing was saved or deleted).
+ */
+export const DAEMON_TOO_OLD_FOR_STORE = 'daemon too old to manage its stored copy';
+
 /** What `POST /daemon/auth-credentials` accepts (secrets included: never log one of these). */
 export interface AuthCredentialsPayload {
   authMode: 'byo' | 'direct-login';
@@ -135,6 +141,18 @@ export interface AuthCredentialsPayload {
    * or who just opted out, of "Keep credentials for the daemon".
    */
   persist?: boolean;
+}
+
+const isNonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+
+/**
+ * The daemon refuses (400) a push that lacks what its mode needs, as non-blank strings: direct-login
+ * email AND password, byo cookie. Checked here so an incomplete set is never sent at all.
+ */
+export function isCompleteAuthPayload(payload: AuthCredentialsPayload): boolean {
+  return payload.authMode === 'byo'
+    ? isNonBlank(payload.cookie)
+    : isNonBlank(payload.email) && isNonBlank(payload.password);
 }
 
 export interface PushAuthCredentialsOptions {
@@ -257,6 +275,81 @@ export class DaemonManager implements vscode.Disposable {
     if (this._lastStaleRestartAt !== 0 && now - this._lastStaleRestartAt < DaemonManager.STALE_RESTART_WINDOW_MS) return null;
     this._lastStaleRestartAt = now;
     return daemonVersion;
+  }
+
+  /** uuid of the daemon a "started by another app, runs an older server" warning was last produced for. */
+  private _lastStaleWarnedUuid: string | null = null;
+  /** Set once an automatic restart left the daemon on an older server: no further automatic attempts. */
+  private _staleRestartGaveUp = false;
+
+  private static _sameDir(a: string, b: string): boolean {
+    const norm = (p: string) => {
+      const r = path.resolve(p).replace(/[\\/]+$/, '');
+      return process.platform === 'win32' ? r.toLowerCase() : r;
+    };
+    return norm(a) === norm(b);
+  }
+
+  /**
+   * Is this daemon evidently the editor's own kind? Its health must REPORT the same authMode and
+   * httpClient as this editor's settings and the same configDir as this manager's. A field the daemon
+   * does not report (an older server) is unknown, and unknown is not evidence.
+   */
+  private _isEditorsOwnDaemon(health: Record<string, unknown>, editor: { authMode: string; httpClient: string }): boolean {
+    const { authMode, httpClient, configDir } = health;
+    if (typeof authMode !== 'string' || typeof httpClient !== 'string' || typeof configDir !== 'string' || !configDir) return false;
+    return authMode.toLowerCase() === editor.authMode.toLowerCase()
+      && httpClient.toLowerCase() === editor.httpClient.toLowerCase()
+      && DaemonManager._sameDir(configDir, this.configDir);
+  }
+
+  /**
+   * What to do about a daemon running an older server than the one bundled here:
+   *  - `restart`: it is evidently the editor's own (see `_isEditorsOwnDaemon`), the 10-minute guard of
+   *    `takeStaleDaemonRestart` allows it, and no earlier automatic restart in this session left it old;
+   *  - `warn`: another app started it (a standalone client runs it under its own environment, and a
+   *    restart from here would replace that configuration): tell the user ONCE per daemon uuid;
+   *  - `quiet`: the same, already told: the caller has nothing to show but must not fall through to the
+   *    config-mismatch warning for the same daemon;
+   *  - null: nothing to do (not older, own daemon inside the guard window, or given up).
+   * The only state changes are claiming the slot or the uuid: the caller does the restart or the toast.
+   */
+  takeStaleDaemonAction(
+    health: Record<string, unknown> | null | undefined,
+    bundledVersion: unknown,
+    editor: { authMode: string; httpClient: string },
+  ): { action: 'restart' | 'warn' | 'quiet'; daemonVersion: string } | null {
+    const daemonVersion = health?.version;
+    if (!health || typeof daemonVersion !== 'string' || !isDaemonOlder(daemonVersion, bundledVersion)) return null;
+    if (this._isEditorsOwnDaemon(health, editor)) {
+      if (this._staleRestartGaveUp) return null;
+      const due = this.takeStaleDaemonRestart(health, bundledVersion);
+      return due ? { action: 'restart', daemonVersion: due } : null;
+    }
+    const uuid = typeof health.uuid === 'string' && health.uuid ? health.uuid : (this._status.uuid ?? 'unknown');
+    if (uuid === this._lastStaleWarnedUuid) return { action: 'quiet', daemonVersion };
+    this._lastStaleWarnedUuid = uuid;
+    return { action: 'warn', daemonVersion };
+  }
+
+  /**
+   * Is a restart of this older daemon going to be offered or done by the update path? True for any
+   * daemon older than `bundledVersion` (the editor's own is restarted, another app's gets the "restart
+   * it" warning) until an automatic restart has been given up on this session. Callers use it to stay
+   * quiet about something that restart will fix anyway.
+   */
+  staleRestartPending(health: Record<string, unknown> | null | undefined, bundledVersion: unknown): boolean {
+    return !this._staleRestartGaveUp && isDaemonOlder(health?.version, bundledVersion);
+  }
+
+  /**
+   * An automatic restart ended with the daemon still on an older server (something else brought its
+   * own daemon back in the gap). Do not try again in this extension-host session, and do not warn a
+   * second time about that daemon.
+   */
+  giveUpStaleRestart(uuid?: string | null): void {
+    this._staleRestartGaveUp = true;
+    if (uuid) this._lastStaleWarnedUuid = uuid;
   }
 
   async getDaemonStatus(): Promise<DaemonStatus> {
@@ -1439,12 +1532,17 @@ export class DaemonManager implements vscode.Disposable {
     opts?: PushAuthCredentialsOptions,
   ): Promise<{ delivered: boolean; storeError?: string }> {
     if (this._disposed) return { delivered: false };
+    if (!isCompleteAuthPayload(payload)) {
+      console.warn(`[DaemonManager] pushAuthCredentials: incomplete ${payload.authMode} credentials, not sent`);
+      return { delivered: false };
+    }
     try {
       const status = await this.getDaemonStatus();
       if (!status.running || status.port == null || !status.bearerToken) return { delivered: false };
 
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5_000);
+      // A push that asks for the OS secret store may take the daemon up to 15 s (OS tool start, keyring unlock).
+      const timeout = setTimeout(() => controller.abort(), payload.persist === undefined ? 5_000 : 20_000);
       try {
         // `userInitiated` goes on the wire only when it is exactly true; absent means "the editor
         // re-sending what it had", which must not lift the server's login-attempt limit.
@@ -1471,6 +1569,11 @@ export class DaemonManager implements vscode.Disposable {
         if (reply.persisted === false && typeof reply.persistError === 'string') {
           if (payload.persist === true) this._warnPersistFailedOnce(reply.persistError);
           if (payload.persist === false) return { delivered: true, storeError: reply.persistError };
+        }
+        // Asked to keep or delete the stored copy, and the reply says nothing about it: an older daemon
+        // that ignored `persist`. Neither a save nor a delete happened; the caller decides what to do.
+        if (payload.persist !== undefined && typeof reply.persisted !== 'boolean') {
+          return { delivered: true, storeError: DAEMON_TOO_OLD_FOR_STORE };
         }
         return { delivered: true };
       } finally {
