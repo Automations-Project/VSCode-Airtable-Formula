@@ -149,6 +149,8 @@ describe('cold start with only saved credentials: the first call finds a daemon 
     if (storeAvailable) {
       assert.equal(byId.credentials.status, 'pass', JSON.stringify(byId.credentials));
       assert.match(byId.credentials.detail, /operating system's secret store/);
+      // Nothing was tested against Airtable, so it must not read as "all passed".
+      assert.match(out.summary, /^No problems found\. .*Not tested: .*Airtable session/, out.summary);
     } else {
       assert.equal(byId.credentials.status, 'fail', JSON.stringify(byId.credentials));
       assert.ok(byId.credentials.fix.includes(CREDENTIALS_FIX), byId.credentials.fix);

@@ -484,7 +484,7 @@ export async function forwardToolCall({ daemon, name, args, fetchImpl = fetch })
  */
 export function forwardFailureText(name, originalMessage, forwardErr) {
   if (forwardErr?.code === 'DAEMON_STOPPED') {
-    return `Error in ${name}: ${oneLine(forwardErr.message)} (This server has no credentials of its own: they are delivered to the daemon.)`;
+    return `Error in ${name}: ${oneLine(forwardErr.message)} (This server found no credentials of its own either.)`;
   }
   const cause = oneLine(forwardErr?.message ?? forwardErr).replace(/\.$/, '');
   if (forwardErr?.code === 'DAEMON_CALL_UNCERTAIN') {

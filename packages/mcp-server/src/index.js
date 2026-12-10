@@ -2767,6 +2767,12 @@ const handlers = {
         origin: currentToolContext()?.origin ?? 'local',
         version: PKG_VERSION,
         provenance: PKG_PROVENANCE,
+        // Loaded lazily, and a build without it says so (the doctor then skips that part).
+        readLoginBudgetState: async (opts) => {
+          const mod = await import('./login-budget.js');
+          if (typeof mod.readLoginBudgetState !== 'function') throw new Error('the login budget state is not available in this build');
+          return mod.readLoginBudgetState(opts);
+        },
       },
     );
     // A refusal is an honest answer, not a failure — same shape as the rest of

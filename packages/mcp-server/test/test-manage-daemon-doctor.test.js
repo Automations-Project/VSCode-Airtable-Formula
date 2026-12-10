@@ -30,6 +30,15 @@ const healthyDaemon = (over = {}, health = {}) => ({
 
 const goodStore = { state: 'loaded', backend: 'dpapi', reason: null };
 
+const enoent = () => { throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }); };
+/** A readFile fake: `name` (login.json / credentials.json) holds `content` (an object is written as JSON); every other path is absent. */
+const plainFile = (name, content) => (p) => {
+  if (!String(p).endsWith(name)) return enoent();
+  return typeof content === 'string' ? content : JSON.stringify(content);
+};
+const PLAIN_LOGIN = { email: 'leak-me@example.test', password: 'LEAK-PASSWORD-123', totpSecret: 'LEAK-TOTP-SECRET' };
+const budgetOk = () => ({ recentFailures: 0, exhaustedUntil: null, notBefore: null });
+
 /** Everything the doctor reads, all fake, all healthy by default (direct-login, credentials in the store). */
 function makeDeps(over = {}) {
   const calls = { check: 0, prime: 0 };
@@ -54,6 +63,8 @@ function makeDeps(over = {}) {
     getStoredCredentials: () => ({ email: 'leak-me@example.test', password: 'LEAK-PASSWORD-123', totpSecret: 'LEAK-TOTP-SECRET' }),
     getStoredCredentialsStatus: () => goodStore,
     fileExists: () => false,
+    readFile: enoent,
+    readLoginBudgetState: budgetOk,
     getProfileDir: () => `${CONFIG_DIR}/.chrome-profile`,
     ...over,
   };
@@ -109,12 +120,19 @@ describe('manage_daemon doctor: shape', () => {
 });
 
 describe('manage_daemon doctor: ok and summary', () => {
-  it('all checks passing: ok true, "All checks passed."', async () => {
-    const { out } = await doctor({ getDaemonStatus: async () => asHolder() });
-    // session is skip without probe; every other check passes in this fixture
-    assert.deepEqual(out.checks.map((c) => c.status), ['pass', 'pass', 'pass', 'pass', 'pass', 'skip', 'pass', 'skip']);
+  it('every check passing: ok true, "All checks passed." (needs a daemon in another process with the same settings, and probe)', async () => {
+    const { out } = await doctor({ getDaemonStatus: async () => healthyDaemon(), runtime: null }, { probe: true });
+    assert.deepEqual(out.checks.map((c) => c.status), ids.map(() => 'pass'));
     assert.equal(out.ok, true);
     assert.equal(out.summary, 'All checks passed.');
+  });
+
+  it('a skipped check is never "passed": "No problems found." names what was not tested', async () => {
+    const { out } = await doctor({ getDaemonStatus: async () => asHolder() });
+    // config (this process is the daemon) and session (no probe) are skips; the rest pass
+    assert.deepEqual(out.checks.map((c) => c.status), ['pass', 'pass', 'pass', 'pass', 'pass', 'skip', 'pass', 'skip']);
+    assert.equal(out.ok, true);
+    assert.equal(out.summary, 'No problems found. Not tested: Daemon configuration, Airtable session.');
   });
 
   it('one failure: ok false, "1 problem(s): <label>."', async () => {
@@ -123,7 +141,7 @@ describe('manage_daemon doctor: ok and summary', () => {
       resolveEntry: () => { throw Object.assign(new Error('Cannot find the daemon entry point. Tried: /a, /b'), { code: 'DAEMON_ENTRY_NOT_FOUND' }); },
     });
     assert.equal(out.ok, false);
-    assert.equal(out.summary, `1 problem(s): ${check('spawn-entry').label}.`);
+    assert.equal(out.summary, `1 problem(s): ${check('spawn-entry').label}. Not tested: Daemon configuration, Airtable session.`);
   });
 
   it('failures plus warnings: both are counted, labels of the failures only', async () => {
@@ -135,7 +153,7 @@ describe('manage_daemon doctor: ok and summary', () => {
     assert.equal(check('daemon').status, 'warn');
     assert.equal(check('credentials').status, 'fail');
     assert.equal(out.ok, false);
-    assert.equal(out.summary, `1 problem(s): ${check('credentials').label}. 1 warning(s).`);
+    assert.equal(out.summary, `1 problem(s): ${check('credentials').label}. 1 warning(s): ${check('daemon').label}. Not tested: ${['version', 'config', 'session'].map((id) => check(id).label).join(', ')}.`);
   });
 
   it('two failures list both labels', async () => {
@@ -145,13 +163,13 @@ describe('manage_daemon doctor: ok and summary', () => {
       fileExists: () => false,
       resolveEntry: () => { throw Object.assign(new Error('no'), { code: 'DAEMON_ENTRY_NOT_FOUND' }); },
     });
-    assert.equal(out.summary, `2 problem(s): ${check('spawn-entry').label}, ${check('credentials').label}.`);
+    assert.equal(out.summary, `2 problem(s): ${check('spawn-entry').label}, ${check('credentials').label}. Not tested: ${check('config').label}, ${check('session').label}.`);
   });
 
   it('only warnings: ok stays true and the warning count is appended', async () => {
     const { out } = await doctor({ getDaemonStatus: async () => noDaemon() });
     assert.equal(out.ok, true);
-    assert.equal(out.summary, 'All checks passed. 1 warning(s).');
+    assert.equal(out.summary, 'No problems found. 1 warning(s): Shared daemon. Not tested: Server version, Daemon configuration, Airtable session.');
   });
 });
 
@@ -249,11 +267,21 @@ describe('manage_daemon doctor: version', () => {
     assert.equal((await run('2.6.0', '2.6.0')).check('version').status, 'pass');
   });
 
-  it('daemon older: warn, fix restart', async () => {
+  it('daemon older and owned by another process: warn, restart it from the app that owns it (never restart it from here)', async () => {
     const { check } = await run('2.6.1', '2.5.9');
     assert.equal(check('version').status, 'warn');
     assert.match(check('version').detail, /2\.6\.1/);
     assert.match(check('version').detail, /2\.5\.9/);
+    assert.equal(
+      check('version').fix,
+      'The daemon is older than this client. Restart it from the application that owns it (the Airtable Formula extension restarts an outdated daemon by itself).',
+    );
+    assert.doesNotMatch(check('version').fix, /action="restart"/);
+  });
+
+  it('this process IS the daemon and its record is older: restarting it is safe, so the fix says action="restart"', async () => {
+    const { check } = await doctor({ version: '2.6.1', getDaemonStatus: async () => asHolder({ version: '2.5.9' }) });
+    assert.equal(check('version').status, 'warn');
     assert.match(check('version').fix, /action="restart"/);
   });
 
@@ -395,7 +423,7 @@ describe('manage_daemon doctor: credentials (direct-login and byo)', () => {
     const { check } = await doctor({
       getStoredCredentials: () => null,
       getStoredCredentialsStatus: () => ({ state: 'empty', backend: 'dpapi', reason: null }),
-      fileExists: (p) => /login\.json$/.test(p),
+      readFile: plainFile('login.json', PLAIN_LOGIN),
     });
     assert.equal(check('credentials').status, 'warn');
     assert.match(check('credentials').detail, /login\.json/);
@@ -404,8 +432,52 @@ describe('manage_daemon doctor: credentials (direct-login and byo)', () => {
   });
 
   it('a plaintext file next to the secret store: still warn', async () => {
-    const { check } = await doctor({ fileExists: (p) => /login\.json$/.test(p) });
+    const { check } = await doctor({ readFile: plainFile('login.json', PLAIN_LOGIN) });
     assert.equal(check('credentials').status, 'warn');
+  });
+
+  const noStore = {
+    getStoredCredentials: () => null,
+    getStoredCredentialsStatus: () => ({ state: 'empty', backend: 'dpapi', reason: null }),
+  };
+  for (const [name, content, why] of [
+    ['not JSON', 'this is not json {', /not valid JSON/i],
+    ['JSON but not an object', '"just a string"', /not a JSON object/i],
+    ['an object without the password', { email: 'leak-me@example.test' }, /password/],
+    ['an empty email', { email: '  ', password: 'LEAK-PASSWORD-123' }, /email/],
+    ['a number where a string belongs', { email: 'leak-me@example.test', password: 12345 }, /password/],
+  ]) {
+    it(`a plaintext login.json that is ${name} is NOT a source: warn says so, and with no other source the check fails`, async () => {
+      const { check } = await doctor({ ...noStore, readFile: plainFile('login.json', content) });
+      assert.equal(check('credentials').status, 'fail');
+      assert.match(check('credentials').detail, /login\.json: present but unusable/);
+      assert.match(check('credentials').detail, why);
+      assert.ok(!/12345|leak-me|LEAK-PASSWORD/.test(JSON.stringify(check('credentials'))), 'no value of the file may appear');
+    });
+
+    it(`...and next to a working source it is a warning, not a pass (${name})`, async () => {
+      const { check } = await doctor({ readFile: plainFile('login.json', content) });
+      assert.equal(check('credentials').status, 'warn');
+      assert.match(check('credentials').detail, /operating system's secret store/);
+      assert.match(check('credentials').detail, /login\.json: present but unusable/);
+      assert.match(check('credentials').fix, /login\.json/);
+    });
+  }
+
+  it('a plaintext file that cannot be read (permission) is reported as unusable, not as absent', async () => {
+    const { check } = await doctor({
+      ...noStore,
+      readFile: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); },
+    });
+    assert.equal(check('credentials').status, 'fail');
+    assert.match(check('credentials').detail, /login\.json: present but unusable \(cannot be read\)/);
+  });
+
+  it('a complete plaintext file is a source; the detail names the file and never a value', async () => {
+    const { check } = await doctor({ ...noStore, readFile: plainFile('login.json', PLAIN_LOGIN) });
+    assert.equal(check('credentials').status, 'warn');
+    assert.match(check('credentials').detail, /will come from the plaintext file login\.json/);
+    assert.ok(!/leak-me|LEAK-/.test(JSON.stringify(check('credentials'))));
   });
 
   it('the secret store is unreadable but another source has them: warn, save them again', async () => {
@@ -451,7 +523,7 @@ describe('manage_daemon doctor: credentials (direct-login and byo)', () => {
 
   it('byo: names AIRTABLE_COOKIE, and credentials.json as the plaintext file', async () => {
     const env = { AIRTABLE_AUTH_MODE: 'byo', AIRTABLE_COOKIE: 'LEAK-COOKIE-VALUE', AIRTABLE_CSRF: 'LEAK-CSRF' };
-    const { check } = await doctor({ env, fileExists: (p) => /credentials\.json$/.test(p) });
+    const { check } = await doctor({ env, readFile: plainFile('credentials.json', { cookie: 'LEAK-COOKIE-VALUE' }) });
     assert.match(check('credentials').detail, /AIRTABLE_COOKIE/);
     assert.match(check('credentials').detail, /credentials\.json/);
     assert.equal(check('credentials').status, 'warn');
@@ -471,12 +543,22 @@ describe('manage_daemon doctor: credentials (direct-login and byo)', () => {
 
 describe('manage_daemon doctor: credentials (browser)', () => {
   const browser = { env: {} }; // no AIRTABLE_AUTH_MODE: the default is browser
+  const EXISTS = 'The browser profile exists; whether a login was completed in it is not known without probe=true.';
 
-  it('the profile directory exists: pass', async () => {
+  it('the profile directory exists: only a warning, because a browser launch alone creates it', async () => {
     const asked = [];
     const { check } = await doctor({ ...browser, fileExists: (p) => { asked.push(p); return true; } });
-    assert.equal(check('credentials').status, 'pass');
+    assert.equal(check('credentials').status, 'warn');
+    assert.equal(check('credentials').detail, EXISTS);
+    assert.match(check('credentials').fix, /probe=true/);
     assert.ok(asked.some((p) => p.includes('.chrome-profile')));
+  });
+
+  it('with probe=true the session check answers that question, so the profile check passes', async () => {
+    const { check } = await doctor({ ...browser, fileExists: () => true }, { probe: true });
+    assert.equal(check('credentials').status, 'pass');
+    assert.match(check('credentials').detail, /session check/);
+    assert.equal(check('session').status, 'pass');
   });
 
   it('the profile directory is missing: fail, fix is login', async () => {
@@ -521,7 +603,7 @@ describe('manage_daemon doctor: session', () => {
     assert.match(check('session').detail, /auth-401-persist/);
     assert.match(check('session').detail, /AUTHENTICATION_REQUIRED/);
     assert.match(check('session').detail, /2026-12-10T10:00:00\.000Z/);
-    assert.match(check('session').fix, /credentials set|credentials in the Airtable Formula extension/i);
+    assert.match(check('session').fix, /check them and save them again/i);
     assert.equal(calls.check, 0);
   });
 
@@ -535,7 +617,7 @@ describe('manage_daemon doctor: session', () => {
     });
     assert.equal(check('session').status, 'fail');
     assert.match(check('session').fix, /wait|retr/i);
-    assert.doesNotMatch(check('session').fix, /Re-enter/i);
+    assert.doesNotMatch(check('session').fix, /Ask the user to (check|save|copy)/i);
   });
 
   for (const state of ['rejected', 'blocked']) {
@@ -545,7 +627,7 @@ describe('manage_daemon doctor: session', () => {
       });
       assert.equal(check('session').status, 'fail');
       assert.match(check('session').detail, /DIRECT_LOGIN_REJECTED/);
-      assert.match(check('session').fix, /re-enter|credentials set/i);
+      assert.match(check('session').fix, /check them and save them again/i);
     });
   }
 
@@ -662,7 +744,7 @@ describe('manage_daemon doctor: tunnel callers', () => {
     origin: 'tunnel',
     getDaemonStatus: async () => asHolder({ port: 8723 }),
     readStopSentinel: () => ({ stoppedAt: '2026-12-10T09:30:00.000Z', pid: 777, uuid: 'u-old', by: 'cli', reason: null }),
-    fileExists: (p) => /login\.json$/.test(p),
+    readFile: plainFile('login.json', PLAIN_LOGIN),
   };
 
   it('is answered (doctor is not a local-only action), with no path, pid or config dir anywhere', async () => {
@@ -692,6 +774,15 @@ describe('manage_daemon doctor: tunnel callers', () => {
     assert.ok(!check('spawn-entry').detail.includes('/secret/path'));
   });
 
+  it('M8: the free-text stop reason is blanked for a tunnel caller (and shown to a local one)', async () => {
+    const sentinel = { stoppedAt: '2026-12-10T09:30:00.000Z', pid: 1, uuid: 'x', by: 'manage_daemon', reason: 'moving /home/someone/secret-project' };
+    const remote = await doctor({ ...tunnel, getDaemonStatus: async () => noDaemon(), readStopSentinel: () => sentinel });
+    assert.equal(remote.check('stop-sentinel').status, 'warn');
+    assert.ok(!JSON.stringify(remote.out).includes('secret-project'));
+    const local = await doctor({ getDaemonStatus: async () => noDaemon(), readStopSentinel: () => sentinel });
+    assert.match(local.check('stop-sentinel').detail, /secret-project/);
+  });
+
   it('a store reason that names a path is withheld too', async () => {
     const { out } = await doctor({
       ...tunnel,
@@ -700,6 +791,182 @@ describe('manage_daemon doctor: tunnel callers', () => {
       fileExists: () => false,
     });
     assert.ok(!JSON.stringify(out).includes(JSON.stringify(CONFIG_DIR).slice(1, -1)));
+  });
+});
+
+describe('manage_daemon doctor: a client that runs without the daemon by configuration (AIRTABLE_NO_DAEMON)', () => {
+  const NO_DAEMON_TEXT = 'This client runs without the shared daemon by configuration (AIRTABLE_NO_DAEMON).';
+  const env = { AIRTABLE_AUTH_MODE: 'direct-login', AIRTABLE_NO_DAEMON: '1' };
+  const sentinel = { stoppedAt: '2026-12-10T09:30:00.000Z', pid: 1, uuid: 'x', by: 'cli', reason: null };
+
+  for (const [name, status] of [
+    ['no daemon', noDaemon()],
+    ['a daemon in another process', healthyDaemon({ version: '2.5.0' })],
+  ]) {
+    it(`${name}: daemon, version, config and stop-sentinel are skips with the configuration sentence and no fix`, async () => {
+      const { check } = await doctor({ env, getDaemonStatus: async () => status, readStopSentinel: () => sentinel, runtime: null });
+      for (const id of ['daemon', 'version', 'config', 'stop-sentinel']) {
+        assert.equal(check(id).status, 'skip', id);
+        assert.equal(check(id).detail, NO_DAEMON_TEXT, id);
+        assert.equal(check(id).fix, undefined, id);
+      }
+    });
+  }
+
+  it('the other checks are unaffected, and nothing tells the model to start or restart a daemon', async () => {
+    const { out, check } = await doctor({ env, getDaemonStatus: async () => noDaemon(), readStopSentinel: () => sentinel });
+    assert.equal(check('spawn-entry').status, 'pass');
+    assert.equal(check('credentials').status, 'pass');
+    assert.ok(!/action="(start|restart)"/.test(JSON.stringify(out.checks.filter((c) => c.id !== 'lockfile' && c.id !== 'stop-sentinel'))));
+  });
+
+  it('a process that IS the daemon reports normally even with the variable set (the daemon was started by a CLI that had it)', async () => {
+    const { check } = await doctor({ env, getDaemonStatus: async () => asHolder() });
+    assert.equal(check('daemon').status, 'pass');
+  });
+
+  it('without the variable nothing changes', async () => {
+    const { check } = await doctor({ getDaemonStatus: async () => noDaemon() });
+    assert.equal(check('daemon').status, 'warn');
+  });
+});
+
+describe('manage_daemon doctor: the session fix matches the cause', () => {
+  const NETWORK = 'This is a network problem (proxy, TLS inspection, DNS), not a login problem: check HTTPS_PROXY / NODE_EXTRA_CA_CERTS and the connection; the credentials do not need to be re-entered.';
+  const CHALLENGE = 'Airtable is challenging automated logins from this machine: tell the user; signing in to Airtable in a browser on the same network, or AIRTABLE_AUTH_MODE=browser, usually clears it.';
+  const RETRY_AT = '2026-12-10T10:00:00.000Z';
+  // No fix may carry a command line that re-saves credentials, or advise restarting for a login problem.
+  const FORBIDDEN = /credentials set|npx airtable-user-mcp|action="restart"|restart the daemon/i;
+
+  const auth = (over) => ({
+    isSessionDead: () => false, getLastTrip: () => null, getBreakerRetryAt: () => null,
+    getLoginGuardState: () => ({ state: 'ok', failures: 0, lastCode: null, lastAt: null, retryAt: null }),
+    checkSessionHealth: async () => ({ valid: true }),
+    ...over,
+  });
+  const breaker = (trip) => auth({ isSessionDead: () => true, getLastTrip: () => trip, getBreakerRetryAt: () => RETRY_AT });
+  const probeFails = (error, status) => auth({ checkSessionHealth: async () => ({ valid: false, status, error }) });
+  const guard = (state, lastCode, retryAt = null) => auth({ getLoginGuardState: () => ({ state, failures: 2, lastCode, lastAt: '2026-12-10T09:00:00.000Z', retryAt }) });
+
+  const SAVE = /check them and save them again/i;
+  const rows = [
+    // [name, auth, params, expected status, fix matcher (RegExp | exact string)]
+    ['breaker, status 0 (proxy / CA failure)', breaker({ status: 0, reason: 'network', body: 'unable to verify the first certificate' }), {}, 'fail', NETWORK],
+    ['breaker, reason network/page-eval', breaker({ status: null, reason: 'network/page-eval', body: null }), {}, 'fail', NETWORK],
+    ['breaker, 429', breaker({ status: 429, reason: 'throttle', body: null }), {}, 'fail', /wait for the limit to reset/i],
+    ['breaker, 503', breaker({ status: 503, reason: 'throttle', body: null }), {}, 'fail', /wait for the limit to reset/i],
+    ['breaker, 401', breaker({ status: 401, reason: 'auth-401', body: '{"error":"AUTHENTICATION_REQUIRED"}' }), {}, 'fail', SAVE],
+    ['breaker, persistent 403', breaker({ status: 403, reason: 'auth-403-persist', body: null }), {}, 'fail', SAVE],
+    ['probe: DIRECT_LOGIN_NETWORK', probeFails('DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (fetch failed).'), { probe: true }, 'fail', NETWORK],
+    ['probe: LOGIN_CHALLENGED', probeFails('LOGIN_CHALLENGED: Airtable showed a verification page.'), { probe: true }, 'fail', CHALLENGE],
+    ['probe: DIRECT_LOGIN_CHALLENGED', probeFails('DIRECT_LOGIN_CHALLENGED: challenge'), { probe: true }, 'fail', CHALLENGE],
+    ['probe: DIRECT_LOGIN_NO_CSRF (bot challenge page)', probeFails('DIRECT_LOGIN_NO_CSRF: no csrfToken on the login page'), { probe: true }, 'fail', CHALLENGE],
+    ['probe: CREDENTIALS_REJECTED', probeFails('CREDENTIALS_REJECTED: Airtable rejected them'), { probe: true }, 'fail', SAVE],
+    ['probe: LOGIN_BLOCKED', probeFails('LOGIN_BLOCKED: blocked'), { probe: true }, 'fail', SAVE],
+    ['probe: DIRECT_LOGIN_BAD_CREDENTIALS', probeFails('DIRECT_LOGIN_BAD_CREDENTIALS: wrong password'), { probe: true }, 'fail', SAVE],
+    ['probe: DIRECT_LOGIN_2FA_REQUIRED', probeFails('DIRECT_LOGIN_2FA_REQUIRED: needs a code'), { probe: true }, 'fail', SAVE],
+    ['probe: DIRECT_LOGIN_2FA_REJECTED', probeFails('DIRECT_LOGIN_2FA_REJECTED: wrong code'), { probe: true }, 'fail', SAVE],
+    ['probe: DIRECT_LOGIN_TOTP_SECRET_INVALID', probeFails('DIRECT_LOGIN_TOTP_SECRET_INVALID: bad secret'), { probe: true }, 'fail', SAVE],
+    ['probe: LOGIN_BUDGET_EXHAUSTED', probeFails('LOGIN_BUDGET_EXHAUSTED: too many'), { probe: true }, 'fail', /nothing lifts this earlier/i],
+    ['probe: LOGIN_BACKOFF', probeFails('LOGIN_BACKOFF: wait 15s'), { probe: true }, 'fail', /Do not repeat the call before then/],
+    ['probe: HTTP 429', probeFails('Airtable answered 429', 429), { probe: true }, 'fail', /wait for the limit to reset/i],
+    ['probe: HTTP 401, no code', probeFails('Airtable answered 401', 401), { probe: true }, 'fail', SAVE],
+    ['probe: unrecognised reason', probeFails('something odd happened'), { probe: true }, 'fail', /could not be classified/i],
+    ['guard rejected (CREDENTIALS_REJECTED)', guard('rejected', 'CREDENTIALS_REJECTED'), {}, 'fail', SAVE],
+    ['guard blocked', guard('blocked', 'LOGIN_BLOCKED'), {}, 'fail', SAVE],
+    ['guard challenged', guard('challenged', 'LOGIN_CHALLENGED', RETRY_AT), {}, 'warn', CHALLENGE],
+    ['guard backing-off after a network failure', guard('backing-off', 'DIRECT_LOGIN_NETWORK', RETRY_AT), {}, 'warn', NETWORK],
+    ['guard backing-off', guard('backing-off', 'LOGIN_BACKOFF', RETRY_AT), {}, 'warn', /next one is allowed after 2026-12-10T10:00:00\.000Z/],
+  ];
+  for (const [name, a, params, status, fix] of rows) {
+    it(name, async () => {
+      const { check } = await doctor({ auth: a }, params);
+      assert.equal(check('session').status, status, JSON.stringify(check('session')));
+      if (typeof fix === 'string') assert.equal(check('session').fix, fix);
+      else assert.match(check('session').fix, fix);
+      assert.doesNotMatch(check('session').fix, FORBIDDEN);
+    });
+  }
+
+  it('the old wrong advice is gone from every row (no shell command, no restart)', async () => {
+    for (const [, a, params] of rows) {
+      const { check } = await doctor({ auth: a }, params);
+      assert.doesNotMatch(check('session').fix ?? '', FORBIDDEN);
+    }
+  });
+
+  it('the throttle fix says until when the breaker retries', async () => {
+    const { check } = await doctor({ auth: breaker({ status: 429, reason: 'throttle', body: null }) });
+    assert.match(check('session').fix, new RegExp(RETRY_AT.replace(/\./g, '\\.')));
+  });
+
+  it('browser and byo get the same cause-specific fix (a network failure is not a login problem in any mode)', async () => {
+    for (const mode of ['byo', 'browser']) {
+      const { check } = await doctor({ env: { AIRTABLE_AUTH_MODE: mode }, fileExists: () => true, auth: breaker({ status: 0, reason: 'network', body: null }) });
+      assert.equal(check('session').fix, NETWORK, mode);
+    }
+  });
+});
+
+describe('manage_daemon doctor: the persisted login budget', () => {
+  const run = (state, over = {}) => doctor({ readLoginBudgetState: async () => state, ...over });
+
+  it('exhausted: fail with the count and the time, in a process whose in-memory guard is empty', async () => {
+    const { check } = await run({ recentFailures: 5, exhaustedUntil: '2026-12-10T10:30:00.000Z', notBefore: null });
+    assert.equal(check('session').status, 'fail');
+    assert.match(check('session').detail, /5 Airtable login attempts from this machine failed in the last hour; no further attempts before 2026-12-10T10:30:00\.000Z\./);
+    assert.match(check('session').fix, /2026-12-10T10:30:00\.000Z/);
+    assert.match(check('session').fix, /nothing lifts this earlier/i);
+    assert.doesNotMatch(check('session').fix, /credentials set|restart/i);
+  });
+
+  it('notBefore in the future: warn with the time', async () => {
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    const { check } = await run({ recentFailures: 2, exhaustedUntil: null, notBefore: soon });
+    assert.equal(check('session').status, 'warn');
+    assert.ok(check('session').detail.includes(soon));
+  });
+
+  it('notBefore already past: not reported', async () => {
+    const { check } = await run({ recentFailures: 2, exhaustedUntil: null, notBefore: new Date(Date.now() - 60_000).toISOString() });
+    assert.equal(check('session').status, 'skip');
+  });
+
+  it('no recent failures: nothing to report', async () => {
+    const { check } = await run({ recentFailures: 0, exhaustedUntil: null, notBefore: null });
+    assert.equal(check('session').status, 'skip');
+  });
+
+  it('is asked with the config dir and a clock, and only in direct-login', async () => {
+    const asked = [];
+    await run({ recentFailures: 0, exhaustedUntil: null, notBefore: null }, { readLoginBudgetState: async (o) => { asked.push(o); return budgetOk(); } });
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].configDir, CONFIG_DIR);
+    assert.equal(typeof asked[0].now, 'number');
+    const byo = [];
+    await doctor({ env: { AIRTABLE_AUTH_MODE: 'byo' }, readLoginBudgetState: async () => { byo.push(1); return budgetOk(); } });
+    assert.equal(byo.length, 0);
+  });
+
+  it('not reading it needs no network and no probe', async () => {
+    const { calls } = await run({ recentFailures: 5, exhaustedUntil: '2026-12-10T10:30:00.000Z', notBefore: null });
+    assert.equal(calls.check, 0);
+  });
+
+  it('a budget that cannot be read does not hide what is known: the rest is reported and the failure is noted', async () => {
+    const { check } = await doctor({
+      readLoginBudgetState: async () => { throw new Error('login budget state is not available in this build'); },
+      auth: { isSessionDead: () => true, getLastTrip: () => ({ status: 0, reason: 'network', body: null }), getBreakerRetryAt: () => null, getLoginGuardState: () => null },
+    });
+    assert.equal(check('session').status, 'fail');
+    assert.match(check('session').detail, /login budget could not be read: login budget state is not available in this build/);
+  });
+
+  it('a budget that cannot be read and nothing else known stays a skip', async () => {
+    const { check } = await doctor({ readLoginBudgetState: async () => { throw new Error('nope'); } });
+    assert.equal(check('session').status, 'skip');
+    assert.match(check('session').detail, /Not tested\./);
+    assert.match(check('session').detail, /could not be read: nope/);
   });
 });
 
@@ -714,7 +981,7 @@ describe('manage_daemon doctor: no credential value is ever in the answer', () =
     const { out } = await doctor({
       getInjectedCredentials: () => ({ email: 'leak-me@example.test', password: 'LEAK-PASSWORD-123', totpSecret: 'LEAK-TOTP-SECRET', cookie: 'LEAK-COOKIE-VALUE', csrf: 'LEAK-CSRF' }),
       env: { AIRTABLE_AUTH_MODE: 'direct-login', AIRTABLE_EMAIL: 'leak-me@example.test', AIRTABLE_PASSWORD: 'LEAK-PASSWORD-123', AIRTABLE_TOTP_SECRET: 'LEAK-TOTP-SECRET', AIRTABLE_COOKIE: 'LEAK-COOKIE-VALUE', AIRTABLE_CSRF: 'LEAK-CSRF' },
-      fileExists: () => true,
+      readFile: plainFile('login.json', PLAIN_LOGIN),
     }, { probe: true });
     scan(out);
   });

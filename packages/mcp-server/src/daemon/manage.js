@@ -19,7 +19,7 @@
  * three rules, and adds one read `status` does not make: it loads the operating
  * system's secret store (see the doctor section below).
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getHomeDir, getProfileDir } from '../paths.js';
 import { getLockfilePath } from './lockfile.js';
@@ -560,13 +560,56 @@ function compareVersions(a, b) {
   return 0;
 }
 
-/** What to do about a rejected or expired login, per auth mode. */
-function reauthAdvice(authMode) {
-  if (authMode === 'direct-login') {
-    return 'Re-enter the credentials in the Airtable Formula extension or run "npx airtable-user-mcp credentials set".';
+const NETWORK_FIX =
+  'This is a network problem (proxy, TLS inspection, DNS), not a login problem: check HTTPS_PROXY / NODE_EXTRA_CA_CERTS and the connection; the credentials do not need to be re-entered.';
+const CHALLENGE_FIX =
+  'Airtable is challenging automated logins from this machine: tell the user; signing in to Airtable in a browser on the same network, or AIRTABLE_AUTH_MODE=browser, usually clears it.';
+
+/**
+ * What went wrong, from the error code in a message and/or the breaker's status and
+ * reason. The code wins: the status and reason only decide when no code is present.
+ * @returns {'network'|'throttle'|'challenge'|'rejected'|'budget'|'backoff'|'sso'|'unknown'}
+ */
+function classifyCause({ status, reason, text } = {}) {
+  const t = String(text ?? '');
+  if (/LOGIN_CHALLENGED|DIRECT_LOGIN_NO_CSRF/.test(t)) return 'challenge';
+  if (/LOGIN_BUDGET_EXHAUSTED/.test(t)) return 'budget';
+  if (/LOGIN_BACKOFF/.test(t)) return 'backoff';
+  if (/DIRECT_LOGIN_SSO_UNSUPPORTED/.test(t)) return 'sso';
+  if (/CREDENTIALS_REJECTED|LOGIN_BLOCKED|DIRECT_LOGIN_BAD_CREDENTIALS|DIRECT_LOGIN_2FA_(REQUIRED|REJECTED)|DIRECT_LOGIN_TOTP_SECRET_INVALID/.test(t)) return 'rejected';
+  if (/DIRECT_LOGIN_NETWORK/.test(t)) return 'network';
+  if (/DIRECT_LOGIN_RATE_LIMITED|DIRECT_LOGIN_UPSTREAM_ERROR/.test(t)) return 'throttle';
+  if (status === 429 || status === 503 || reason === 'throttle') return 'throttle';
+  if (status === 0 || /network/i.test(String(reason ?? ''))) return 'network';
+  if (status === 401 || status === 403 || /^auth/.test(String(reason ?? ''))) return 'rejected';
+  return 'unknown';
+}
+
+/**
+ * What to do about it. No fix here is a command line that saves credentials, and none
+ * restarts anything: a login problem is never cured by a restart, and re-saving the
+ * credentials is something the USER decides (it also resets the login guard).
+ */
+function fixForCause(kind, authMode, until) {
+  const when = until ? ` (until ${until})` : '';
+  switch (kind) {
+    case 'network': return NETWORK_FIX;
+    case 'challenge': return CHALLENGE_FIX;
+    case 'throttle':
+      return `Airtable is throttling or unavailable: wait for the limit to reset${when}. The next call after that retries by itself; nothing needs to be re-entered.`;
+    case 'rejected':
+      if (authMode === 'browser') return 'Airtable rejected the session. Ask the user to sign in to Airtable again.';
+      if (authMode === 'byo') return 'Airtable rejected the session cookie. Ask the user to copy a fresh cookie from a signed-in browser and save it again.';
+      return 'Airtable rejected the credentials. Ask the user to check them and save them again; the login guard refuses repeated attempts with unchanged ones.';
+    case 'budget':
+      return `Too many login attempts failed${until ? `; no further attempts before ${until}` : ''}; nothing lifts this earlier. Tell the user and wait.`;
+    case 'backoff':
+      return `The login guard is waiting between attempts; the next one is allowed after ${until ?? 'its wait ends'}. Do not repeat the call before then.`;
+    case 'sso':
+      return 'This account signs in through single sign-on, which direct-login cannot use: tell the user; AIRTABLE_AUTH_MODE=browser works.';
+    default:
+      return 'The cause could not be classified from the reason above: tell the user the reason, and do not repeat the call in a loop.';
   }
-  if (authMode === 'byo') return 'Paste a fresh cookie with "npx airtable-user-mcp credentials set --mode byo".';
-  return `Sign in again with "${CLI} login".`;
 }
 
 const CHECK_LABELS = Object.freeze({
@@ -599,6 +642,10 @@ async function doDoctor(params, origin, deps) {
     redact: origin === 'tunnel',
     probe: params.probe === true,
   };
+  // A client that chose to run without the shared daemon must never be told to start or
+  // restart one (in browser mode a second server means a second Chromium on the profile).
+  // A process that IS the daemon is reported normally whatever its environment says.
+  ctx.noDaemon = Boolean(env.AIRTABLE_NO_DAEMON) && !state?.isHolder;
   ctx.sentinel = () => (deps.readStopSentinel ?? readStopSentinel)({ configDir });
 
   const checks = [];
@@ -617,9 +664,13 @@ async function doDoctor(params, origin, deps) {
 
   const failed = checks.filter((c) => c.status === 'fail');
   const warned = checks.filter((c) => c.status === 'warn');
+  const skipped = checks.filter((c) => c.status === 'skip');
+  // "All checks passed." is only true when every check passed: a skipped check was not tested.
   const summary =
-    (failed.length ? `${failed.length} problem(s): ${failed.map((c) => c.label).join(', ')}.` : 'All checks passed.') +
-    (warned.length ? ` ${warned.length} warning(s).` : '');
+    (failed.length ? `${failed.length} problem(s): ${failed.map((c) => c.label).join(', ')}.`
+      : warned.length || skipped.length ? 'No problems found.' : 'All checks passed.') +
+    (warned.length ? ` ${warned.length} warning(s): ${warned.map((c) => c.label).join(', ')}.` : '') +
+    (skipped.length ? ` Not tested: ${skipped.map((c) => c.label).join(', ')}.` : '');
   return { action: 'doctor', ok: failed.length === 0, summary, checks };
 }
 
@@ -634,6 +685,9 @@ async function runCheck(id, run, ctx) {
     return { id, label, status: 'skip', detail: `This check could not run${why}.` };
   }
 }
+
+const NO_DAEMON_BY_CONFIG = 'This client runs without the shared daemon by configuration (AIRTABLE_NO_DAEMON).';
+const skipNoDaemon = (ctx) => (ctx.noDaemon ? { status: 'skip', detail: NO_DAEMON_BY_CONFIG } : null);
 
 const needState = (ctx) => {
   if (ctx.state) return null;
@@ -672,6 +726,8 @@ function checkLockfile(ctx) {
 }
 
 function checkDaemon(ctx) {
+  const byConfig = skipNoDaemon(ctx);
+  if (byConfig) return byConfig;
   const missing = needState(ctx);
   if (missing) return missing;
   const { state, redact } = ctx;
@@ -736,6 +792,8 @@ function checkSpawnEntry(ctx) {
 }
 
 function checkVersion(ctx) {
+  const byConfig = skipNoDaemon(ctx);
+  if (byConfig) return byConfig;
   const missing = needState(ctx);
   if (missing) return missing;
   const { record, running } = ctx.state;
@@ -751,7 +809,11 @@ function checkVersion(ctx) {
     return {
       status: 'warn',
       detail: `The daemon (${theirs}) is older than this server (${mine}).`,
-      fix: 'Call manage_daemon with action="restart" so the daemon runs the newer version.',
+      // Restarting a daemon that belongs to another application would respawn it under THIS
+      // client's environment and settings; only the process that is the daemon may be told to.
+      fix: ctx.state.isHolder
+        ? 'Call manage_daemon with action="restart" so the daemon runs the newer version.'
+        : 'The daemon is older than this client. Restart it from the application that owns it (the Airtable Formula extension restarts an outdated daemon by itself).',
     };
   }
   return {
@@ -762,6 +824,8 @@ function checkVersion(ctx) {
 }
 
 function checkStopSentinel(ctx) {
+  const byConfig = skipNoDaemon(ctx);
+  if (byConfig) return byConfig;
   const sentinel = ctx.sentinel();
   if (!sentinel) return { status: 'pass', detail: 'No stop marker: the daemon was not stopped on purpose.' };
   const live = Boolean(ctx.state?.running && ctx.state?.healthy);
@@ -772,7 +836,8 @@ function checkStopSentinel(ctx) {
     };
   }
   const at = typeof sentinel.stoppedAt === 'string' && sentinel.stoppedAt ? `, at ${sentinel.stoppedAt}` : '';
-  const reason = typeof sentinel.reason === 'string' && sentinel.reason.trim() ? ` Reason given: ${brief(sentinel.reason, 200)}.` : '';
+  // The reason is free text a person or a model typed: it can name anything on the host.
+  const reason = !ctx.redact && typeof sentinel.reason === 'string' && sentinel.reason.trim() ? ` Reason given: ${brief(sentinel.reason, 200)}.` : '';
   return {
     status: 'warn',
     detail: `The daemon was stopped on purpose (${describeStopper(sentinel.by)}${at}).${reason}`,
@@ -781,6 +846,8 @@ function checkStopSentinel(ctx) {
 }
 
 function checkConfig(ctx) {
+  const byConfig = skipNoDaemon(ctx);
+  if (byConfig) return byConfig;
   const missing = needState(ctx);
   if (missing) return missing;
   const { state, env, authMode } = ctx;
@@ -802,19 +869,27 @@ function checkConfig(ctx) {
 }
 
 async function checkCredentials(ctx) {
-  const { deps, env, configDir, redact, authMode } = ctx;
+  const { deps, env, configDir, redact, authMode, probe } = ctx;
   const fileExists = deps.fileExists ?? existsSync;
 
   if (authMode === 'browser') {
     const dir = (deps.getProfileDir ?? getProfileDir)();
-    const where = redact ? '' : ` (${dir})`;
-    return fileExists(dir)
-      ? { status: 'pass', detail: `The browser profile exists${where}: a login was completed on this machine.` }
-      : {
-          status: 'fail',
-          detail: `The browser profile does not exist${where}: no login has been completed on this machine.`,
-          fix: `Run "${CLI} login".`,
-        };
+    if (!fileExists(dir)) {
+      return {
+        status: 'fail',
+        detail: `The browser profile does not exist${redact ? '' : ` (${dir})`}: no login has been completed on this machine.`,
+        fix: `Run "${CLI} login".`,
+      };
+    }
+    // The directory exists after ANY browser launch, signed in or not, so its existence proves nothing about the login.
+    if (probe) {
+      return { status: 'pass', detail: 'The browser profile exists; the session check below tests whether a login was completed in it.' };
+    }
+    return {
+      status: 'warn',
+      detail: 'The browser profile exists; whether a login was completed in it is not known without probe=true.',
+      fix: 'Call manage_daemon with action="doctor" and probe=true to test the login now (in browser mode this can open a browser).',
+    };
   }
 
   const needs = authMode === 'byo' ? ['cookie'] : ['email', 'password'];
@@ -837,13 +912,17 @@ async function checkCredentials(ctx) {
     ? `${storeWhat}: loaded, but it does not hold what ${authMode} needs`
     : `${storeWhat}: ${store.state}${store.reason && !redact ? ` (${brief(store.reason, 200)})` : ''}`;
 
-  const fileFound = Boolean(fileExists(join(configDir, fileName)));
+  const plain = readPlaintextCredentials(deps, join(configDir, fileName), needs);
 
   const sources = [
     { used: fromEditor, label: 'the editor (in memory)', line: `the editor (in memory): ${fromEditor ? 'delivered' : 'nothing delivered'}` },
     { used: fromEnv, label: `the environment (${setNames.join(', ')})`, line: `the environment: ${setNames.length ? `${setNames.join(', ')} set` : 'none set'}` },
     { used: fromStore, label: storeWhat, line: storeText },
-    { used: fileFound, label: `the plaintext file ${fileName}`, line: `the plaintext file ${fileName}: ${fileFound ? 'present' : 'absent'}` },
+    {
+      used: plain.state === 'usable',
+      label: `the plaintext file ${fileName}`,
+      line: `the plaintext file ${fileName}: ${plain.state === 'absent' ? 'absent' : plain.state === 'usable' ? 'present' : `present but unusable (${plain.why})`}`,
+    },
   ];
   const checked = `Checked, in order: ${sources.map((s) => s.line).join('; ')}.`;
   const winner = sources.find((s) => s.used);
@@ -852,8 +931,10 @@ async function checkCredentials(ctx) {
   }
 
   const fixes = [];
-  if (fileFound) {
+  if (plain.state === 'usable') {
     fixes.push(`Move them to the operating system's secret store with "npx airtable-user-mcp credentials set" and delete ${fileName}.`);
+  } else if (plain.state === 'unusable') {
+    fixes.push(`${fileName} is present but unusable (${plain.why}): delete it, or repair it if the credentials in it are still needed.`);
   }
   if (store.state === 'unreadable') {
     fixes.push('The secret store holds saved credentials that could not be decrypted; save them again with "npx airtable-user-mcp credentials set".');
@@ -865,8 +946,34 @@ async function checkCredentials(ctx) {
   };
 }
 
+/**
+ * Open the plaintext credentials file and say whether it can supply credentials.
+ * Never returns a value from it: only a state, and (for a file that cannot be used) why,
+ * naming fields and never their contents.
+ */
+function readPlaintextCredentials(deps, path, needs) {
+  const readFile = deps.readFile ?? ((p) => readFileSync(p, 'utf8'));
+  let raw;
+  try {
+    raw = readFile(path);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { state: 'absent' };
+    return { state: 'unusable', why: 'cannot be read' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(raw));
+  } catch {
+    return { state: 'unusable', why: 'not valid JSON' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { state: 'unusable', why: 'not a JSON object' };
+  const missing = needs.filter((k) => typeof parsed[k] !== 'string' || !parsed[k].trim());
+  if (missing.length) return { state: 'unusable', why: `${missing.join(' and ')} missing or empty` };
+  return { state: 'usable' };
+}
+
 async function checkSession(ctx) {
-  const { deps, authMode, redact, probe, state } = ctx;
+  const { deps, authMode, redact, probe, state, configDir } = ctx;
   const elsewhere = state?.record && state.running && state.healthy && !state.isHolder
     ? ` This process serves in-process; the daemon in ${redact ? 'another process' : `pid ${state.record.pid}`} holds the session that attached clients use.`
     : '';
@@ -879,55 +986,82 @@ async function checkSession(ctx) {
   if (auth.isSessionDead?.() === true) {
     const trip = auth.getLastTrip?.() ?? null;
     const retryAt = auth.getBreakerRetryAt?.() ?? null;
-    const throttled = trip?.status === 429 || trip?.status === 503;
     parts.push({
       status: 'fail',
       detail:
         `The session breaker is latched${trip ? ` (HTTP ${trip.status ?? 'unknown'}, reason ${trip.reason ?? 'unknown'})` : ''}.` +
         (trip?.body ? ` Airtable's response: ${brief(trip.body, 300)}.` : '') +
         (retryAt ? ` The server tries again by itself after ${retryAt}.` : ''),
-      fix: throttled
-        ? `Airtable is throttling or unavailable: wait${retryAt ? ` until ${retryAt}` : ''}. The next call after that retries by itself; no new login is needed.`
-        : reauthAdvice(authMode),
+      fix: fixForCause(classifyCause({ status: trip?.status, reason: trip?.reason, text: trip?.body }), authMode, retryAt),
     });
   }
   const guard = authMode === 'direct-login' ? auth.getLoginGuardState?.() ?? null : null;
-  if (guard && (guard.state === 'rejected' || guard.state === 'blocked')) {
-    parts.push({
-      status: 'fail',
-      detail:
-        `The login guard reports "${guard.state}" after ${guard.failures ?? 0} failed login(s); last code ${guard.lastCode ?? 'unknown'}${guard.lastAt ? ` at ${guard.lastAt}` : ''}.` +
-        (guard.retryAt ? ` The next attempt is allowed after ${guard.retryAt}.` : ''),
-      fix: `${reauthAdvice(authMode)} Retrying with the same credentials is refused by the guard.`,
-    });
-  } else if (guard && (guard.state === 'backing-off' || guard.state === 'challenged')) {
-    parts.push({
-      status: 'warn',
-      detail:
-        `The login guard is ${guard.state}${guard.lastCode ? ` (last code ${guard.lastCode})` : ''}.` +
-        (guard.retryAt ? ` The next login attempt is allowed after ${guard.retryAt}.` : ''),
-      fix: `Wait${guard.retryAt ? ` until ${guard.retryAt}` : ''}; the guard lets the next attempt through by itself. Do not repeat the call in a loop.`,
-    });
+  if (guard && ['rejected', 'blocked', 'backing-off', 'challenged'].includes(guard.state)) {
+    const hard = guard.state === 'rejected' || guard.state === 'blocked';
+    const byCode = classifyCause({ text: guard.lastCode });
+    const kind = byCode !== 'unknown' ? byCode
+      : hard ? 'rejected' : guard.state === 'challenged' ? 'challenge' : 'backoff';
+    parts.push(hard
+      ? {
+          status: 'fail',
+          detail:
+            `The login guard reports "${guard.state}" after ${guard.failures ?? 0} failed login(s); last code ${guard.lastCode ?? 'unknown'}${guard.lastAt ? ` at ${guard.lastAt}` : ''}.` +
+            (guard.retryAt ? ` The next attempt is allowed after ${guard.retryAt}.` : ''),
+          fix: fixForCause(kind, authMode, guard.retryAt),
+        }
+      : {
+          status: 'warn',
+          detail:
+            `The login guard is ${guard.state}${guard.lastCode ? ` (last code ${guard.lastCode})` : ''}.` +
+            (guard.retryAt ? ` The next login attempt is allowed after ${guard.retryAt}.` : ''),
+          fix: fixForCause(kind, authMode, guard.retryAt),
+        });
+  }
+
+  // The persisted attempt budget is shared by every process on this config dir, so it
+  // still stands right after a restart, when the in-memory guard above is empty.
+  let budgetNote = '';
+  if (authMode === 'direct-login' && deps.readLoginBudgetState) {
+    try {
+      const now = (deps.now ?? Date.now)(); // epoch ms, as the CLI passes it
+      const budget = await deps.readLoginBudgetState({ configDir, now });
+      if (budget?.exhaustedUntil) {
+        parts.push({
+          status: 'fail',
+          detail: `${budget.recentFailures ?? 'Several'} Airtable login attempts from this machine failed in the last hour; no further attempts before ${budget.exhaustedUntil}.`,
+          fix: fixForCause('budget', authMode, budget.exhaustedUntil),
+        });
+      } else if (budget?.notBefore && Date.parse(budget.notBefore) > now) {
+        parts.push({
+          status: 'warn',
+          detail: `The next login attempt is not allowed before ${budget.notBefore}.`,
+          fix: fixForCause('backoff', authMode, budget.notBefore),
+        });
+      }
+    } catch (error) {
+      budgetNote = ` The persisted login budget could not be read${redact ? '' : `: ${brief(error instanceof Error ? error.message : error, 200)}`}.`;
+    }
   }
 
   // Only because the caller asked: this sends a request to Airtable (and in browser mode can open a browser).
   if (probe) {
     const result = await auth.checkSessionHealth();
+    const reason = result?.error ?? (result?.status ? `HTTP ${result.status}` : 'no reason given');
     parts.push(result?.valid
       ? { status: 'pass', detail: 'The session was tested just now and Airtable accepted it.' }
       : {
           status: 'fail',
-          detail: `The session was tested just now and Airtable did not accept it: ${brief(result?.error ?? (result?.status ? `HTTP ${result.status}` : 'no reason given'), 300)}`,
-          fix: reauthAdvice(authMode),
+          detail: `The session was tested just now and Airtable did not accept it: ${brief(reason, 300)}`,
+          fix: fixForCause(classifyCause({ status: result?.status, text: result?.error }), authMode, null),
         });
   }
 
-  if (parts.length === 0) return { status: 'skip', detail: `${DOCTOR_SKIP_NOT_TESTED}${elsewhere}` };
+  if (parts.length === 0) return { status: 'skip', detail: `${DOCTOR_SKIP_NOT_TESTED}${elsewhere}${budgetNote}` };
   const rank = { fail: 3, warn: 2, pass: 1 };
   const status = parts.reduce((worst, p) => (rank[p.status] > rank[worst] ? p.status : worst), 'pass');
   return {
     status,
-    detail: `${parts.map((p) => p.detail).join(' ')}${elsewhere}`,
+    detail: `${parts.map((p) => p.detail).join(' ')}${elsewhere}${budgetNote}`,
     fix: parts.filter((p) => p.fix).map((p) => p.fix).join(' '),
   };
 }

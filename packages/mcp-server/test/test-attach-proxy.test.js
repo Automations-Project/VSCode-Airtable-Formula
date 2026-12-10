@@ -988,7 +988,7 @@ describe('forwardFailureText (what the in-process catch returns)', () => {
     );
     assert.equal(
       forwardFailureText('list_tables', original, stopped),
-      'Error in list_tables: the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start". (This server has no credentials of its own: they are delivered to the daemon.)',
+      'Error in list_tables: the shared daemon was stopped on purpose (with the CLI (daemon stop), at 2026-12-10T09:30:00.000Z). Ask the user before starting it again; to start it, call manage_daemon with action="start". (This server found no credentials of its own either.)',
     );
     assert.ok(!forwardFailureText('list_tables', original, stopped).includes('DIRECT_LOGIN_CREDENTIALS_MISSING'));
   });
