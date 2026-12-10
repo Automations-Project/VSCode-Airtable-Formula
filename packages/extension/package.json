@@ -378,31 +378,37 @@
       "title": "Airtable Formula",
       "properties": {
         "airtableFormula.mcp.autoConfigureOnInstall": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Automatically configure MCP in detected IDEs on first launch."
         },
         "airtableFormula.mcp.serverPathOverride": {
+          "scope": "machine",
           "type": "string",
           "default": "",
           "description": "Override bundled MCP server path. Leave empty to use bundled."
         },
         "airtableFormula.mcp.notifyOnUpdates": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Show notification when MCP server updates are available."
         },
         "airtableFormula.mcp.useDaemon": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Start and use a shared daemon process for MCP server. Disable to use a direct per-session process (legacy behavior)."
         },
         "airtableFormula.mcp.persistCredentials": {
+          "scope": "machine",
           "type": "boolean",
           "default": false,
           "description": "Also keep your Airtable credentials in the operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service) so the MCP daemon can log in when this editor is closed. Off: they are only sent to a running daemon, in memory. Used by the byo and direct-login auth modes."
         },
         "airtableFormula.mcp.daemonPort": {
+          "scope": "machine",
           "type": "number",
           "default": 8723,
           "minimum": 0,
@@ -410,6 +416,7 @@
           "description": "Fixed TCP port for the shared MCP daemon's HTTP server. Defaults to 8723 so the daemon keeps the same port across restarts (stable MCP client config, predictable process to find/kill). Change it to any free port, or set 0 for an automatic OS-assigned port. Takes effect on the next daemon restart; if the chosen port is already in use, the daemon falls back to an automatic port."
         },
         "airtableFormula.mcp.authMode": {
+          "scope": "application",
           "type": "string",
           "default": "browser",
           "enum": [
@@ -419,12 +426,13 @@
           ],
           "enumDescriptions": [
             "Log in through a bundled headless Chrome, then run all API calls over direct HTTP (default). The browser only mints/refreshes the session cookie.",
-            "Bring your own cookie — no browser. Paste a session cookie into ~/.airtable-user-mcp/credentials.json (or set the AIRTABLE_COOKIE env var); the CSRF token is scraped automatically.",
-            "Browser-free login via email + password + TOTP. Set them in ~/.airtable-user-mcp/login.json (or AIRTABLE_EMAIL / AIRTABLE_PASSWORD / AIRTABLE_TOTP_SECRET). SSO/Google accounts must use 'browser'."
+            "Bring your own cookie — no browser. Save the session cookie in this extension (with \"Keep credentials for the daemon\" on, it is also kept in the operating system's secret store for the daemon), or run `npx airtable-user-mcp credentials set` to use it without the editor, or set the AIRTABLE_COOKIE environment variable. The CSRF token is scraped automatically.",
+            "Browser-free login via email + password + TOTP. Save them in this extension (with \"Keep credentials for the daemon\" on, they are also kept in the operating system's secret store for the daemon), or run `npx airtable-user-mcp credentials set` to use them without the editor, or set the AIRTABLE_EMAIL + AIRTABLE_PASSWORD (+ AIRTABLE_TOTP_SECRET) environment variables. SSO/Google accounts must use 'browser'."
           ],
           "description": "How the MCP server authenticates to Airtable's internal API. All modes send API calls over direct HTTP; only 'browser' launches Chrome (for login). 'byo' and 'direct-login' run with no browser at all. Takes effect on the next daemon/server restart."
         },
         "airtableFormula.mcp.httpClient": {
+          "scope": "application",
           "type": "string",
           "default": "fetch",
           "enum": [
@@ -438,12 +446,14 @@
           "description": "HTTP client for direct Airtable API calls. Leave as 'fetch' unless requests start getting blocked; 'impit' impersonates Chrome's TLS fingerprint. Takes effect on the next daemon/server restart."
         },
         "airtableFormula.mcp.browserIdleParkMinutes": {
+          "scope": "application",
           "type": "number",
           "default": 30,
           "minimum": 0,
           "description": "Minutes of idle time before the shared daemon parks (closes) its Chromium browser to free ~300–600 MB RSS. Cookie-based HTTP keeps working; the browser is only relaunched if session recovery needs it. Set 0 to disable. Takes effect on the next daemon/server restart."
         },
         "airtableFormula.mcp.serverSource": {
+          "scope": "application",
           "type": "string",
           "default": "bundled",
           "enum": [
@@ -489,11 +499,13 @@
           "description": "Default beautify style (readable, compact, smart, etc.)."
         },
         "airtableFormula.auth.autoRefresh": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Automatically check and refresh Airtable session on a schedule."
         },
         "airtableFormula.auth.refreshIntervalHours": {
+          "scope": "application",
           "type": "number",
           "default": 12,
           "minimum": 1,
@@ -501,6 +513,7 @@
           "description": "Hours between automatic session health checks (1–168)."
         },
         "airtableFormula.auth.loginMode": {
+          "scope": "application",
           "type": "string",
           "enum": [
             "manual",
@@ -510,6 +523,7 @@
           "description": "Login mode: 'manual' opens a browser for you to log in, 'auto' uses stored credentials for automated login."
         },
         "airtableFormula.auth.browserChoice": {
+          "scope": "machine",
           "type": "object",
           "default": {
             "mode": "auto"
@@ -535,6 +549,7 @@
           }
         },
         "airtableFormula.mcp.toolProfile": {
+          "scope": "application",
           "type": "string",
           "default": "safe-write",
           "enum": [
@@ -552,91 +567,109 @@
           "description": "Active MCP tool profile. Controls which tools are exposed to AI agents through the bundled Airtable MCP server."
         },
         "airtableFormula.mcp.categories.read": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Read / Inspect tools: get_base_schema, list_tables, get_table_schema, list_fields, list_views, get_view, validate_formula, lint_airtable_code, list_view_sections, list_record_templates."
         },
         "airtableFormula.mcp.categories.tableWrite": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Table Write tools: create_table, rename_table, create_record_template, rename_record_template, update_record_template_description, set_record_template_cell, set_record_template_visible_columns, duplicate_record_template, apply_record_template."
         },
         "airtableFormula.mcp.categories.tableDestructive": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Table Destructive tool: delete_table."
         },
         "airtableFormula.mcp.categories.fieldWrite": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Field Write tools: create_field, create_formula_field, update_field_config, update_formula_field, rename_field, update_field_description, duplicate_field."
         },
         "airtableFormula.mcp.categories.fieldDestructive": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Field Destructive tool: delete_field."
         },
         "airtableFormula.mcp.categories.viewWrite": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "View Write tools: create_view, duplicate_view, rename_view, update_view_description, update_view_filters, reorder_view_fields, show_or_hide_view_columns, apply_view_sorts, update_view_group_levels, update_view_row_height, set_view_columns, show_or_hide_all_columns, move_visible_columns, move_overall_columns, update_frozen_column_count, set_view_cover, set_view_color_config, set_view_cell_wrap, set_calendar_date_columns."
         },
         "airtableFormula.mcp.categories.viewDestructive": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "View Destructive tool: delete_view."
         },
         "airtableFormula.mcp.categories.viewSection": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "View Section tools (sidebar grouping, non-destructive): create_view_section, rename_view_section, move_view_to_section."
         },
         "airtableFormula.mcp.categories.viewSectionDestructive": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "View Section destructive tool: delete_view_section. Views inside a deleted section are auto-promoted to ungrouped (Airtable behavior)."
         },
         "airtableFormula.mcp.categories.formWrite": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Form metadata tools (legacy form views — public-facing artifacts gated separately from view-write): set_form_metadata, set_form_submission_notification."
         },
         "airtableFormula.mcp.categories.extension": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Extension Management tools: create_extension, create_extension_dashboard, install_extension, update_extension_state, rename_extension, duplicate_extension, remove_extension."
         },
         "airtableFormula.mcp.categories.recordRead": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Record Read tool: query_records (snapshot read via readQueries, up to 1000 rows per call)."
         },
         "airtableFormula.mcp.categories.recordWrite": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Record Write tools: create_records, update_records, duplicate_records, upload_attachment (bulk record create/update/duplication and URL-based attachment uploads)."
         },
         "airtableFormula.mcp.categories.recordDestructive": {
+          "scope": "application",
           "type": "boolean",
           "default": false,
           "description": "Record Destructive tools: delete_records (batch record deletion)."
         },
         "airtableFormula.mcp.categories.sync": {
+          "scope": "application",
           "type": "boolean",
           "default": false,
           "description": "Sync tools: sync_base (base-to-base schema + record sync). mode=plan/diff/status are read-only; mode=apply mutates the destination and, with policy=mirror plus the confirmation flags, can delete tables, fields, views, sections and records; mode=reconcile updates local mapping state."
         },
         "airtableFormula.mcp.categories.daemon": {
+          "scope": "application",
           "type": "boolean",
           "default": false,
           "description": "Daemon Control tool: manage_daemon (inspect and administer the MCP daemon itself — not Airtable). action=status is read-only and reports daemon liveness, transport, uptime, tunnel URL and the live session/browser state; start, restart, stop, tunnel_enable, tunnel_disable and token_rotate control the running process. Off by default: this lets an AI agent stop or restart the server it is talking through."
         },
         "airtableFormula.mcp.categories.localWrite": {
+          "scope": "application",
           "type": "boolean",
           "default": true,
           "description": "Local File Write tools: download_formula_field, download_base_formulas. These READ from Airtable but WRITE .formula files to a path the caller chooses, so they are not part of the read-only profile. Included in safe-write and full."
         },
         "airtableFormula.mcp.tools": {
+          "scope": "application",
           "type": "object",
           "default": {},
           "description": "Per-tool enable/disable overrides (only used in 'custom' profile). Keys are tool names, values are booleans.",

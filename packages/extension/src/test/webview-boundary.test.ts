@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'fs';
 
 const vscodeMock = vi.hoisted(() => {
   const configValues = new Map<string, unknown>();
@@ -766,17 +767,19 @@ describe('DashboardProvider webview trust boundary', () => {
   describe('Keep credentials for the daemon (mcp.persistCredentials)', () => {
     const healthyDaemon = () => ({
       getDaemonStatus: vi.fn(async () => ({ running: true, healthy: true, port: 8723, bearerToken: 'host-only' })),
-      pushAuthCredentials: vi.fn(async (_payload: Record<string, unknown>) => true),
+      pushAuthCredentialsDetailed: vi.fn(async (_payload: Record<string, unknown>, _opts?: { userInitiated?: boolean }): Promise<{ delivered: boolean; storeError?: string }> => ({ delivered: true })),
     });
     const noDaemon = () => ({
       getDaemonStatus: vi.fn(async () => ({ running: false, healthy: false })),
-      pushAuthCredentials: vi.fn(async (_payload: Record<string, unknown>) => true),
+      pushAuthCredentialsDetailed: vi.fn(async (_payload: Record<string, unknown>, _opts?: { userInitiated?: boolean }): Promise<{ delivered: boolean; storeError?: string }> => ({ delivered: true })),
     });
     const wire = (daemonManager: ReturnType<typeof healthyDaemon> | ReturnType<typeof noDaemon>, auth: Record<string, unknown> = {}) => {
       const { provider, inboundMessage } = mountProvider();
       (provider as any)._daemonManager = daemonManager;
       (provider as any).authManager = {
         getCookie: vi.fn(async () => 'COOKIE-VALUE'),
+        saveCookie: vi.fn(async () => undefined),
+        saveCredentials: vi.fn(async () => undefined),
         getCredentials: vi.fn(async () => ({ email: 'a@b.test', password: 'PW', otpSecret: 'TOTP' })),
         ...auth,
       };
@@ -803,7 +806,7 @@ describe('DashboardProvider webview trust boundary', () => {
       inboundMessage({ type: 'setting:change', id: 'persist1', change: { key: 'mcp.persistCredentials', value: true } });
       await waitForResult('persist1');
       expect(dependencies.updateWebviewSetting).toHaveBeenCalledWith({ key: 'mcp.persistCredentials', value: true });
-      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true });
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true }, { userInitiated: false });
     });
 
     it('byo, setting on: every push carries persist:true', async () => {
@@ -811,7 +814,7 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = healthyDaemon();
       const { provider } = wire(dm);
       expect(await (provider as any)._pushDaemonCredsIfNeeded()).toBe(true);
-      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true });
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true }, { userInitiated: false });
     });
 
     it('direct-login, setting on: the push carries persist:true next to the credentials', async () => {
@@ -819,9 +822,9 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = healthyDaemon();
       const { provider } = wire(dm);
       await (provider as any)._pushDaemonCredsIfNeeded();
-      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledWith({
         authMode: 'direct-login', email: 'a@b.test', password: 'PW', totpSecret: 'TOTP', persist: true,
-      });
+      }, { userInitiated: false });
     });
 
     it.each(['byo', 'direct-login'] as const)('%s, setting off: the push has no persist key at all', async (mode) => {
@@ -829,8 +832,8 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = healthyDaemon();
       const { provider } = wire(dm);
       await (provider as any)._pushDaemonCredsIfNeeded();
-      expect(dm.pushAuthCredentials).toHaveBeenCalledTimes(1);
-      expect('persist' in dm.pushAuthCredentials.mock.calls[0][0]).toBe(false);
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect('persist' in dm.pushAuthCredentialsDetailed.mock.calls[0][0]).toBe(false);
     });
 
     it('turning it ON with a daemon running pushes now with persist:true', async () => {
@@ -838,8 +841,8 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = healthyDaemon();
       const { provider } = wire(dm);
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
-      expect(dm.pushAuthCredentials).toHaveBeenCalledTimes(1);
-      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true });
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true }, { userInitiated: false });
       expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
     });
 
@@ -848,14 +851,14 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = noDaemon();
       const { provider } = wire(dm);
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
-      expect(dm.pushAuthCredentials).not.toHaveBeenCalled();
+      expect(dm.pushAuthCredentialsDetailed).not.toHaveBeenCalled();
       expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
     });
 
     it('turning it ON when the daemon refuses the push tells the user nothing was saved yet', async () => {
       setMode('byo', true);
       const dm = healthyDaemon();
-      dm.pushAuthCredentials.mockResolvedValue(false);
+      dm.pushAuthCredentialsDetailed.mockResolvedValue({ delivered: false });
       const { provider } = wire(dm);
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
       expect(vscodeMock.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('Keep credentials for the daemon'));
@@ -866,10 +869,10 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = healthyDaemon();
       const { provider } = wire(dm);
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
-      expect(dm.pushAuthCredentials).toHaveBeenCalledTimes(1);
-      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledWith({
         authMode: 'direct-login', email: 'a@b.test', password: 'PW', totpSecret: 'TOTP', persist: false,
-      });
+      }, { userInitiated: false });
       expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
     });
 
@@ -878,7 +881,7 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = noDaemon();
       const { provider } = wire(dm);
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
-      expect(dm.pushAuthCredentials).not.toHaveBeenCalled();
+      expect(dm.pushAuthCredentialsDetailed).not.toHaveBeenCalled();
       expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
       expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledWith({
         extensionPath: '/extension',
@@ -891,17 +894,35 @@ describe('DashboardProvider webview trust boundary', () => {
       const dm = healthyDaemon();
       const { provider } = wire(dm, { getCookie: vi.fn(async () => undefined) });
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
-      expect(dm.pushAuthCredentials).not.toHaveBeenCalled();
+      expect(dm.pushAuthCredentialsDetailed).not.toHaveBeenCalled();
       expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
     });
 
     it('turning it OFF when the daemon did not take the push falls back to the CLI', async () => {
       setMode('byo', false);
       const dm = healthyDaemon();
-      dm.pushAuthCredentials.mockResolvedValue(false);
+      dm.pushAuthCredentialsDetailed.mockResolvedValue({ delivered: false });
       const { provider } = wire(dm);
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
       expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+    });
+
+    it('turning it OFF when the daemon says the stored copy could not be deleted falls back to the CLI', async () => {
+      setMode('byo', false);
+      const dm = healthyDaemon();
+      dm.pushAuthCredentialsDetailed.mockResolvedValue({ delivered: true, storeError: 'STORE_DELETE_FAILED: access denied' });
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+    });
+
+    it('turning it OFF when nothing was stored (delivered, no error) does not run the CLI', async () => {
+      setMode('byo', false);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
     });
 
     it('turning it OFF never puts a credential value in anything it hands the CLI helper', async () => {
@@ -910,6 +931,102 @@ describe('DashboardProvider webview trust boundary', () => {
       await provider.applyConfigurationSideEffect('mcp.persistCredentials');
       const handed = JSON.stringify(credentialsClear.clearStoredCredentialsOrWarn.mock.calls);
       for (const secret of ['COOKIE-VALUE', 'PW', 'TOTP', 'a@b.test']) expect(handed).not.toContain(secret);
+    });
+  });
+
+  describe('userInitiated: which pushes may lift the server\'s login-attempt limit', () => {
+    const daemon = () => ({
+      getDaemonStatus: vi.fn(async () => ({ running: true, healthy: true, port: 8723, bearerToken: 'host-only' })),
+      pushAuthCredentialsDetailed: vi.fn(async (_payload: Record<string, unknown>, _opts?: { userInitiated?: boolean }): Promise<{ delivered: boolean; storeError?: string }> => ({ delivered: true })),
+    });
+    const wireUp = (dm: ReturnType<typeof daemon>, authMode: 'byo' | 'direct-login', persistCredentials: boolean) => {
+      settingsOverride.mcp = { authMode, persistCredentials };
+      const { provider, inboundMessage } = mountProvider();
+      vi.spyOn(provider, 'pushState').mockResolvedValue(undefined);
+      (provider as any)._daemonManager = dm;
+      (provider as any)._mcpChanged = { fire: vi.fn() };
+      (provider as any).authManager = {
+        getCookie: vi.fn(async () => 'COOKIE-VALUE'),
+        getCredentials: vi.fn(async () => ({ email: 'a@b.test', password: 'PW', otpSecret: 'TOTP' })),
+        saveCookie: vi.fn(async () => undefined),
+        saveCredentials: vi.fn(async () => undefined),
+      };
+      return { provider, inboundMessage };
+    };
+    const optsOf = (dm: ReturnType<typeof daemon>) => dm.pushAuthCredentialsDetailed.mock.calls.map(c => c[1]);
+
+    it.each([true, false])('saving credentials (direct-login, persist setting %s) pushes with userInitiated:true and the persist field unchanged', async (persist) => {
+      const dm = daemon();
+      const { inboundMessage } = wireUp(dm, 'direct-login', persist);
+      inboundMessage({ type: 'action:saveCredentials', id: 'savecred1', email: 'a@b.test', password: 'PW', otpSecret: 'TOTP' });
+      await waitForResult('savecred1');
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      const [payload, opts] = dm.pushAuthCredentialsDetailed.mock.calls[0];
+      expect(opts).toEqual({ userInitiated: true });
+      expect('persist' in payload).toBe(persist);
+      expect(payload.persist).toBe(persist ? true : undefined);
+      expect(payload).not.toHaveProperty('userInitiated');
+    });
+
+    it.each([true, false])('saving the cookie (byo, persist setting %s) pushes with userInitiated:true and the persist field unchanged', async (persist) => {
+      const dm = daemon();
+      const { inboundMessage } = wireUp(dm, 'byo', persist);
+      inboundMessage({ type: 'auth:saveCookie', id: 'cookie1', cookie: 'COOKIE-VALUE' });
+      await waitForResult('cookie1');
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      const [payload, opts] = dm.pushAuthCredentialsDetailed.mock.calls[0];
+      expect(opts).toEqual({ userInitiated: true });
+      expect('persist' in payload).toBe(persist);
+    });
+
+    it.each([true, false])('activation (setDaemonManager) pushes without userInitiated (persist setting %s)', async (persist) => {
+      const dm = daemon();
+      const { provider } = wireUp(dm, 'byo', persist);
+      provider.setDaemonManager(dm as any);
+      await vi.waitFor(() => expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalled());
+      expect(optsOf(dm)).toEqual([{ userInitiated: false }]);
+    });
+
+    it('the dashboard opening ("ready") re-pushes without userInitiated', async () => {
+      const dm = daemon();
+      const { inboundMessage } = wireUp(dm, 'byo', true);
+      inboundMessage({ type: 'ready' });
+      await vi.waitFor(() => expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalled());
+      expect(optsOf(dm)).toEqual([{ userInitiated: false }]);
+    });
+
+    it.each([true, false])('switching "Keep credentials" ON or OFF (now %s) never sets userInitiated', async (persist) => {
+      const dm = daemon();
+      const { provider } = wireUp(dm, 'direct-login', persist);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentialsDetailed).toHaveBeenCalledTimes(1);
+      expect(optsOf(dm)).toEqual([{ userInitiated: false }]);
+    });
+
+    it('the push the lockfile watcher, visibility change and daemon start make (the default call) never sets it', async () => {
+      const dm = daemon();
+      const { provider } = wireUp(dm, 'byo', false);
+      await (provider as any)._pushDaemonCredsIfNeeded();
+      expect(optsOf(dm)).toEqual([{ userInitiated: false }]);
+    });
+
+    it('a transport-setting restart re-pushes without userInitiated', async () => {
+      const dm = { ...daemon(), restartDaemon: vi.fn(async () => undefined) };
+      const { provider } = wireUp(dm as any, 'byo', true);
+      await provider.applyConfigurationSideEffect('mcp.authMode');
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+      expect(optsOf(dm as any)).toEqual([{ userInitiated: false }]);
+    });
+
+    it('source guard: exactly the two save handlers ask for userInitiated', () => {
+      const src = readFileSync(new URL('../webview/DashboardProvider.ts', import.meta.url), 'utf8');
+      const requesting = src.match(/_pushDaemonCredsIfNeeded\(\{ userInitiated: true \}\)/g) ?? [];
+      expect(requesting).toHaveLength(2);
+      const saveCreds = src.split("msg.type === 'action:saveCredentials'")[1]!.split("msg.type === 'auth:saveCookie'")[0]!;
+      const saveCookie = src.split("msg.type === 'auth:saveCookie'")[1]!.split("msg.type === 'auth:clearCookie'")[0]!;
+      expect(saveCreds).toContain('_pushDaemonCredsIfNeeded({ userInitiated: true })');
+      expect(saveCookie).toContain('_pushDaemonCredsIfNeeded({ userInitiated: true })');
+      expect((src.match(/userInitiated: true/g) ?? []).length).toBe(2);
     });
   });
 

@@ -2148,6 +2148,68 @@ describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS s
     expect(showWarningMessage).not.toHaveBeenCalled();
   });
 
+  describe('userInitiated: only a person saving credentials may lift the server\'s login-attempt limit', () => {
+    beforeEach(() => daemonReplies({ ok: true }));
+
+    it('is sent as true when the option says a person did it', async () => {
+      await dm.pushAuthCredentials(cookie, { userInitiated: true });
+      expect(bodies()).toEqual([{ authMode: 'byo', cookie: 'COOKIE-VALUE', userInitiated: true }]);
+    });
+
+    it('is never sent by default, with an empty option object, or with false (a new caller cannot enable it by accident)', async () => {
+      await dm.pushAuthCredentials(cookie);
+      await dm.pushAuthCredentials(cookie, {});
+      await dm.pushAuthCredentials(cookie, { userInitiated: false });
+      expect(bodies()).toHaveLength(3);
+      for (const body of bodies()) expect('userInitiated' in body).toBe(false);
+    });
+
+    it.each([
+      [true, { persist: true }],
+      [true, { persist: false }],
+      [true, {}],
+      [false, { persist: true }],
+      [false, { persist: false }],
+      [false, {}],
+    ] as const)('userInitiated=%s combines with %j without changing it', async (userInitiated, persistPart) => {
+      await dm.pushAuthCredentials({ ...cookie, ...persistPart }, { userInitiated });
+      const body = bodies()[0];
+      expect(body.userInitiated).toBe(userInitiated ? true : undefined);
+      expect(body.persist).toBe('persist' in persistPart ? persistPart.persist : undefined);
+      expect('persist' in body).toBe('persist' in persistPart);
+    });
+  });
+
+  describe('pushAuthCredentialsDetailed: whether the stored copy really went away', () => {
+    it('persist:false with a persistError says the stored copy may still be there (the push itself still counts as delivered)', async () => {
+      daemonReplies({ ok: true, persisted: false, persistError: 'STORE_DELETE_FAILED: access denied' });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false }))
+        .toEqual({ delivered: true, storeError: 'STORE_DELETE_FAILED: access denied' });
+      expect(showWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it('storeCleared:false just means nothing was stored: no error', async () => {
+      daemonReplies({ ok: true, persisted: false, storeCleared: false });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: true });
+    });
+
+    it('an older daemon (plain {ok:true}) after persist:false reports no error', async () => {
+      daemonReplies({ ok: true });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: true });
+    });
+
+    it('persist:true with a persistError keeps its one-time warning and is not reported as a cleanup failure', async () => {
+      daemonReplies({ ok: true, persisted: false, persistError: 'X: y' });
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: true })).toEqual({ delivered: true });
+      expect(showWarningMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('a rejected push is not delivered', async () => {
+      calls = stubDaemonFetch(() => ({ status: 401, body: '{"error":"Unauthorized"}' }));
+      expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: false })).toEqual({ delivered: false });
+    });
+  });
+
   it('a rejected push is still false, with no store warning', async () => {
     calls = stubDaemonFetch(() => ({ status: 401, body: '{"error":"Unauthorized"}' }));
     expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(false);

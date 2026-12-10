@@ -492,22 +492,32 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
    * channel. Fully best-effort: every await is guarded and nothing throws to the
    * webview. No secret value is ever logged.
    */
-  private async _pushDaemonCredsIfNeeded(): Promise<boolean> {
-    return (await this._pushDaemonCreds()) !== 'failed';
+  private async _pushDaemonCredsIfNeeded(opts?: { userInitiated?: boolean }): Promise<boolean> {
+    return (await this._pushDaemonCreds(undefined, opts)) !== 'failed';
   }
 
   /**
    * The push behind `_pushDaemonCredsIfNeeded`, saying what happened:
    *   'pushed'  — a healthy daemon took the credentials,
    *   'skipped' — nothing was sent (no healthy daemon, no byo/direct-login, no stored credentials),
-   *   'failed'  — a push was attempted and not confirmed.
+   *   'failed'  — a push was attempted and not confirmed,
+   *   'store-uncleared' — a `persist:false` push was delivered but the daemon could not delete its
+   *               stored copy (the caller falls back to the bundled `credentials clear`).
    *
    * `persist` is the "Keep credentials for the daemon" instruction sent with the credentials: left
    * undefined it follows the setting (ON → `persist: true` on every push, so the stored copy follows a
    * changed password; OFF → no `persist` key at all, so a copy the user saved with the server's own CLI
    * is never deleted by the extension). Only turning the setting off passes `false` explicitly.
+   *
+   * `opts.userInitiated` is true ONLY for a push that is the direct result of a person saving
+   * credentials (the two save handlers). Every automatic push (activation, lockfile watch, visibility,
+   * daemon start, transport/persist setting changes) leaves it off: the daemon re-arms its
+   * login-attempt limit on a user-initiated save, and each daemon restart must not reset it.
    */
-  private async _pushDaemonCreds(persist?: boolean): Promise<'pushed' | 'skipped' | 'failed'> {
+  private async _pushDaemonCreds(
+    persist?: boolean,
+    opts?: { userInitiated?: boolean },
+  ): Promise<'pushed' | 'skipped' | 'failed' | 'store-uncleared'> {
     try {
       const settings = getSettings();
       const authMode = settings.mcp.authMode;
@@ -528,27 +538,29 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       const wantPersist = persist ?? (settings.mcp.persistCredentials ? true : undefined);
       const persistField = wantPersist === undefined ? {} : { persist: wantPersist };
 
-      let delivered: boolean;
+      const pushOpts = { userInitiated: opts?.userInitiated === true };
+      let result: { delivered: boolean; storeError?: string };
       if (authMode === 'byo') {
         const cookie = await am.getCookie();
         if (!cookie) return 'skipped';
         // CSRF is auto-scraped server-side from the cookie's session — not stored/sent here.
         // false ONLY when a real push failed.
-        delivered = await dm.pushAuthCredentials({ authMode, cookie, ...persistField });
+        result = await dm.pushAuthCredentialsDetailed({ authMode, cookie, ...persistField }, pushOpts);
       } else {
         // { ensureDaemon: false }: we already confirmed the daemon is healthy above; never let the
         // credential read spawn one (that is the runaway-loop trigger).
         const creds = await am.getCredentials({ ensureDaemon: false });
         if (!creds) return 'skipped';
-        delivered = await dm.pushAuthCredentials({
+        result = await dm.pushAuthCredentialsDetailed({
           authMode,
           email: creds.email,
           password: creds.password,
           ...(creds.otpSecret ? { totpSecret: creds.otpSecret } : {}),
           ...persistField,
-        });
+        }, pushOpts);
       }
-      return delivered ? 'pushed' : 'failed';
+      if (!result.delivered) return 'failed';
+      return result.storeError !== undefined ? 'store-uncleared' : 'pushed';
     } catch (err) {
       // An unexpected throw means delivery could NOT be confirmed — report it as a failure so the
       // explicit-action callers (saveCookie/saveCredentials/authMode change) can warn the user. The
@@ -776,8 +788,9 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       try {
         await this.authManager?.saveCredentials(msg.email, msg.password, msg.otpSecret || undefined);
         // If in a daemon + byo/direct-login setup, deliver the fresh creds to the
-        // running daemon over its endpoint (never env/disk). Best-effort.
-        const pushed = await this._pushDaemonCredsIfNeeded();
+        // running daemon over its endpoint (never env/disk). Best-effort. A person just saved
+        // these, so this push (and only this kind of push) may lift the daemon's login-attempt limit.
+        const pushed = await this._pushDaemonCredsIfNeeded({ userInitiated: true });
         await this.pushState();
         if (!pushed) {
           vscode.window.showWarningMessage('Credentials saved to the keychain, but the running daemon could not be updated — restart the daemon to apply them.');
@@ -797,7 +810,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       try {
         // CSRF is auto-scraped server-side from the cookie's authed session, so it's not collected here.
         await this.authManager.saveCookie(msg.cookie);
-        const pushed = await this._pushDaemonCredsIfNeeded();
+        const pushed = await this._pushDaemonCredsIfNeeded({ userInitiated: true });
         await this.pushState();
         if (!pushed) {
           // Cookie is safely in the keychain, but the running daemon didn't take it.

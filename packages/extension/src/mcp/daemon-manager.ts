@@ -121,6 +121,32 @@ export function isDaemonOlder(daemonVersion: unknown, bundledVersion: unknown): 
   return false;
 }
 
+/** What `POST /daemon/auth-credentials` accepts (secrets included: never log one of these). */
+export interface AuthCredentialsPayload {
+  authMode: 'byo' | 'direct-login';
+  cookie?: string;
+  csrf?: string;
+  email?: string;
+  password?: string;
+  totpSecret?: string;
+  /**
+   * Whether the daemon should keep (true) or delete (false) its copy in the OS secret store.
+   * Leave it out and the store is not touched. The caller sets it only for a user who opted in,
+   * or who just opted out, of "Keep credentials for the daemon".
+   */
+  persist?: boolean;
+}
+
+export interface PushAuthCredentialsOptions {
+  /**
+   * True ONLY when this push is the direct result of a person's action (saving credentials in the
+   * dashboard). The daemon stops logging in to Airtable after repeated rejections and re-arms only on
+   * a user-initiated save; every automatic push (daemon start, lockfile watch, activation, settings
+   * change) must leave this off, or each daemon restart would reset that protection. Default false.
+   */
+  userInitiated?: boolean;
+}
+
 export class DaemonManager implements vscode.Disposable {
   private readonly _onDidChange = new vscode.EventEmitter<DaemonStatus>();
   public readonly onDidChange = this._onDidChange.event;
@@ -1397,61 +1423,63 @@ export class DaemonManager implements vscode.Disposable {
    * failure (daemon not running, unreachable, non-2xx). The payload and its
    * fields are NEVER logged.
    */
-  async pushAuthCredentials(payload: {
-    authMode: 'byo' | 'direct-login';
-    cookie?: string;
-    csrf?: string;
-    email?: string;
-    password?: string;
-    totpSecret?: string;
-    /**
-     * Whether the daemon should keep (true) or delete (false) its copy in the OS secret store.
-     * Leave it out and the store is not touched. The caller sets it only for a user who opted in,
-     * or who just opted out, of "Keep credentials for the daemon".
-     */
-    persist?: boolean;
-  }): Promise<boolean> {
-    if (this._disposed) return false;
+  async pushAuthCredentials(payload: AuthCredentialsPayload, opts?: PushAuthCredentialsOptions): Promise<boolean> {
+    return (await this.pushAuthCredentialsDetailed(payload, opts)).delivered;
+  }
+
+  /**
+   * `pushAuthCredentials`, also saying whether the daemon failed to delete its stored copy. A
+   * `persist:false` push answered with a `persistError` was delivered (the daemon holds the credentials
+   * it needs) but the copy in the OS secret store may still exist: `storeError` carries the daemon's
+   * "<code>: <reason>" so the caller can fall back to the bundled `credentials clear`.
+   * (`storeCleared:false` only means nothing was stored; it is not an error.)
+   */
+  async pushAuthCredentialsDetailed(
+    payload: AuthCredentialsPayload,
+    opts?: PushAuthCredentialsOptions,
+  ): Promise<{ delivered: boolean; storeError?: string }> {
+    if (this._disposed) return { delivered: false };
     try {
       const status = await this.getDaemonStatus();
-      if (!status.running || status.port == null || !status.bearerToken) return false;
+      if (!status.running || status.port == null || !status.bearerToken) return { delivered: false };
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5_000);
       try {
+        // `userInitiated` goes on the wire only when it is exactly true; absent means "the editor
+        // re-sending what it had", which must not lift the server's login-attempt limit.
+        const body = opts?.userInitiated === true ? { ...payload, userInitiated: true } : payload;
         const resp = await fetch(`http://127.0.0.1:${status.port}/daemon/auth-credentials`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${status.bearerToken}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(body),
           signal: controller.signal,
         });
         if (!resp.ok) {
           console.warn(`[DaemonManager] pushAuthCredentials: daemon returned HTTP ${resp.status}`);
-          return false;
+          return { delivered: false };
         }
-        const body = await resp.json().catch(() => null) as
+        const reply = await resp.json().catch(() => null) as
           { ok?: boolean; persisted?: boolean; persistError?: string } | null;
-        // The push itself worked; the daemon says separately whether it could save its stored copy. An
-        // older daemon sends no `persisted` field: nothing to report, the next restart picks it up.
-        if (
-          body?.ok === true
-          && payload.persist === true
-          && body.persisted === false
-          && typeof body.persistError === 'string'
-        ) {
-          this._warnPersistFailedOnce(body.persistError);
+        if (reply?.ok !== true) return { delivered: false };
+        // The push itself worked; the daemon says separately whether it could save (persist:true) or
+        // delete (persist:false) its stored copy. An older daemon sends no `persisted` field: nothing
+        // to report, the next restart picks it up.
+        if (reply.persisted === false && typeof reply.persistError === 'string') {
+          if (payload.persist === true) this._warnPersistFailedOnce(reply.persistError);
+          if (payload.persist === false) return { delivered: true, storeError: reply.persistError };
         }
-        return body?.ok === true;
+        return { delivered: true };
       } finally {
         clearTimeout(timeout);
       }
     } catch (err) {
       // Concise, secret-free warning only — NEVER log the payload.
       console.warn(`[DaemonManager] pushAuthCredentials failed: ${err instanceof Error ? err.message : 'unknown error'}`);
-      return false;
+      return { delivered: false };
     }
   }
 
