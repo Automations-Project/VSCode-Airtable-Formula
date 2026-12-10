@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, renameSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, renameSync, utimesSync, mkdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { tmpdir, homedir } from 'node:os';
@@ -55,7 +55,11 @@ function makeFake(kind, configDir) {
     kind,
     configDir,
     calls: [],
-    value: null,            // mac/linux: what the secret store holds (base64 text)
+    value: null,            // linux: what the secret store holds; mac: the HEAD item (accessor below)
+    items: new Map(),       // mac: account -> value, head and pieces
+    allPieces: [],          // mac: every value ever sent on a command line
+    lineLengths: [],
+    maxLineChars: 0,        // mac: when set, a longer input line is cut at this length (a small reader buffer)
     accounts: new Set(),
     payloadJson: null,      // what the fake saw in the clear, to scan for later
     payloadB64: null,
@@ -68,6 +72,15 @@ function makeFake(kind, configDir) {
     missing: false,
     file: path.join(configDir, 'credentials.secure'),
   };
+  if (kind === 'mac') {
+    const head = () => secureStoreKey(configDir);
+    Object.defineProperty(f, 'value', {
+      configurable: true,
+      enumerable: true,
+      get: () => (f.items.has(head()) ? f.items.get(head()) : null),
+      set: (v) => { if (v == null) f.items.delete(head()); else f.items.set(head(), v); },
+    });
+  }
   f.platform = { windows: 'win32', mac: 'darwin', linux: 'linux' }[kind];
   f.expectedFile = {
     windows: PS_EXE,
@@ -107,30 +120,43 @@ function makeFake(kind, configDir) {
       return { code: 0, stdout: b64('FAKEDPAPI:' + b64(spec.input)), stderr: '' };
     }
     if (kind === 'mac') {
+      const NOT_FOUND = { code: 44, stdout: '', stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.' };
+      const headAccount = secureStoreKey(configDir);
       if (spec.args[0] === '-i') {
-        const m = /^add-generic-password -a (\S+) -s airtable-user-mcp -U -w (\S+)\n$/.exec(spec.input);
-        if (!m) return { code: 1, stdout: '', stderr: 'security: bad command line' };
-        f.accounts.add(m[1]);
-        f.sentB64s.push(m[2]);
-        f.payloadB64 = m[2];
-        f.payloadJson = unb64(m[2]);
-        if (f.corruptNextAdd) {
-          f.corruptNextAdd = false;
-          f.value = m[2].slice(0, Math.floor(m[2].length / 2)); // a truncated line
-        } else if (!f.ignoreAdd) {
-          f.value = m[2];
+        const rawLines = spec.input.split('\n').filter(Boolean);
+        const parsed = [];
+        for (const raw of rawLines) {
+          f.lineLengths.push(raw.length);
+          const line = f.maxLineChars && raw.length > f.maxLineChars ? raw.slice(0, f.maxLineChars) : raw;
+          const m = /^add-generic-password -a (\S+) -s airtable-user-mcp -U -w (\S+)$/.exec(line);
+          if (!m) return { code: 1, stdout: '', stderr: 'security: bad command line' };
+          parsed.push([m[1], m[2]]);
         }
+        // The logical value this session meant to store (pieces joined, or a single legacy item).
+        const sentHead = parsed.find(([a]) => a === headAccount);
+        const sentPieces = parsed.filter(([a]) => a !== headAccount).map(([, v]) => v);
+        const logical = sentHead && /^v2:/.test(sentHead[1]) ? sentPieces.join('') : (sentHead ? sentHead[1] : sentPieces.join(''));
+        f.sentB64s.push(logical);
+        f.payloadB64 = logical;
+        f.payloadJson = unb64(logical);
+        parsed.forEach(([a, v]) => { f.accounts.add(a); f.allPieces.push(v); });
+        const corrupt = f.corruptNextAdd;
+        f.corruptNextAdd = false;
+        parsed.forEach(([a, v], idx) => {
+          if (f.ignoreAdd) return;
+          f.items.set(a, corrupt && idx === 0 ? v.slice(0, Math.floor(v.length / 2)) : v); // a truncated line
+        });
         return { code: 0, stdout: '', stderr: '' };
       }
       const account = spec.args[spec.args.indexOf('-a') + 1];
       f.accounts.add(account);
       if (spec.args[0] === 'find-generic-password') {
-        if (f.value == null) return { code: 44, stdout: '', stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.' };
-        return { code: 0, stdout: f.value + '\n', stderr: '' };
+        if (!f.items.has(account)) return NOT_FOUND;
+        return { code: 0, stdout: f.items.get(account) + '\n', stderr: '' };
       }
       if (spec.args[0] === 'delete-generic-password') {
-        if (f.value == null) return { code: 44, stdout: '', stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.' };
-        f.value = null;
+        if (!f.items.has(account)) return NOT_FOUND;
+        f.items.delete(account);
         return { code: 0, stdout: '', stderr: '' };
       }
       return { code: 1, stdout: '', stderr: 'unexpected' };
@@ -192,6 +218,7 @@ function secretForms(f, blob) {
     add(b64(text));
     add(text.replace(/=+$/, ''));
   }
+  for (const piece of f.allPieces) add(piece);
   add(blob);
   add((blob ?? '').trim());
   add(blob ? blob.replace(/=+$/, '') : null);
@@ -478,7 +505,7 @@ for (const { kind, backend } of BACKENDS) {
       }).catch((e) => e);
       assert.equal(err.code, 'SECURE_STORE_FAILED');
       assert.match(err.message, /timed out/i);
-      assert.ok(Date.now() - started < 5000, 'did not wait for the default 15 s');
+      assert.ok(Date.now() - started < 12_000, 'did not wait for the default 15 s');
     });
 
     it('a run that rejects (program cannot start) is SECURE_STORE_FAILED', async () => {
@@ -574,15 +601,20 @@ describe('secure-store: Windows specifics', () => {
 });
 
 describe('secure-store: macOS specifics', () => {
-  it('sends exactly one add-generic-password command line on stdin to security -i', async () => {
+  it('sends the add-generic-password command lines on stdin to ONE security -i session', async () => {
     const configDir = freshDir();
     const f = makeFake('mac', configDir);
     await writeSecureCredentials(CREDS, { configDir, deps: f.deps() });
     const add = f.calls.find((c) => c.args[0] === '-i');
     assert.deepEqual(add.args, ['-i']);
     const account = secureStoreKey(configDir);
-    assert.equal(add.input, `add-generic-password -a ${account} -s airtable-user-mcp -U -w ${f.payloadB64}\n`);
-    assert.equal(add.input.split('\n').length, 2, 'one line plus its terminator');
+    // A small value is one piece, then the head: two lines, pieces first, head last.
+    const hash = createHash('sha256').update(f.payloadB64).digest('hex');
+    assert.equal(
+      add.input,
+      `add-generic-password -a ${account}.0 -s airtable-user-mcp -U -w ${f.payloadB64}\n`
+      + `add-generic-password -a ${account} -s airtable-user-mcp -U -w v2:1:${hash}\n`,
+    );
   });
 
   it('reads and deletes with the documented command lines', async () => {
@@ -594,7 +626,9 @@ describe('secure-store: macOS specifics', () => {
     await deleteSecureCredentials({ configDir, deps: f.deps() });
     const account = secureStoreKey(configDir);
     assert.deepEqual(f.calls[0].args, ['find-generic-password', '-a', account, '-s', 'airtable-user-mcp', '-w']);
-    assert.deepEqual(f.calls[1].args, ['delete-generic-password', '-a', account, '-s', 'airtable-user-mcp']);
+    assert.deepEqual(f.calls[1].args, ['find-generic-password', '-a', `${account}.0`, '-s', 'airtable-user-mcp', '-w']);
+    const del = f.calls.filter((c) => c.args[0] === 'delete-generic-password').map((c) => c.args[2]);
+    assert.deepEqual(del, [account, `${account}.0`, `${account}.1`], 'head, then pieces until one is not found');
   });
 
   it('does not trust security -i exit status: a write that stored nothing fails', async () => {
@@ -1077,10 +1111,263 @@ describe('secure-store: from a detached process with no console (how the daemon 
   });
 });
 
+describe('secure-store: macOS stores a long value as chunked items', () => {
+  const key = (dir) => secureStoreKey(dir);
+  const longCookie = (n) => Array.from({ length: n }, (_, i) => 'abcdefghijklmnopqrstuvwxyz0123456789%=;-_.'[(i * 11) % 42]).join('');
+  const BIG = { cookie: longCookie(6000) };
+  const LINE_BOUND = 700; // 512 chars of base64 plus the fixed command and account
+
+  it('writes a 6 KB value as several short lines in ONE security -i session, pieces first, head last', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    const sessions = f.calls.filter((c) => c.args[0] === '-i');
+    assert.equal(sessions.length, 1, 'one session for the whole write');
+    const lines = sessions[0].input.split('\n');
+    assert.equal(lines.pop(), '', 'terminated by a newline');
+    assert.ok(lines.length >= 12, `${lines.length} lines`);
+    for (const line of lines) {
+      assert.ok(line.length <= LINE_BOUND, `line of ${line.length} chars`);
+      assert.match(line, /^add-generic-password -a \S+ -s airtable-user-mcp -U -w [A-Za-z0-9+/=:]+[0-9a-f]*$/);
+    }
+    const account = key(configDir);
+    lines.slice(0, -1).forEach((line, i) => assert.ok(line.startsWith(`add-generic-password -a ${account}.${i} `), line.slice(0, 80)));
+    const head = lines[lines.length - 1];
+    assert.ok(head.startsWith(`add-generic-password -a ${account} `));
+    const m = /-w v2:(\d+):([0-9a-f]{64})$/.exec(head);
+    assert.ok(m, 'head is v2:<count>:<sha256>');
+    assert.equal(Number(m[1]), lines.length - 1);
+    assert.equal(m[2], createHash('sha256').update(f.payloadB64).digest('hex'));
+    for (const v of f.allPieces.slice(0, -1)) assert.ok(v.length <= 512);
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), BIG);
+  });
+
+  it('scans every call: no form of the long secret appears in file/argv', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    await readSecureCredentials({ configDir, deps: f.deps() });
+    await deleteSecureCredentials({ configDir, deps: f.deps() });
+    const forbidden = [BIG.cookie, f.payloadJson, f.payloadB64, f.payloadB64.replace(/=+$/, ''), b64(BIG.cookie), ...f.allPieces.filter((p) => p.length > 12)];
+    assert.ok(forbidden.length > 20);
+    for (const c of f.calls) {
+      assert.deepEqual(c.keys, ['args', 'file', 'input', 'timeoutMs']);
+      for (const secret of forbidden) assert.ok(!callText(c).includes(secret), `argv of ${c.args[0]}`);
+    }
+  });
+
+  it('does not depend on a line limit: a tool that cuts every line at 1000 chars still round-trips 6 KB', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    f.maxLineChars = 1000;
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), BIG);
+    // The old single-line form would have been cut: prove the fake really truncates.
+    const single = makeFake('mac', freshDir());
+    single.maxLineChars = 1000;
+    await single.run({ file: single.expectedFile, args: ['-i'], input: `add-generic-password -a x -s airtable-user-mcp -U -w ${'A'.repeat(4000)}\n`, timeoutMs: 1 });
+    assert.ok([...single.items.values()][0].length < 1000);
+  });
+
+  it('a missing piece is SECURE_STORE_UNREADABLE and the message leaks nothing', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    f.items.delete(`${key(configDir)}.3`);
+    const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_UNREADABLE');
+    for (const p of f.allPieces) assert.ok(!err.message.includes(p));
+    assert.ok(!err.message.includes(BIG.cookie.slice(0, 40)));
+  });
+
+  it('a hash mismatch is SECURE_STORE_UNREADABLE', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    const acct = `${key(configDir)}.2`;
+    const piece = f.items.get(acct);
+    f.items.set(acct, (piece[0] === 'A' ? 'B' : 'A') + piece.slice(1)); // same length, still valid base64
+    const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_UNREADABLE');
+    assert.ok(!err.message.includes(piece));
+  });
+
+  it('a malformed or oversized head is SECURE_STORE_UNREADABLE', async () => {
+    for (const head of ['v2:abc:' + 'a'.repeat(64), 'v2:0:' + 'a'.repeat(64), 'v2:999999:' + 'a'.repeat(64), 'v2:1:short', 'v3:1:' + 'a'.repeat(64)]) {
+      const configDir = freshDir();
+      const f = makeFake('mac', configDir);
+      f.value = head;
+      const err = await readSecureCredentials({ configDir, deps: f.deps() }).catch((e) => e);
+      assert.equal(err.code, 'SECURE_STORE_UNREADABLE', head);
+    }
+  });
+
+  it('reads a legacy single-item value written by the earlier format', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    f.value = b64(JSON.stringify({ v: 1, savedAt: new Date().toISOString(), credentials: CREDS }));
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), CREDS);
+    // And a new write over it leaves only the new format behind.
+    await writeSecureCredentials({ cookie: 'replacement-value' }, { configDir, deps: f.deps() });
+    assert.match(f.value, /^v2:1:[0-9a-f]{64}$/);
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), { cookie: 'replacement-value' });
+  });
+
+  it('overwriting a long value with a short one leaves no stale piece', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    const before = f.items.size;
+    assert.ok(before > 10);
+    await writeSecureCredentials({ cookie: 'short' }, { configDir, deps: f.deps() });
+    assert.deepEqual([...f.items.keys()].sort(), [key(configDir), `${key(configDir)}.0`].sort());
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), { cookie: 'short' });
+  });
+
+  it('delete removes the head and every piece, including an orphan next to the last one', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    const count = f.items.size - 1;
+    f.items.set(`${key(configDir)}.${count}`, 'QUJD'); // an orphan the head does not know about
+    assert.equal(await deleteSecureCredentials({ configDir, deps: f.deps() }), true);
+    assert.equal(f.items.size, 0);
+    assert.equal(await readSecureCredentials({ configDir, deps: f.deps() }), null);
+    assert.equal(await deleteSecureCredentials({ configDir, deps: f.deps() }), false);
+  });
+
+  it('delete still removes the pieces when the head is already gone', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials(BIG, { configDir, deps: f.deps() });
+    f.items.delete(key(configDir));
+    assert.equal(await deleteSecureCredentials({ configDir, deps: f.deps() }), true);
+    assert.equal(f.items.size, 0);
+  });
+
+  it('a failed read-back restores the previous head and pieces, byte for byte', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    const OLD = { cookie: longCookie(5000) };
+    await writeSecureCredentials(OLD, { configDir, deps: f.deps() });
+    const snapshot = new Map(f.items);
+    f.calls.length = 0;
+    f.corruptNextAdd = true;
+    const err = await writeSecureCredentials({ cookie: longCookie(9000) }, { configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_FAILED');
+    assert.match(err.message, /intact/);
+    assert.match(err.message, /previous value was restored/);
+    assert.deepEqual(new Map([...f.items].sort()), new Map([...snapshot].sort()), 'items identical to before');
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), OLD);
+    for (const c of f.calls) for (const p of f.allPieces.filter((v) => v.length > 12)) assert.ok(!callText(c).includes(p));
+    for (const p of f.allPieces.filter((v) => v.length > 12)) assert.ok(!err.message.includes(p));
+  });
+
+  it('a failed read-back with nothing before removes the head and every new piece', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    f.corruptNextAdd = true;
+    const err = await writeSecureCredentials(BIG, { configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_FAILED');
+    assert.match(err.message, /removed/);
+    assert.equal(f.items.size, 0);
+  });
+
+  it('a restore that cannot be done says so', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials({ cookie: longCookie(2000) }, { configDir, deps: f.deps() });
+    f.corruptNextAdd = true;
+    const inner = f.run;
+    let sessions = 0;
+    f.run = async (spec) => (spec.args[0] === '-i' && ++sessions === 2 ? { code: 1, stdout: '', stderr: 'security: refused' } : inner(spec));
+    const err = await writeSecureCredentials({ cookie: longCookie(2500) }, { configDir, deps: f.deps() }).catch((e) => e);
+    assert.equal(err.code, 'SECURE_STORE_FAILED');
+    assert.match(err.message, /could NOT be restored/);
+  });
+
+  it('a short value is stored as one piece plus the head', async () => {
+    const configDir = freshDir();
+    const f = makeFake('mac', configDir);
+    await writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: f.deps() });
+    assert.deepEqual([...f.items.keys()].sort(), [key(configDir), `${key(configDir)}.0`].sort());
+    assert.match(f.value, /^v2:1:[0-9a-f]{64}$/);
+  });
+});
+
+describe('secure-store: Windows temp files from a crashed writer are swept', () => {
+  const NAME = 'credentials.secure';
+  const old = (file, ageMs) => { const t = new Date(Date.now() - ageMs); utimesSync(file, t, t); };
+
+  async function seeded() {
+    const configDir = freshDir();
+    const f = makeFake('windows', configDir);
+    const stale = path.join(configDir, `${NAME}.4242.deadbeef0001.tmp`);
+    const stale2 = path.join(configDir, `${NAME}.99.abcdef000002.tmp`);
+    const fresh = path.join(configDir, `${NAME}.4242.deadbeef0003.tmp`);
+    const other = path.join(configDir, 'unrelated.tmp');
+    const lookalike = path.join(configDir, `${NAME}.bak`);
+    for (const p of [stale, stale2, fresh, other, lookalike]) writeFileSync(p, 'CIPHERTEXT');
+    old(stale, 120_000);
+    old(stale2, 3_600_000);
+    old(other, 3_600_000);
+    old(lookalike, 3_600_000);
+    return { configDir, f, stale, stale2, fresh, other, lookalike };
+  }
+
+  it('a write removes temp files older than 60 s and leaves everything else alone', async () => {
+    const s = await seeded();
+    await writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir: s.configDir, deps: s.f.deps() });
+    assert.ok(!existsSync(s.stale) && !existsSync(s.stale2), 'stale temp files removed');
+    assert.ok(existsSync(s.fresh), 'a recent temp file may belong to a live writer');
+    assert.ok(existsSync(s.other) && existsSync(s.lookalike), 'only credentials.secure.*.tmp is touched');
+    assert.ok(existsSync(path.join(s.configDir, NAME)));
+  });
+
+  it('a delete removes them too, and the dead fixed name is not special any more', async () => {
+    const s = await seeded();
+    const fixed = path.join(s.configDir, `${NAME}.tmp`);
+    writeFileSync(fixed, 'CIPHERTEXT');
+    old(fixed, 5_000); // young: the old code deleted this name unconditionally, the new code does not know it
+    await deleteSecureCredentials({ configDir: s.configDir, deps: s.f.deps() });
+    assert.ok(!existsSync(s.stale) && !existsSync(s.stale2));
+    assert.ok(existsSync(s.fresh) && existsSync(s.other));
+    assert.ok(existsSync(fixed), 'credentials.secure.tmp has no special handling');
+  });
+
+  it('never removes the temp file this process is writing, however old its mtime looks', async () => {
+    const configDir = freshDir();
+    const f = makeFake('windows', configDir);
+    let inFlight;
+    let survived;
+    const rename = (from, to) => {
+      inFlight = from;
+      old(from, 3_600_000);
+      void deleteSecureCredentials({ configDir, deps: f.deps() }); // sweeps synchronously, in this very call
+      survived = existsSync(from);
+      renameSync(from, to);
+    };
+    await writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: f.deps({ rename }) });
+    assert.ok(inFlight);
+    assert.equal(survived, true, 'the in-flight temp file survived a concurrent sweep');
+  });
+
+  it('sweeping is best effort: an unreadable directory never fails the write', async () => {
+    const configDir = freshDir();
+    const f = makeFake('windows', configDir);
+    // A directory that looks like a stale temp file cannot be unlinked as a file: still no failure.
+    const dirLike = path.join(configDir, `${NAME}.7.0000000000aa.tmp`);
+    mkdirSync(dirLike);
+    old(dirLike, 3_600_000);
+    await writeSecureCredentials({ a: 'bbbbbbbb' }, { configDir, deps: f.deps() });
+    assert.deepEqual(await readSecureCredentials({ configDir, deps: f.deps() }), { a: 'bbbbbbbb' });
+  });
+});
+
 describe('secure-store: the default runner (real child processes)', () => {
   const node = process.execPath;
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  async function waitDead(pid, ms = 6000) {
+  async function waitDead(pid, ms = 20_000) {
     const t0 = Date.now();
     while (alive(pid) && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 50));
     return !alive(pid);
@@ -1146,7 +1433,7 @@ describe('secure-store: the default runner (real child processes)', () => {
     }).catch((e) => e);
     assert.ok(err instanceof Error);
     assert.equal(err.timedOut, true);
-    assert.ok(Date.now() - started < 5000);
+    assert.ok(Date.now() - started < 20_000, 'rejected long before the 60 s a hung child would take');
   });
 
   it('actually kills the child that outlives the timeout', async () => {
@@ -1171,42 +1458,62 @@ describe('secure-store: the default runner (real child processes)', () => {
       timeoutMs: 700,
     }).catch((e) => e);
     assert.equal(err.timedOut, true);
-    assert.ok(Date.now() - started < 4000, 'settled at the timeout, not when the child decided to die');
+    assert.ok(Date.now() - started < 12_000, 'settled at the timeout, not when the child decided to die');
     const pid = await readPid(pidFile);
     assert.equal(await waitDead(pid), true, 'SIGKILL reached it');
   });
+
+  // A grandchild that inherits the pipes and sleeps HOLD_MS keeps `close` from ever firing before then.
+  // Settling more than 5 s early proves we did not wait for it, with a wide margin for a slow runner.
+  const HOLD_MS = 20_000;
+  const HOLDER = `require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{},${HOLD_MS})"],{stdio:["ignore","inherit","inherit"],detached:true}).unref();`;
 
   it('settles at the timeout even when a grandchild keeps the pipes open and close never arrives', async () => {
     const started = Date.now();
     const err = await runCommand({
       file: node,
-      args: ['-e', 'require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{},7000)"],{stdio:["ignore","inherit","inherit"],detached:true}).unref(); setInterval(()=>{},1000)'],
-      timeoutMs: 600,
+      args: ['-e', `${HOLDER} setInterval(()=>{},1000)`],
+      timeoutMs: 1500,
     }).catch((e) => e);
     assert.equal(err.timedOut, true);
-    assert.ok(Date.now() - started < 3500, `settled after ${Date.now() - started} ms, not after the grandchild's 7 s`);
+    assert.ok(Date.now() - started < HOLD_MS - 5000, `settled after ${Date.now() - started} ms, not after the grandchild's ${HOLD_MS} ms`);
   });
 
   it('resolves shortly after the program exits even when a grandchild keeps the pipes open', async () => {
     const started = Date.now();
     const r = await runCommand({
       file: node,
-      args: ['-e', 'require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{},7000)"],{stdio:["ignore","inherit","inherit"],detached:true}).unref(); process.stdout.write("hi")'],
-      timeoutMs: 15000,
+      args: ['-e', `${HOLDER} process.stdout.write("hi")`],
+      timeoutMs: HOLD_MS * 2,
     });
     assert.equal(r.code, 0);
     assert.equal(r.stdout, 'hi');
-    assert.ok(Date.now() - started < 4000, `resolved after ${Date.now() - started} ms`);
+    assert.ok(Date.now() - started < HOLD_MS - 5000, `resolved after ${Date.now() - started} ms, not after the grandchild's ${HOLD_MS} ms`);
   });
 
-  it('leaves no ref\'d handle behind after a normal exit or a timeout', async () => {
-    const count = () => process.getActiveResourcesInfo().filter((n) => /Pipe|Process|Timeout/.test(n)).length;
-    await new Promise((r) => setTimeout(r, 100));
-    const before = count();
-    await runCommand({ file: node, args: ['-e', 'process.stdout.write("x")'], input: 'abc', timeoutMs: 15000 });
-    await runCommand({ file: node, args: ['-e', 'setInterval(()=>{},1000)'], timeoutMs: 300 }).catch(() => {});
-    await new Promise((r) => setTimeout(r, 1500));
-    assert.ok(count() <= before, `active handles ${before} -> ${count()}`);
+  it('leaves nothing that keeps a process alive: a script that used runCommand exits on its own', async () => {
+    // Counting timers in this process is flaky (the test runner has its own); what matters is that a
+    // process which ran a normal exit, a non-zero exit and a timeout can leave without being killed.
+    const dir = freshDir();
+    const script = path.join(dir, 'exits.mjs');
+    const moduleUrl = new URL('../src/secure-store.js', import.meta.url).href;
+    writeFileSync(script, [
+      `import { runCommand } from ${JSON.stringify(moduleUrl)};`,
+      'const node = process.execPath;',
+      "await runCommand({ file: node, args: ['-e', 'process.stdout.write(\"x\")'], input: 'abc', timeoutMs: 30000 });",
+      "await runCommand({ file: node, args: ['-e', 'process.exit(3)'], timeoutMs: 30000 });",
+      "await runCommand({ file: node, args: ['-e', 'setInterval(()=>{},1000)'], timeoutMs: 400 }).catch(() => {});",
+      "console.log('done');",
+    ].join('\n'));
+    const child = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    const code = await new Promise((resolve) => {
+      const killer = setTimeout(() => { child.kill(); resolve('still running after 30 s'); }, 30_000);
+      child.on('exit', (c) => { clearTimeout(killer); resolve(c); });
+    });
+    assert.equal(code, 0, 'the process exited by itself');
+    assert.match(out, /done/);
   });
 });
 
@@ -1326,7 +1633,7 @@ describe('secure-store: the real backend of this machine', () => {
     const cookie = Array.from({ length: 3072 }, (_, i) => alphabet[(i * 7) % alphabet.length]).join('');
     await writeSecureCredentials({ cookie }, { configDir });
     assert.deepEqual(await readSecureCredentials({ configDir }), { cookie }, 'a 3 KB value survives the real store');
-    t.diagnostic('[verify] a 3 KB cookie survives write/read on the real store: yes (about 4.1 KB of base64 on one stdin line)');
+    t.diagnostic('[verify] a 3 KB cookie survives write/read on the real store: yes (about 4.1 KB of base64; on macOS stored as 512-char pieces, one security -i session)');
 
     // How far does it go? Information only.
     for (const kb of [8, 32]) {

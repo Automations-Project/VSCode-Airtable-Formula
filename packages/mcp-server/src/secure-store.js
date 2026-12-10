@@ -20,7 +20,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getHomeDir } from './paths.js';
@@ -34,6 +34,19 @@ const WINDOWS_FILE = 'credentials.secure';
 const SECURITY = '/usr/bin/security';
 const SECRET_TOOL_PATHS = ['/usr/bin/secret-tool', '/bin/secret-tool', '/usr/local/bin/secret-tool'];
 const PROBE_ACCOUNT = 'availability-probe';
+
+/**
+ * macOS keeps the base64 payload as CHUNKS: `security -i` reads its commands a line at a time and
+ * the size of that line buffer is not something we can verify, so no line is ever longer than
+ * about 600 characters. Piece i lives under account `<key>.<i>`; the head, under `<key>`, holds
+ * `v2:<count>:<sha256 hex of the whole base64>` (short, not secret). A head that does not start
+ * with `v2:` is the earlier single-item format: its value IS the whole base64.
+ */
+const CHUNK_CHARS = 512;
+const MAX_PIECES = 4096;
+const HEAD_V2_RE = /^v2:(\d{1,6}):([0-9a-f]{64})$/;
+/** Windows temp files older than this are leftovers of a crashed writer. */
+const STALE_TEMP_MS = 60_000;
 
 const UNAVAILABLE = 'SECURE_STORE_UNAVAILABLE';
 const FAILED = 'SECURE_STORE_FAILED';
@@ -185,13 +198,39 @@ function resolveDeps(deps = {}) {
  */
 function writeFileAtomic(file, data, rename) {
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  inFlightTemps.add(tmp);
   try {
     writeFileSync(tmp, data, { encoding: 'utf8', mode: 0o600 });
     rename(tmp, file);
   } catch (err) {
     try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
     throw err;
+  } finally {
+    inFlightTemps.delete(tmp);
   }
+}
+
+/** Temp files THIS process is writing right now: the sweep below must never touch them. */
+const inFlightTemps = new Set();
+
+/**
+ * A crash between the write and the rename leaves `credentials.secure.<pid>.<rand>.tmp` (ciphertext)
+ * behind. Remove such files that are older than a minute. Best effort: never throws, never touches
+ * anything else, never touches a file this process is writing.
+ */
+function sweepStaleTemps(dir, now = Date.now()) {
+  try {
+    const prefix = `${WINDOWS_FILE}.`;
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix) || !name.endsWith('.tmp') || name.length <= prefix.length + 4) continue;
+      const full = path.join(dir, name);
+      if (inFlightTemps.has(full)) continue;
+      try {
+        const st = statSync(full);
+        if (st.isFile() && now - st.mtimeMs > STALE_TEMP_MS) rmSync(full, { force: true });
+      } catch { /* best effort */ }
+    }
+  } catch { /* the directory may not exist yet */ }
 }
 
 const b64encode = (text) => Buffer.from(text, 'utf8').toString('base64');
@@ -457,6 +496,7 @@ export async function writeSecureCredentials(credentials, { configDir, deps } = 
     ctx.add(blob);
     try {
       mkdirSync(dir, { recursive: true });
+      sweepStaleTemps(dir);
       writeFileAtomic(windowsFile(dir), blob, d.rename);
     } catch (e) {
       throw ctx.error(FAILED, `could not write ${WINDOWS_FILE}: ${e && e.code ? e.code : 'I/O error'}`);
@@ -467,32 +507,39 @@ export async function writeSecureCredentials(credentials, { configDir, deps } = 
   const account = secureStoreKey(dir);
 
   if (loc.backend === 'keychain') {
-    const findArgs = ['find-generic-password', '-a', account, '-s', SERVICE, '-w'];
-    // `-U` replaces the item in place, so remember what is there to put it back if the write goes wrong.
-    const prior = await invoke(ctx, d, loc.file, findArgs);
-    let previous = null;
-    if (prior.code === 0) {
-      previous = prior.stdout.trim() || null;
-      ctx.add(previous);
-    } else if (prior.code !== 44) {
-      throw ctx.error(FAILED, `the macOS Keychain could not be read before writing: ${ctx.reason(prior.stderr) || `exit ${prior.code}`}`);
-    }
+    const kc = keychain(ctx, d, loc.file, account);
+    // What is stored now, so a failed write can put it back (`-U` replaces items in place).
+    const prior = await kc.snapshot();
+    ctx.add(prior.head, ...prior.pieces);
 
-    // `security -i` reads commands from stdin, so the base64 never reaches argv.
-    const res = await invoke(ctx, d, loc.file, ['-i'], addLine(account, payload.b64));
-    // The exit status of interactive mode is not trusted: read the item back.
-    let back = null;
-    try { back = await invoke(ctx, d, loc.file, findArgs); } catch { /* state unknown: restore below */ }
-    if (res.code === 0 && back && back.code === 0 && back.stdout.trim() === payload.b64) {
+    const chunks = chunkBase64(payload.b64);
+    const head = `v2:${chunks.length}:${createHash('sha256').update(payload.b64).digest('hex')}`;
+    ctx.add(...chunks);
+    // ONE `security -i` session, pieces first and the head last: nothing but base64, the fixed
+    // account pattern and the hash goes into a line, and every line stays short.
+    const input = [
+      ...chunks.map((piece, i) => addLine(kc.pieceAccount(i), piece)),
+      addLine(account, head),
+    ].join('');
+    const res = await invoke(ctx, d, loc.file, ['-i'], input);
+
+    // The exit status of interactive mode is not trusted: read everything back.
+    let current = null;
+    try { current = await kc.snapshot(); } catch { /* state unknown: restore below */ }
+    if (
+      res.code === 0 && current && current.head === head &&
+      current.pieces.length === chunks.length && current.pieces.every((v, i) => v === chunks[i])
+    ) {
+      // A shorter value written over a longer one: drop the pieces it no longer uses. Best effort.
+      try { await kc.removePieces(chunks.length, prior.pieces.length); } catch { /* leftover pieces are harmless */ }
       return { backend: 'keychain' };
     }
 
-    const why = ctx.reason(res.stderr) || ctx.reason(back ? back.stderr : '');
-    const current = back ? (back.code === 0 ? back.stdout.trim() : back.code === 44 ? null : undefined) : undefined;
+    const why = ctx.reason(res.stderr);
     let note = '';
-    if (current !== previous) {
-      const restored = await restoreKeychain(ctx, d, loc.file, account, previous, findArgs);
-      note = previous === null
+    if (!current || !sameKeychainState(current, prior)) {
+      const restored = await kc.restore(prior, Math.max(chunks.length, current ? current.pieces.length : 0));
+      note = prior.head === null
         ? (restored ? ' (the half-written item was removed)' : ' (the half-written item could NOT be removed)')
         : (restored ? ' (the previous value was restored)' : ' (the previous value could NOT be restored)');
     }
@@ -516,21 +563,128 @@ function addLine(account, b64) {
   return `add-generic-password -a ${account} -s ${SERVICE} -U -w ${b64}\n`;
 }
 
-/** Put `previous` back (or delete the item when there was none) and check it took. Best effort: never throws. */
-async function restoreKeychain(ctx, d, file, account, previous, findArgs) {
-  try {
-    if (previous === null) {
-      await invoke(ctx, d, file, ['delete-generic-password', '-a', account, '-s', SERVICE]);
-    } else {
-      // The value goes into a command line: only a pure base64 token is safe to splice in.
-      if (!BASE64_RE.test(previous)) return false;
-      await invoke(ctx, d, file, ['-i'], addLine(account, previous));
+function chunkBase64(b64) {
+  const chunks = [];
+  for (let i = 0; i < b64.length; i += CHUNK_CHARS) chunks.push(b64.slice(i, i + CHUNK_CHARS));
+  return chunks;
+}
+
+function sameKeychainState(a, b) {
+  return a.head === b.head && a.pieces.length === b.pieces.length && a.pieces.every((v, i) => v === b.pieces[i]);
+}
+
+/** The macOS Keychain operations for one account: the head item and its pieces. */
+function keychain(ctx, d, file, account) {
+  const pieceAccount = (i) => `${account}.${i}`;
+  const find = (acct) => invoke(ctx, d, file, ['find-generic-password', '-a', acct, '-s', SERVICE, '-w']);
+  const remove = (acct) => invoke(ctx, d, file, ['delete-generic-password', '-a', acct, '-s', SERVICE]);
+
+  /** { found, value }; any failure other than "not found" (44) is SECURE_STORE_FAILED. */
+  async function get(acct) {
+    const res = await find(acct);
+    if (res.code === 44) return { found: false, value: null };
+    if (res.code !== 0) {
+      throw ctx.error(FAILED, `the macOS Keychain could not be read: ${ctx.reason(res.stderr) || `exit ${res.code}`}`);
     }
-    const check = await invoke(ctx, d, file, findArgs);
-    return previous === null ? check.code === 44 : (check.code === 0 && check.stdout.trim() === previous);
-  } catch {
-    return false;
+    const value = res.stdout.trim();
+    ctx.add(value);
+    return { found: true, value };
   }
+
+  return {
+    account,
+    pieceAccount,
+    get,
+
+    /** The raw state: the head string (or null) and the piece strings the head promises (null where missing). Nothing is validated. */
+    async snapshot() {
+      const head = await get(account);
+      if (!head.found) return { head: null, pieces: [] };
+      const m = HEAD_V2_RE.exec(head.value);
+      const count = m ? Number(m[1]) : 0;
+      const pieces = [];
+      if (count >= 1 && count <= MAX_PIECES) {
+        for (let i = 0; i < count; i++) {
+          const piece = await get(pieceAccount(i));
+          pieces.push(piece.found ? piece.value : null);
+        }
+      }
+      return { head: head.value, pieces };
+    },
+
+    /**
+     * Delete pieces from index `from` upwards: every index below `bound`, then on until one is not found.
+     * Resolves true when something was removed; any failure but "not found" rejects.
+     */
+    async removePieces(from, bound) {
+      let any = false;
+      for (let i = from; i < MAX_PIECES; i++) {
+        const res = await remove(pieceAccount(i));
+        if (res.code === 0) any = true;
+        else if (res.code === 44) { if (i >= bound) break; } else {
+          throw ctx.error(FAILED, `the macOS Keychain item could not be deleted: ${ctx.reason(res.stderr) || `exit ${res.code}`}`);
+        }
+      }
+      return any;
+    },
+
+    /** Put the `before` state back (or remove everything when there was none) and check it took. Never throws. */
+    async restore(before, bound) {
+      try {
+        if (before.head === null) {
+          await remove(account);
+          await this.removePieces(0, bound);
+        } else {
+          // Values go into command lines: only pure base64 / the v2 head are safe to splice in.
+          const okHead = HEAD_V2_RE.test(before.head) || BASE64_RE.test(before.head);
+          if (!okHead || !before.pieces.every((v) => v === null || BASE64_RE.test(v))) return false;
+          const lines = [];
+          before.pieces.forEach((v, i) => { if (v !== null) lines.push(addLine(pieceAccount(i), v)); });
+          lines.push(addLine(account, before.head));
+          await invoke(ctx, d, file, ['-i'], lines.join(''));
+          for (let i = 0; i < before.pieces.length; i++) {
+            if (before.pieces[i] === null) await remove(pieceAccount(i));
+          }
+          await this.removePieces(before.pieces.length, bound);
+        }
+        const now = await this.snapshot();
+        return sameKeychainState(now, before);
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+/** Read and verify the stored base64: head, then the pieces, then the hash. null when nothing is stored. */
+async function loadKeychainBase64(ctx, kc) {
+  const head = await kc.get(kc.account);
+  if (!head.found) return null;
+  const value = head.value;
+  if (!value.startsWith('v2:')) {
+    // The earlier single-item format: the head's value is the whole base64.
+    if (!value) throw ctx.error(UNREADABLE, 'the stored Keychain item is empty');
+    return value;
+  }
+  const m = HEAD_V2_RE.exec(value);
+  const count = m ? Number(m[1]) : 0;
+  if (!m || count < 1 || count > MAX_PIECES) {
+    throw ctx.error(UNREADABLE, 'the stored Keychain item has an unsupported header');
+  }
+  const parts = [];
+  for (let i = 0; i < count; i++) {
+    const piece = await kc.get(kc.pieceAccount(i));
+    if (!piece.found) {
+      throw ctx.error(UNREADABLE, `the stored credentials are incomplete (piece ${i + 1} of ${count} is missing)`);
+    }
+    parts.push(piece.value);
+  }
+  const joined = parts.join('');
+  ctx.add(joined);
+  if (createHash('sha256').update(joined).digest('hex') !== m[2]) {
+    throw ctx.error(UNREADABLE, 'the stored credentials failed their integrity check');
+  }
+  return joined;
 }
 
 function linuxError(ctx, res, prefix) {
@@ -595,15 +749,8 @@ export async function readSecureCredentials({ configDir, deps } = {}) {
   const account = secureStoreKey(dir);
 
   if (backend === 'keychain') {
-    const res = await invoke(ctx, d, loc.file, ['find-generic-password', '-a', account, '-s', SERVICE, '-w']);
-    if (res.code === 44) return null;
-    if (res.code !== 0) {
-      throw ctx.error(FAILED, `the macOS Keychain could not be read: ${ctx.reason(res.stderr) || `exit ${res.code}`}`);
-    }
-    const value = res.stdout.trim();
-    ctx.add(value);
-    if (!value) throw ctx.error(UNREADABLE, 'the stored Keychain item is empty');
-    return decodeStored(value, ctx);
+    const stored = await loadKeychainBase64(ctx, keychain(ctx, d, loc.file, account));
+    return stored === null ? null : decodeStored(stored, ctx);
   }
 
   // secret-service
@@ -630,7 +777,7 @@ export async function deleteSecureCredentials({ configDir, deps } = {}) {
     try {
       const existed = existsSync(file);
       rmSync(file, { force: true });
-      rmSync(`${file}.tmp`, { force: true });
+      sweepStaleTemps(dir);
       return existed;
     } catch (e) {
       throw ctx.error(FAILED, `could not remove ${WINDOWS_FILE}: ${e && e.code ? e.code : 'I/O error'}`);
@@ -641,12 +788,21 @@ export async function deleteSecureCredentials({ configDir, deps } = {}) {
   const account = secureStoreKey(dir);
 
   if (backend === 'keychain') {
+    const kc = keychain(ctx, d, loc.file, account);
+    // How many pieces the head promises (best effort: a locked keychain fails the delete below, with its reason).
+    let bound = 0;
+    try {
+      const head = await kc.get(account);
+      const m = head.found ? HEAD_V2_RE.exec(head.value) : null;
+      if (m) bound = Math.min(Number(m[1]), MAX_PIECES);
+    } catch { /* the delete reports the real problem */ }
     const res = await invoke(ctx, d, loc.file, ['delete-generic-password', '-a', account, '-s', SERVICE]);
-    if (res.code === 44) return false;
-    if (res.code !== 0) {
+    if (res.code !== 0 && res.code !== 44) {
       throw ctx.error(FAILED, `the macOS Keychain item could not be deleted: ${ctx.reason(res.stderr) || `exit ${res.code}`}`);
     }
-    return true;
+    // Revocation removes every piece too: up to the count in the head, then until one is not found.
+    const removedPieces = await kc.removePieces(0, bound);
+    return res.code === 0 || removedPieces;
   }
 
   // secret-service: `clear` does not say whether anything matched, so look first.
