@@ -725,6 +725,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 'mcp.authMode',
                 'mcp.httpClient',
                 'mcp.browserIdleParkMinutes',
+                'mcp.persistCredentials',
                 'debug.enabled',
                 'debug.bufferSize',
             ];

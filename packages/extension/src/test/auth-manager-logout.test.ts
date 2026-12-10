@@ -32,6 +32,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, default: { ...actual, rm: rmMock }, rm: rmMock };
 });
 
+// The bundled `credentials clear` is a real process spawn: never let a logout test start one.
+const { clearStored } = vi.hoisted(() => ({
+  clearStored: vi.fn(async (_target: { extensionPath: string; configDir: string }) => true),
+}));
+vi.mock('../mcp/credentials-clear.js', () => ({ clearStoredCredentialsOrWarn: clearStored }));
+
 const shownErrors: string[] = [];
 vi.mock('vscode', () => ({
   EventEmitter: vi.fn(function () { return { event: vi.fn(), fire: vi.fn(), dispose: vi.fn() }; }),
@@ -443,5 +449,79 @@ describe('every logout entry point routes through AuthManager.logout()', () => {
     const handler = body.slice(0, body.indexOf("msg.type === 'action:manualLogin'"));
     expect(handler).toMatch(/authManager!?\.?logout\(\)/);
     expect(handler).not.toMatch(/secrets\.delete|fs\.rm|restartDaemon/);
+  });
+});
+
+/**
+ * A copy of the credentials kept in the operating system's secret store (the opt-in "Keep credentials
+ * for the daemon") must not survive a sign-out, whatever the setting says now: it may have been saved
+ * while the setting was on. So signing out and clearing the saved cookie both run the bundled
+ * `credentials clear` (CLI, no secret on its command line), never fail the action because of it, and
+ * run it BEFORE the daemon is restarted, so the replacement daemon cannot reload what was just removed.
+ */
+describe('sign-out removes the daemon\'s stored copy of the credentials', () => {
+  const CONFIG_DIR = path.join(os.homedir(), '.airtable-user-mcp');
+  let order: string[];
+
+  const make = (opts?: { daemon?: boolean }) => {
+    const secrets = fakeSecrets();
+    secrets.delete.mockImplementation(async (k: string) => { order.push(`secret:${k}`); });
+    if (opts?.daemon) vi.stubGlobal('fetch', vi.fn(async () => new Response('{"ok":true}', { status: 200 })));
+    const daemonManager = opts?.daemon
+      ? {
+          getDaemonStatus: async () => ({ running: true, healthy: true, port: 1, bearerToken: 'tok' }),
+          restartDaemon: async () => { order.push('restart-daemon'); return {}; },
+          forceStop: async () => ({ skippedUnowned: [] }),
+        } as any
+      : undefined;
+    return new AuthManager(secrets as any, '/tmp/ext', daemonManager);
+  };
+
+  beforeEach(() => {
+    useDaemon = true;
+    authMode = 'browser';
+    order = [];
+    shownErrors.length = 0;
+    rmMock.mockClear();
+    rmMock.mockImplementation(async () => {});
+    clearStored.mockReset();
+    clearStored.mockImplementation(async () => { order.push('clear-stored'); return true; });
+  });
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each(['browser', 'byo', 'direct-login'] as const)('logout (%s mode) runs it once, against this extension and config dir', async (mode) => {
+    authMode = mode;
+    await make().logout();
+    expect(clearStored).toHaveBeenCalledTimes(1);
+    expect(clearStored).toHaveBeenCalledWith({ extensionPath: '/tmp/ext', configDir: CONFIG_DIR });
+  });
+
+  it('logout runs it after the keychain is cleared and before the daemon is restarted', async () => {
+    authMode = 'byo';
+    await make({ daemon: true }).logout();
+    expect(order.indexOf('clear-stored')).toBeGreaterThan(order.indexOf('secret:airtableFormula.cookie'));
+    expect(order.indexOf('clear-stored')).toBeLessThan(order.indexOf('restart-daemon'));
+  });
+
+  it('a failing clear (it warns by itself) does not change what logout reports', async () => {
+    clearStored.mockResolvedValue(false);
+    await expect(make().logout()).resolves.toEqual({ daemonSessionDropped: true });
+  });
+
+  it('a clear that throws cannot fail the logout either', async () => {
+    clearStored.mockRejectedValue(new Error('unexpected'));
+    await expect(make().logout()).resolves.toEqual({ daemonSessionDropped: true });
+  });
+
+  it('clearing the saved cookie runs it too, after the cookie is deleted', async () => {
+    await make().clearCookie();
+    expect(clearStored).toHaveBeenCalledWith({ extensionPath: '/tmp/ext', configDir: CONFIG_DIR });
+    expect(order).toEqual(['secret:airtableFormula.cookie', 'clear-stored']);
+  });
+
+  it('a failing clear does not make clearing the cookie reject', async () => {
+    clearStored.mockRejectedValue(new Error('unexpected'));
+    await expect(make().clearCookie()).resolves.toBeUndefined();
   });
 });

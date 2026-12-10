@@ -13,6 +13,7 @@ import { getSettings } from '../settings.js';
 import { detectAllBrowsers, type BrowserProbe } from './browser-detect.js';
 import type { BrowserDownloadManager } from './browser-download.js';
 import type { DaemonManager } from './daemon-manager.js';
+import { clearStoredCredentialsOrWarn } from './credentials-clear.js';
 import { processStderrChunk } from '../debug/stderr-parser.js';
 import type { DebugCollector } from '../debug/collector.js';
 
@@ -255,7 +256,23 @@ export class AuthManager implements vscode.Disposable {
 
   async clearCookie(): Promise<void> {
     await this.secrets.delete(SECRET_COOKIE);
+    await this._removeDaemonStoredCopy();
     this._updateState({ hasCookie: false });
+  }
+
+  /**
+   * Remove the copy of the credentials the daemon may keep in the operating system's secret store
+   * (the opt-in "Keep credentials for the daemon"), whatever that setting says now: a copy saved while
+   * it was on must not outlive a sign-out. The bundled `credentials clear` takes no secret and works
+   * with or without a daemon. It warns by itself when it fails, and it is capped at 20 s: it can never
+   * make the action that called it fail.
+   */
+  private async _removeDaemonStoredCopy(): Promise<void> {
+    try {
+      await clearStoredCredentialsOrWarn({ extensionPath: this.extensionPath, configDir: CONFIG_DIR });
+    } catch (err) {
+      console.warn('[AuthManager] removing the stored credentials copy failed:', err instanceof Error ? err.message : 'unknown error');
+    }
   }
 
   async hasCookie(): Promise<boolean> {
@@ -316,6 +333,10 @@ export class AuthManager implements vscode.Disposable {
     await this.secrets.delete(SECRET_PASSWORD);
     await this.secrets.delete(SECRET_OTP_SECRET);
     await this.secrets.delete(SECRET_COOKIE);
+
+    // The daemon's copy in the OS secret store goes BEFORE any daemon is restarted below: a replacement
+    // daemon would otherwise log itself back in from it.
+    await this._removeDaemonStoredCopy();
 
     // Browser mode keeps its session in the daemon's live Chromium (cookies in
     // memory, profile dir held open). Releasing it drops that session and frees

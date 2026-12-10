@@ -397,6 +397,11 @@
           "default": true,
           "description": "Start and use a shared daemon process for MCP server. Disable to use a direct per-session process (legacy behavior)."
         },
+        "airtableFormula.mcp.persistCredentials": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also keep your Airtable credentials in the operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service) so the MCP daemon can log in when this editor is closed. Off: they are only sent to a running daemon, in memory. Used by the byo and direct-login auth modes."
+        },
         "airtableFormula.mcp.daemonPort": {
           "type": "number",
           "default": 8723,

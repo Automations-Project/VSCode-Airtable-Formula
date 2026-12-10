@@ -376,6 +376,12 @@ export function AccountSection() {
             options={AUTH_MODES}
             change={value => ({ key: 'mcp.authMode', value: value as (typeof AUTH_MODES)[number]['value'] })}
           />
+          <SettingSwitchRow
+            label="Keep credentials for the daemon"
+            description="Also keep your Airtable credentials in the operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service) so the MCP daemon can log in when this editor is closed. Off: they are only sent to a running daemon, in memory. Used by the byo and direct-login auth modes."
+            checked={settings.mcp.persistCredentials}
+            change={value => ({ key: 'mcp.persistCredentials', value })}
+          />
           {authMode === 'browser' && (
             <SettingSwitchRow
               label="Automatic login"

@@ -61,6 +61,7 @@ const completeDashboardState = {
       authMode: 'browser',
       httpClient: 'fetch',
       useDaemon: true,
+      persistCredentials: true,
       browserIdleParkMinutes: 15,
     },
     ai: {
@@ -393,6 +394,7 @@ describe('parseWebviewMessage', () => {
       { key: 'auth.loginMode', value: 'manual' },
       { key: 'mcp.autoConfigureOnInstall', value: true },
       { key: 'mcp.notifyOnUpdates', value: false },
+      { key: 'mcp.persistCredentials', value: true },
       { key: 'mcp.authMode', value: 'direct-login' },
       { key: 'mcp.httpClient', value: 'impit' },
       { key: 'mcp.serverSource', value: 'npx' },
@@ -428,6 +430,7 @@ describe('parseWebviewMessage', () => {
     { key: 'debug.bufferSize', value: 99 },
     { key: 'mcp.category', category: 'unknown', value: true },
     { key: 'auth.autoRefresh', value: 1 },
+    { key: 'mcp.persistCredentials', value: 'true' },
   ])('rejects invalid setting change $key', (change) => {
     expect(parseWebviewMessage({
       type: 'setting:change',
@@ -733,6 +736,37 @@ describe('parseExtensionMessage', () => {
         },
       }).ok).toBe(false);
     }
+  });
+
+  describe('mcp.persistCredentials in the settings snapshot', () => {
+    const withMcp = (mcp: Record<string, unknown>) => ({
+      type: 'state:update',
+      payload: {
+        ...completeDashboardState,
+        settings: { ...completeDashboardState.settings, mcp },
+      },
+    });
+
+    it('accepts a snapshot that carries the field, true or false', () => {
+      for (const persistCredentials of [true, false]) {
+        expect(parseExtensionMessage(withMcp({
+          ...completeDashboardState.settings.mcp,
+          persistCredentials,
+        })).ok).toBe(true);
+      }
+    });
+
+    it('rejects a snapshot without it: mcp keys are exact, so a missing field drops the whole update', () => {
+      const { persistCredentials: _omitted, ...mcp } = completeDashboardState.settings.mcp;
+      expect(parseExtensionMessage(withMcp(mcp)).ok).toBe(false);
+    });
+
+    it('rejects a snapshot where it is not a boolean', () => {
+      expect(parseExtensionMessage(withMcp({
+        ...completeDashboardState.settings.mcp,
+        persistCredentials: 'yes',
+      })).ok).toBe(false);
+    });
   });
 
   it('rejects inherited nested state fields', () => {

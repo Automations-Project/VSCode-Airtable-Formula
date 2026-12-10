@@ -720,3 +720,47 @@ describe('Outcome status regions stay in the accessibility tree', () => {
     expect(row.querySelector('[role="status"]')).toBe(status);
   });
 });
+
+describe('Keep credentials for the daemon', () => {
+  const TITLE = 'Keep credentials for the daemon';
+  const toggle = () => within(account()).getByRole('switch', { name: TITLE });
+
+  it('is an off switch, in the Connection group, that says where the copy is kept', () => {
+    render(<Settings navigate={vi.fn()} />);
+
+    expect(toggle()).not.toBeChecked();
+    expect(within(within(account()).getByRole('group', { name: 'Connection' })).getByRole('switch', { name: TITLE })).toBe(toggle());
+    expect(toggle()).toHaveAccessibleDescription(/operating system's secret store.*Windows DPAPI.*macOS Keychain.*Linux Secret Service/);
+    expect(toggle()).toHaveAccessibleDescription(/only sent to a running daemon, in memory/);
+  });
+
+  it('reflects the snapshot when it is on', () => {
+    seed({ settings: { mcp: { persistCredentials: true, authMode: 'direct-login' } } });
+    render(<Settings navigate={vi.fn()} />);
+
+    expect(toggle()).toBeChecked();
+  });
+
+  it('stays available in every connection mode, so it can always be switched off', () => {
+    for (const authMode of ['browser', 'byo', 'direct-login'] as const) {
+      seed({ settings: { mcp: { authMode, persistCredentials: true } } });
+      const view = render(<Settings navigate={vi.fn()} />);
+      expect(toggle(), authMode).toBeChecked();
+      view.unmount();
+    }
+  });
+
+  it('sends the setting change, not a credential, when switched on and off', async () => {
+    const user = userEvent.setup();
+    render(<Settings navigate={vi.fn()} />);
+
+    await user.click(toggle());
+    const first = posted('setting:change').at(-1)!;
+    expect(first.change).toEqual({ key: 'mcp.persistCredentials', value: true });
+    settle(first.id, { ok: true });
+
+    seed({ settings: { mcp: { persistCredentials: true } } });
+    await user.click(toggle());
+    expect(posted('setting:change').at(-1)!.change).toEqual({ key: 'mcp.persistCredentials', value: false });
+  });
+});

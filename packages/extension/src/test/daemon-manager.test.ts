@@ -15,8 +15,11 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...actual, execFileSync: execFileSyncMock };
 });
 
+const { showWarningMessage } = vi.hoisted(() => ({ showWarningMessage: vi.fn() }));
+
 // Mock vscode before importing modules that depend on it
 vi.mock('vscode', () => ({
+  window: { showWarningMessage },
   EventEmitter: vi.fn(function () { return { event: vi.fn(), fire: vi.fn(), dispose: vi.fn() }; }),
   Disposable: vi.fn(),
   McpHttpServerDefinition: undefined,
@@ -1557,15 +1560,16 @@ describe('DaemonManager stop sentinel', () => {
  * ephemeral ports and no wall-clock aborts (the product gives each request 2-3 s): a loaded machine
  * cannot turn "the request reached the daemon" into "the request timed out and the stop was reclaimed".
  */
-type FakeDaemonRequest = { method: string; path: string; authorization: string | undefined };
+type FakeDaemonRequest = { method: string; path: string; authorization: string | undefined; body: string | undefined };
 type FakeDaemonReply = { status: number; body?: string; contentType?: string };
 function stubDaemonFetch(handler: (req: FakeDaemonRequest) => FakeDaemonReply) {
   const calls: FakeDaemonRequest[] = [];
-  vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { method?: string; headers?: Record<string, string> }) => {
+  vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
     const req: FakeDaemonRequest = {
       method: init?.method ?? 'GET',
       path: new URL(String(input)).pathname,
       authorization: init?.headers?.Authorization,
+      body: init?.body,
     };
     calls.push(req);
     const reply = handler(req);
@@ -2061,5 +2065,92 @@ describe('createHttpDefinition', () => {
     );
 
     delete (vscodeModule as unknown as Record<string, unknown>).McpHttpServerDefinition;
+  });
+});
+
+describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS secret store', () => {
+  // The extension asks the daemon to keep a copy only when the user opted in (persist:true), to delete it
+  // when they opted out (persist:false), and says nothing at all otherwise (no `persist` key: the store is
+  // left exactly as it is, so a copy saved with the server's own CLI is never deleted by the extension).
+  let tmpDir: string;
+  let dm: InstanceType<typeof DaemonManager>;
+  let calls: FakeDaemonRequest[];
+  const cookie = { authMode: 'byo' as const, cookie: 'COOKIE-VALUE' };
+  const bodies = () => calls.filter(c => c.path === '/daemon/auth-credentials').map(c => JSON.parse(c.body ?? '{}'));
+  const daemonReplies = (reply: Record<string, unknown>) => {
+    calls = stubDaemonFetch(() => ({ status: 200, body: JSON.stringify(reply) }));
+  };
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-daemon-persist-'));
+    fs.writeFileSync(path.join(tmpDir, 'daemon.lock'), JSON.stringify({
+      pid: process.pid, uuid: 'uuid-1', port: 4321, port_lsp: null, bearerToken: 'test-token',
+      version: '0.0.0', startedAt: new Date().toISOString(), tunnelUrl: null,
+    }));
+    dm = new DaemonManager(tmpDir, '/tmp/test-ext-path');
+    showWarningMessage.mockReset();
+    calls = [];
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('sends persist:true when asked to, and the secret only in the body of the authenticated request', async () => {
+    daemonReplies({ ok: true, persisted: true, store: 'dpapi' });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(bodies()).toEqual([{ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true }]);
+    expect(calls[0].authorization).toBe('Bearer test-token');
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('sends NO persist key at all when not asked (what every older extension sends)', async () => {
+    daemonReplies({ ok: true });
+    expect(await dm.pushAuthCredentials(cookie)).toBe(true);
+    expect(bodies()).toHaveLength(1);
+    expect('persist' in bodies()[0]).toBe(false);
+  });
+
+  it('sends persist:false when asked to delete the stored copy', async () => {
+    daemonReplies({ ok: true, persisted: false, storeCleared: true });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: false })).toBe(true);
+    expect(bodies()[0].persist).toBe(false);
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('warns once per session when the daemon could not save the copy, naming the reason; the push still counts as delivered', async () => {
+    daemonReplies({ ok: true, persisted: false, persistError: 'STORE_UNAVAILABLE: no secret service' });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(showWarningMessage).toHaveBeenCalledTimes(1);
+    expect(showWarningMessage).toHaveBeenCalledWith(
+      "Could not save your Airtable credentials to the operating system's secret store (STORE_UNAVAILABLE: no secret service). They were still delivered to the running daemon.",
+    );
+  });
+
+  it('a new DaemonManager (a new extension-host session) may warn again', async () => {
+    daemonReplies({ ok: true, persisted: false, persistError: 'X: y' });
+    await dm.pushAuthCredentials({ ...cookie, persist: true });
+    await new DaemonManager(tmpDir, '/tmp/test-ext-path').pushAuthCredentials({ ...cookie, persist: true });
+    expect(showWarningMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('an older daemon (reply {ok:true}, no persisted field) is silent even when persist was asked for', async () => {
+    daemonReplies({ ok: true });
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(true);
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('never warns about the store on a push that did not ask for persistence', async () => {
+    daemonReplies({ ok: true, persisted: false, persistError: 'X: y' });
+    await dm.pushAuthCredentials(cookie);
+    await dm.pushAuthCredentials({ ...cookie, persist: false });
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it('a rejected push is still false, with no store warning', async () => {
+    calls = stubDaemonFetch(() => ({ status: 401, body: '{"error":"Unauthorized"}' }));
+    expect(await dm.pushAuthCredentials({ ...cookie, persist: true })).toBe(false);
+    expect(showWarningMessage).not.toHaveBeenCalled();
   });
 });

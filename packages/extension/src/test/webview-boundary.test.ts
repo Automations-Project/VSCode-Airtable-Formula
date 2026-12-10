@@ -80,6 +80,12 @@ const dependencies = vi.hoisted(() => ({
   ideConfigs: {} as Record<string, { capabilities: string[] }>,
 }));
 
+// Lets one test change what getSettings() reports (the mock below spreads it over the mcp defaults).
+const settingsOverride = vi.hoisted(() => ({ mcp: {} as Record<string, unknown> }));
+const credentialsClear = vi.hoisted(() => ({
+  clearStoredCredentialsOrWarn: vi.fn(async (_target: { extensionPath: string; configDir: string }) => true),
+}));
+
 const skill = vi.hoisted(() => {
   const env = { home: '/h', workspaceRoot: null, version: '0', skillSourceDir: '/s', detectedIdes: [] };
   return {
@@ -120,10 +126,12 @@ vi.mock('../settings.js', () => ({
       notifyOnUpdates: true,
       serverSource: 'bundled',
       useDaemon: true,
+      persistCredentials: false,
       daemonPort: 8723,
       authMode: 'browser',
       httpClient: 'fetch',
       browserIdleParkMinutes: 30,
+      ...settingsOverride.mcp,
     },
     ai: { autoInstallFiles: true, installScope: skill.scope },
     formula: { formatterVersion: 'v2' },
@@ -138,6 +146,9 @@ vi.mock('../settings.js', () => ({
   }),
   updateSetting: dependencies.updateWebviewSetting,
   updateWebviewSetting: dependencies.updateWebviewSetting,
+}));
+vi.mock('../mcp/credentials-clear.js', () => ({
+  clearStoredCredentialsOrWarn: credentialsClear.clearStoredCredentialsOrWarn,
 }));
 vi.mock('../mcp/browser-detect.js', () => ({
   detectAllBrowsers: dependencies.detectAllBrowsers,
@@ -223,6 +234,8 @@ describe('DashboardProvider webview trust boundary', () => {
     vi.clearAllMocks();
     dependencies.readFile.mockReset();
     skill.scope = 'global';
+    settingsOverride.mcp = {};
+    credentialsClear.clearStoredCredentialsOrWarn.mockResolvedValue(true);
     vscodeMock.configValues.clear();
     for (const key of Object.keys(dependencies.ideConfigs)) delete dependencies.ideConfigs[key];
     dependencies.stat.mockImplementation(async (itemPath: string) => ({
@@ -750,6 +763,156 @@ describe('DashboardProvider webview trust boundary', () => {
     ).rejects.toThrow('credentials could not be updated');
   });
 
+  describe('Keep credentials for the daemon (mcp.persistCredentials)', () => {
+    const healthyDaemon = () => ({
+      getDaemonStatus: vi.fn(async () => ({ running: true, healthy: true, port: 8723, bearerToken: 'host-only' })),
+      pushAuthCredentials: vi.fn(async (_payload: Record<string, unknown>) => true),
+    });
+    const noDaemon = () => ({
+      getDaemonStatus: vi.fn(async () => ({ running: false, healthy: false })),
+      pushAuthCredentials: vi.fn(async (_payload: Record<string, unknown>) => true),
+    });
+    const wire = (daemonManager: ReturnType<typeof healthyDaemon> | ReturnType<typeof noDaemon>, auth: Record<string, unknown> = {}) => {
+      const { provider, inboundMessage } = mountProvider();
+      (provider as any)._daemonManager = daemonManager;
+      (provider as any).authManager = {
+        getCookie: vi.fn(async () => 'COOKIE-VALUE'),
+        getCredentials: vi.fn(async () => ({ email: 'a@b.test', password: 'PW', otpSecret: 'TOTP' })),
+        ...auth,
+      };
+      return { provider, inboundMessage };
+    };
+    const setMode = (authMode: 'byo' | 'direct-login' | 'browser', persistCredentials: boolean) => {
+      settingsOverride.mcp = { authMode, persistCredentials };
+    };
+
+    it('publishes the setting in the state snapshot', async () => {
+      setMode('byo', true);
+      const { provider } = mountProvider();
+      await provider.pushState();
+      const stateMessage = (vscodeMock.postMessage.mock.calls as unknown as Array<[{ type: string; payload: any }]>)
+        .map(c => c[0]).find(m => m.type === 'state:update')!;
+      expect(stateMessage.payload.settings.mcp.persistCredentials).toBe(true);
+      expect(parseExtensionMessage(stateMessage).ok).toBe(true);
+    });
+
+    it('accepts the setting from the webview, writes it, and applies its side effect', async () => {
+      setMode('byo', true);
+      const dm = healthyDaemon();
+      const { inboundMessage } = wire(dm);
+      inboundMessage({ type: 'setting:change', id: 'persist1', change: { key: 'mcp.persistCredentials', value: true } });
+      await waitForResult('persist1');
+      expect(dependencies.updateWebviewSetting).toHaveBeenCalledWith({ key: 'mcp.persistCredentials', value: true });
+      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true });
+    });
+
+    it('byo, setting on: every push carries persist:true', async () => {
+      setMode('byo', true);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm);
+      expect(await (provider as any)._pushDaemonCredsIfNeeded()).toBe(true);
+      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true });
+    });
+
+    it('direct-login, setting on: the push carries persist:true next to the credentials', async () => {
+      setMode('direct-login', true);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm);
+      await (provider as any)._pushDaemonCredsIfNeeded();
+      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({
+        authMode: 'direct-login', email: 'a@b.test', password: 'PW', totpSecret: 'TOTP', persist: true,
+      });
+    });
+
+    it.each(['byo', 'direct-login'] as const)('%s, setting off: the push has no persist key at all', async (mode) => {
+      setMode(mode, false);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm);
+      await (provider as any)._pushDaemonCredsIfNeeded();
+      expect(dm.pushAuthCredentials).toHaveBeenCalledTimes(1);
+      expect('persist' in dm.pushAuthCredentials.mock.calls[0][0]).toBe(false);
+    });
+
+    it('turning it ON with a daemon running pushes now with persist:true', async () => {
+      setMode('byo', true);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentials).toHaveBeenCalledTimes(1);
+      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({ authMode: 'byo', cookie: 'COOKIE-VALUE', persist: true });
+      expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
+    });
+
+    it('turning it ON with no daemon does nothing until one appears', async () => {
+      setMode('byo', true);
+      const dm = noDaemon();
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentials).not.toHaveBeenCalled();
+      expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
+    });
+
+    it('turning it ON when the daemon refuses the push tells the user nothing was saved yet', async () => {
+      setMode('byo', true);
+      const dm = healthyDaemon();
+      dm.pushAuthCredentials.mockResolvedValue(false);
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(vscodeMock.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('Keep credentials for the daemon'));
+    });
+
+    it('turning it OFF with a healthy daemon pushes persist:false and does NOT run the CLI', async () => {
+      setMode('direct-login', false);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentials).toHaveBeenCalledTimes(1);
+      expect(dm.pushAuthCredentials).toHaveBeenCalledWith({
+        authMode: 'direct-login', email: 'a@b.test', password: 'PW', totpSecret: 'TOTP', persist: false,
+      });
+      expect(credentialsClear.clearStoredCredentialsOrWarn).not.toHaveBeenCalled();
+    });
+
+    it('turning it OFF with no daemon runs the bundled `credentials clear` and pushes nothing', async () => {
+      setMode('byo', false);
+      const dm = noDaemon();
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentials).not.toHaveBeenCalled();
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledWith({
+        extensionPath: '/extension',
+        configDir: expect.stringMatching(/\.airtable-user-mcp$/),
+      });
+    });
+
+    it('turning it OFF when there is nothing to push (no cookie) still removes the stored copy', async () => {
+      setMode('byo', false);
+      const dm = healthyDaemon();
+      const { provider } = wire(dm, { getCookie: vi.fn(async () => undefined) });
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(dm.pushAuthCredentials).not.toHaveBeenCalled();
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+    });
+
+    it('turning it OFF when the daemon did not take the push falls back to the CLI', async () => {
+      setMode('byo', false);
+      const dm = healthyDaemon();
+      dm.pushAuthCredentials.mockResolvedValue(false);
+      const { provider } = wire(dm);
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      expect(credentialsClear.clearStoredCredentialsOrWarn).toHaveBeenCalledTimes(1);
+    });
+
+    it('turning it OFF never puts a credential value in anything it hands the CLI helper', async () => {
+      setMode('direct-login', false);
+      const { provider } = wire(noDaemon());
+      await provider.applyConfigurationSideEffect('mcp.persistCredentials');
+      const handed = JSON.stringify(credentialsClear.clearStoredCredentialsOrWarn.mock.calls);
+      for (const secret of ['COOKIE-VALUE', 'PW', 'TOTP', 'a@b.test']) expect(handed).not.toContain(secret);
+    });
+  });
+
   it('single-flights the IDE rewrite shared by webview and configuration events', async () => {
     dependencies.getAllIdeStatuses.mockResolvedValueOnce([
       { ideId: 'cursor', mcpConfigured: true },
@@ -1004,6 +1167,7 @@ describe('DashboardProvider webview trust boundary', () => {
     expect(stateMessage.payload.settings.mcp).toEqual(
       expect.objectContaining({
         useDaemon: true,
+        persistCredentials: false,
         browserIdleParkMinutes: 30,
       }),
     );

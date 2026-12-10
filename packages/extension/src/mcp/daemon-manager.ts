@@ -1404,6 +1404,12 @@ export class DaemonManager implements vscode.Disposable {
     email?: string;
     password?: string;
     totpSecret?: string;
+    /**
+     * Whether the daemon should keep (true) or delete (false) its copy in the OS secret store.
+     * Leave it out and the store is not touched. The caller sets it only for a user who opted in,
+     * or who just opted out, of "Keep credentials for the daemon".
+     */
+    persist?: boolean;
   }): Promise<boolean> {
     if (this._disposed) return false;
     try {
@@ -1426,7 +1432,18 @@ export class DaemonManager implements vscode.Disposable {
           console.warn(`[DaemonManager] pushAuthCredentials: daemon returned HTTP ${resp.status}`);
           return false;
         }
-        const body = await resp.json().catch(() => null) as { ok?: boolean } | null;
+        const body = await resp.json().catch(() => null) as
+          { ok?: boolean; persisted?: boolean; persistError?: string } | null;
+        // The push itself worked; the daemon says separately whether it could save its stored copy. An
+        // older daemon sends no `persisted` field: nothing to report, the next restart picks it up.
+        if (
+          body?.ok === true
+          && payload.persist === true
+          && body.persisted === false
+          && typeof body.persistError === 'string'
+        ) {
+          this._warnPersistFailedOnce(body.persistError);
+        }
         return body?.ok === true;
       } finally {
         clearTimeout(timeout);
@@ -1436,6 +1453,17 @@ export class DaemonManager implements vscode.Disposable {
       console.warn(`[DaemonManager] pushAuthCredentials failed: ${err instanceof Error ? err.message : 'unknown error'}`);
       return false;
     }
+  }
+
+  /** One warning per extension-host session, however many pushes fail to reach the secret store. */
+  private _persistWarned = false;
+
+  private _warnPersistFailedOnce(persistError: string): void {
+    if (this._persistWarned) return;
+    this._persistWarned = true;
+    void vscode.window.showWarningMessage(
+      `Could not save your Airtable credentials to the operating system's secret store (${persistError}). They were still delivered to the running daemon.`,
+    );
   }
 
   buildDaemonEnv(): Record<string, string> {
