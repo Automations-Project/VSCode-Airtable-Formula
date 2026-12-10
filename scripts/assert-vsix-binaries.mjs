@@ -112,7 +112,7 @@ function readZip64Extra(extra, wants) {
   return out;
 }
 
-function readEntries(buf) {
+export function readEntries(buf) {
   const { entries: count, offset } = readDirectoryLocation(buf);
   const entries = new Map();
   let p = offset;
@@ -150,7 +150,7 @@ function readEntries(buf) {
   return entries;
 }
 
-function readMember(buf, entry) {
+export function readMember(buf, entry) {
   const nameLen = buf.readUInt16LE(entry.localOffset + 26);
   const extraLen = buf.readUInt16LE(entry.localOffset + 28);
   const start = entry.localOffset + 30 + nameLen + extraLen;

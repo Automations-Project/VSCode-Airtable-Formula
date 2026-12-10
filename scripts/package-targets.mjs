@@ -26,13 +26,14 @@
  *   node scripts/package-targets.mjs --out-dir=artifacts
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALL_TARGETS, hostTarget, targetConfig } from './vsix-targets.mjs';
-import { assertVsix } from './assert-vsix-binaries.mjs';
+import { assertVsix, readEntries, readMember } from './assert-vsix-binaries.mjs';
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -88,6 +89,76 @@ function run(command, args, cwd) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
+/**
+ * Extract `extension/dist/mcp/` and `extension/dist/node_modules/` from a .vsix
+ * (a zip) into `destDir`, keeping the `extension/...` layout. Both are needed to
+ * run the bundled server the way the extension launches it: the bundle keeps
+ * patchright, otpauth, impit and ngrok external and finds them through NODE_PATH
+ * (dist/node_modules, next to dist/mcp).
+ *
+ * An entry whose path would land outside `destDir` (absolute, drive-lettered,
+ * backslash-separated, or containing `..`) aborts the extraction: a VSIX is a
+ * download-shaped artifact and this writes files from it.
+ *
+ * @returns {{ files: number, bytes: number }}
+ */
+function extractForSmoke(vsixFile, destDir) {
+  const buf = readFileSync(vsixFile);
+  const entries = readEntries(buf);
+  const root = resolve(destDir);
+  let files = 0;
+  let bytes = 0;
+  for (const entry of entries.values()) {
+    const name = entry.name;
+    if (!name.startsWith('extension/dist/mcp/') && !name.startsWith('extension/dist/node_modules/')) continue;
+    if (name.endsWith('/')) continue; // directory entry
+    const target = resolve(root, name);
+    if (
+      name.includes('\\') || name.includes('\0') || isAbsolute(name) || /^[A-Za-z]:/.test(name) ||
+      name.split('/').includes('..') || !target.startsWith(root + sep)
+    ) {
+      throw new Error(`refusing to extract ${JSON.stringify(name)}: its path escapes the extraction directory`);
+    }
+    const data = readMember(buf, entry);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, data);
+    files += 1;
+    bytes += data.length;
+  }
+  return { files, bytes };
+}
+
+/**
+ * Run the bundled-daemon smoke against the bundle INSIDE the packaged .vsix: what the
+ * build-time smoke proves about dist/ it must also prove about the file users install
+ * (a path or an `.vscodeignore` rule that drops a file passes the first and not this).
+ * Host target only: a foreign target's native modules cannot load on this machine.
+ */
+function smokePackagedBundle(vsixFile) {
+  const tmp = mkdtempSync(join(tmpdir(), 'airtable-vsix-smoke-'));
+  // The temp directory is removed on every path, so this returns a verdict and the
+  // caller exits (process.exit inside the try would skip the finally).
+  try {
+    const t0 = Date.now();
+    const { files, bytes } = extractForSmoke(vsixFile, tmp);
+    console.log(`  extracted ${files} files (${(bytes / 1048576).toFixed(1)} MiB) from ${relative(repoRoot, vsixFile)} in ${Date.now() - t0} ms`);
+    const bundlePath = join(tmp, 'extension', 'dist', 'mcp', 'index.mjs');
+    if (!existsSync(bundlePath)) {
+      console.error('✗ the packaged VSIX has no extension/dist/mcp/index.mjs: the extension would ship without its MCP server');
+      return false;
+    }
+    console.log('\n$ node scripts/smoke-bundled-daemon.mjs --bundle=<extracted vsix>/extension/dist/mcp/index.mjs');
+    const result = spawnSync(process.execPath, [join(__dirname, 'smoke-bundled-daemon.mjs'), `--bundle=${bundlePath}`], { cwd: repoRoot, stdio: 'inherit' });
+    if (result.error) throw result.error;
+    return result.status === 0;
+  } catch (error) {
+    console.error(`✗ could not run the packaged-bundle smoke: ${error.message}`);
+    return false;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
 mkdirSync(outDir, { recursive: true });
 
 const built = [];
@@ -117,6 +188,19 @@ for (const target of targets) {
       `    ${v.pkg}@${v.version} → ${v.binary} (${(v.bytes / 1048576).toFixed(1)} MiB, ` +
       `magic 0x${v.magic}, sha256 ${v.sha256.slice(0, 16)}… pinned)`
     );
+  }
+
+  // 4. Run the packaged bundle for real. Only this machine's own target can load
+  //    its native modules, so the others get one line saying so.
+  if (target === hostTarget()) {
+    console.log(`\n▶ ${target}: bundled-daemon smoke against the packaged VSIX`);
+    if (!smokePackagedBundle(vsix)) {
+      console.error(`\n✗ ${target}: the bundled server inside the packaged VSIX failed the daemon smoke; this artifact must not be published.`);
+      process.exit(1);
+    }
+    console.log(`✓ ${target} packaged bundle starts its daemon and survives restart, stop and start`);
+  } else {
+    console.log(`\n- ${target}: bundled-daemon smoke skipped (not this machine's target: its native modules cannot load on ${process.platform}-${process.arch})`);
   }
   built.push({ target, vsix, verified: result.verified });
 }
