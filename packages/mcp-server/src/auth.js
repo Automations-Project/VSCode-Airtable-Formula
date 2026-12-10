@@ -6,14 +6,12 @@ import { getHomeDir, getProfileDir } from './paths.js';
 import { HttpTransport } from './http-transport.js';
 import { loadByoCredentials } from './byo-credentials.js';
 import { directLogin, resolveCredentialsWithGrace } from './direct-login.js';
-import { LoginGuard, credentialKey } from './login-guard.js';
+import { LoginGuard, credentialKey, GUARD_ERROR_CODES } from './login-guard.js';
+import { createLoginBudget, clearLoginBudget } from './login-budget.js';
 import { isProfileLockError, killProfileHolders } from './profile-lock.js';
 import { PageScheduler } from './page-scheduler.js';
 import { killProfileBrowserTree } from './process-tree.js';
 import { SESSION_USER_ID_IN_HTML, probeFailureReason } from './session-user.js';
-
-/** Codes of the errors LoginGuard.check() throws. */
-const GUARD_ERROR_CODES = new Set(['LOGIN_BACKOFF', 'CREDENTIALS_REJECTED', 'LOGIN_CHALLENGED']);
 
 /** Generate a page-load-id (pgl + 13 base36 chars) using crypto, not Math.random. */
 function genPageLoadId() {
@@ -212,7 +210,12 @@ export class AirtableAuth {
     // Remembers how recent direct logins went, per credential set (in memory only),
     // so a wrong password or an Airtable challenge cannot turn into a stream of
     // password POSTs. NOT cleared by resetSessionHealth().
-    this._loginGuard = new LoginGuard({ now: this._now });
+    this._loginGuard = new LoginGuard({
+      now: this._now,
+      // A small persisted, credential-free cap (rejected/blocked attempts per hour) shared by
+      // every process on this config dir, so restarting the daemon does not reset the bound.
+      budget: createLoginBudget({ configDir: this.configDir, now: this._now }),
+    });
     this._loginInFlight = null;
   }
 
@@ -230,6 +233,16 @@ export class AirtableAuth {
     this._breakerRetryAt = null;
     this._breakerFailedProbes = 0;
     this._breakerProbing = false;
+  }
+
+  /**
+   * A person explicitly saved credentials (not the editor merely re-pushing them): forget
+   * every credential set's failure history AND the persisted attempt budget, so the new
+   * credentials get a clean slate even when the values are unchanged. Nothing calls this yet.
+   */
+  noteUserSuppliedCredentials() {
+    this._loginGuard.reset();
+    clearLoginBudget({ configDir: this.configDir });
   }
 
   /** ISO time of the next automatic probe while the breaker is latched, else null. */
@@ -260,9 +273,31 @@ export class AirtableAuth {
 
   /** Sentence appended to the SESSION_INVALID messages while latched. */
   _retryNote() {
+    if (this._breakerProbing) return ' A recovery probe is in progress.';
     return this._breakerRetryAt === null
       ? ''
       : ` An automatic retry will be attempted after ${new Date(this._breakerRetryAt).toISOString()}.`;
+  }
+
+  /** What the person should do, for this auth mode (there is no `login` to run in the browser-free modes). */
+  _reauthAdvice(lowerFirst = false) {
+    const text = this._authMode === 'direct-login'
+      ? 'Re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set`'
+      : this._authMode === 'byo'
+        ? 'Paste a fresh cookie (`npx airtable-user-mcp credentials set --mode byo`)'
+        : 'Re-authenticate (run `login`)';
+    return lowerFirst ? text[0].toLowerCase() + text.slice(1) : text;
+  }
+
+  /** The real reason, when the login guard is the one refusing: the text its check() would throw. */
+  _loginState() {
+    const message = this._authMode === 'direct-login' ? this._loginGuard.currentMessage() : null;
+    return message ? ` Login state: ${message}` : '';
+  }
+
+  /** Everything a latched-breaker message adds: when the next probe is, and why logins are refused. */
+  _breakerNote() {
+    return `${this._retryNote()}${this._loginState()}`;
   }
 
   /**
@@ -274,13 +309,18 @@ export class AirtableAuth {
    * proves the session usable (2xx, or a 4xx other than 401/403/429) clears the breaker; 401/403/429, a 5xx or no answer re-latches it.
    */
   async _throughBreaker(run) {
-    if (!this._sessionDead) return run();
+    // While a probe is in flight the breaker is un-latched, so the flag has to be checked
+    // first: a second call that is not queued behind the probe must not walk through.
+    if (!this._breakerProbing && !this._sessionDead) return run();
     if (this._breakerProbing || this._breakerRetryAt === null || this._now() < this._breakerRetryAt) {
-      throw new Error(`SESSION_INVALID: Airtable rejected repeated requests even after re-authentication — the login has expired or been blocked. Re-authenticate (run \`login\`) and retry.${this._retryNote()}`);
+      throw new Error(`SESSION_INVALID: Airtable rejected repeated requests even after re-authentication — the login has expired or been blocked. ${this._reauthAdvice()} and retry.${this._breakerNote()}`);
     }
     this._breakerProbing = true;
     this._sessionDead = false;
-    this._recoveryStreak = Math.max(0, this._sessionDeadAfter - 1);
+    // One short of the second failure: the probe's first 401 (or persistent browser-free 403)
+    // runs ONE guarded re-login and a retry; only a second failure re-latches. At threshold 1
+    // there is no room for that and the first failure latches.
+    this._recoveryStreak = Math.max(0, this._sessionDeadAfter - 2);
     let answer;
     try {
       answer = await run();
@@ -1147,7 +1187,7 @@ export class AirtableAuth {
               this._markLatched();
               this._lastTripStatus = 0; // no HTTP status — request never completed
               this._lastTripReason = 'network/page-eval';
-              throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive failures across recoveries (page.evaluate) — re-authenticate (run \`login\`) and retry.${this._retryNote()}`);
+              throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive failures across recoveries (page.evaluate) — ${this._reauthAdvice(true)} and retry.${this._breakerNote()}`);
             }
             console.error(`[auth] page.evaluate failed: ${evalError.message}. Recovering... (streak ${this._recoveryStreak})`);
             await this._recoverSession();
@@ -1193,7 +1233,7 @@ export class AirtableAuth {
               this._lastTripStatus = result.status;
               this._lastTripReason = 'auth-403-persist';
               this._captureTripBody(result);
-              throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive 403s that did not clear after re-authentication — the login has expired or been blocked. Re-authenticate (run \`login\`) and retry.${this._retryNote()}${this._lastTripBody ? `\nAirtable's last response body: ${this._lastTripBody}` : ''}`);
+              throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive 403s that did not clear after re-authentication — the login has expired or been blocked. ${this._reauthAdvice()} and retry.${this._breakerNote()}${this._lastTripBody ? `\nAirtable's last response body: ${this._lastTripBody}` : ''}`);
             }
             console.error(`[auth] 403 persisted after backoff (${this._authMode}) — re-authenticating on the same session (streak ${this._recoveryStreak})...`);
             await this._recoverSession();
@@ -1207,7 +1247,7 @@ export class AirtableAuth {
             this._lastTripStatus = result.status;
             this._lastTripReason = 'throttle';
             this._captureTripBody(result);
-            throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive rate-limit/throttle responses (status=${result.status}) that did not clear after backoff — the account is throttled or the login is blocked. Let the limit reset (wait), or re-authenticate (run \`login\`), then retry.${this._retryNote()}${this._lastTripBody ? `\nAirtable's last response body: ${this._lastTripBody}` : ''}`);
+            throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive rate-limit/throttle responses (status=${result.status}) that did not clear after backoff — the account is throttled or the login is blocked. Let the limit reset (wait), or ${this._reauthAdvice(true)}, then retry.${this._breakerNote()}${this._lastTripBody ? `\nAirtable's last response body: ${this._lastTripBody}` : ''}`);
           }
           const delay = Math.min(30_000, 1000 * (2 ** rlAttempt)) + Math.floor(Math.random() * 500);
           console.error(`[auth] ${result.status} (rate-limit/throttle) — backing off ${delay}ms on the same session, no relaunch (streak ${this._recoveryStreak})...`);
@@ -1230,7 +1270,7 @@ export class AirtableAuth {
             // Append the transport detail: this branch also latches on `result.error`
             // (status 0, no HTTP response), where "the login has expired" is simply
             // wrong and the CA-cert/proxy advice in `error` is the only real clue.
-            throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive auth failures (status=${result.status}) across recoveries — the Airtable login has expired or been blocked. Re-authenticate (run \`login\`) and retry.${this._retryNote()}${result.error ? `\nTransport error (status=0 means no HTTP response — network/TLS/proxy, not an expired login): ${result.error}` : ''}`);
+            throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive auth failures (status=${result.status}) across recoveries — the Airtable login has expired or been blocked. ${this._reauthAdvice()} and retry.${this._breakerNote()}${result.error ? `\nTransport error (status=0 means no HTTP response — network/TLS/proxy, not an expired login): ${result.error}` : ''}`);
           }
           console.error(`[auth] API call failed (status=${result.status}, error=${result.error || 'none'}). Recovering... (streak ${this._recoveryStreak})`);
           await this._recoverSession();

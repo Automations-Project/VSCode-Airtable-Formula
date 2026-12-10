@@ -1,11 +1,24 @@
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync, rmSync } from 'node:fs';
 import { startDaemonServer } from '../src/daemon/server.js';
 import { rotateToken } from '../src/daemon/token.js';
-import { getInjectedCredentials, clearInjectedCredentials } from '../src/daemon/cred-store.js';
+import {
+  getInjectedCredentials,
+  clearInjectedCredentials,
+  getStoredCredentials,
+  getStoredCredentialsStatus,
+  setStoredCredentials,
+  setInjectedCredentials,
+  resetStoredCredentialsForTest,
+  armPushGrace,
+  waitForPushGrace,
+} from '../src/daemon/cred-store.js';
+import { keepEventLoopAlive } from './keep-alive.js';
+
+keepEventLoopAlive();
 
 let tmpDir;
 let server;
@@ -235,6 +248,390 @@ describe('POST /daemon/auth-credentials', () => {
     const response = await fetch(url(), authed({ authMode: 'byo', cookie: 12345 }));
     assert.strictEqual(response.status, 400);
     assert.equal(getInjectedCredentials(), null);
+  });
+});
+
+/**
+ * The operating system's secret store is opt-in. Every test below injects a fake
+ * (options.secureStore) and a real AirtableAuth on a temp profile; nothing here can
+ * reach the real store. Values are fake.
+ */
+describe('POST /daemon/auth-credentials — secure store (persist / clear)', () => {
+  const DL = { authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password', totpSecret: 'FAKETOTPSECRET234' };
+  const BYO = { authMode: 'byo', cookie: 'brw=fake; __Host-airtable-session=not-a-real-cookie', csrf: 'FAKE-CSRF-TOKEN' };
+  const SECRET_NEEDLES = [DL.password, DL.totpSecret, BYO.cookie, BYO.csrf];
+  let dir, srv, auth, fake, replies;
+
+  function makeFake({ writeError = null, deleteError = null, deleteResult = true, backend = 'dpapi' } = {}) {
+    const f = {
+      calls: [],
+      writeError, deleteError, deleteResult, backend,
+      async read(arg) { f.calls.push(['read', arg]); return null; },
+      async write(creds, arg) {
+        f.calls.push(['write', structuredClone(creds), arg]);
+        if (f.writeError) throw f.writeError;
+        return { backend: f.backend };
+      },
+      async delete(arg) {
+        f.calls.push(['delete', arg]);
+        if (f.deleteError) throw f.deleteError;
+        return f.deleteResult;
+      },
+      async describe(arg) { f.calls.push(['describe', arg]); return { backend: f.backend, available: true, reason: null }; },
+    };
+    return f;
+  }
+  const secureError = (code, message) => Object.assign(new Error(message), { code });
+
+  async function boot(fakeOptions) {
+    dir = join(tmpdir(), 'test-airtable-persist-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2));
+    mkdirSync(dir, { recursive: true });
+    const { AirtableAuth } = await import('../src/auth.js');
+    auth = new AirtableAuth({
+      profileDir: join(dir, 'profile'),
+      idleParkMs: 0,
+      killBrowserTree: async () => ({ killed: false, pids: [] }),
+    });
+    fake = makeFake(fakeOptions);
+    srv = await startDaemonServer({ port: 0, configDir: dir, auth, secureStore: fake });
+    replies = [];
+  }
+  const post = async (body) => {
+    const response = await fetch(`http://127.0.0.1:${srv.port}/daemon/auth-credentials`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${srv.bearerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    replies.push(text);
+    return { status: response.status, body: JSON.parse(text) };
+  };
+  const health = async () => {
+    const response = await fetch(`http://127.0.0.1:${srv.port}/daemon/health`, { headers: { Authorization: `Bearer ${srv.bearerToken}` } });
+    return response.json();
+  };
+  /** Make the auth object look like a live session, with a latched breaker. */
+  function dirtyAuth() {
+    auth.isLoggedIn = true;
+    auth._credentials = { cookieHeader: 'brw=stale', csrfToken: 'STALE' };
+    auth.csrfToken = 'STALE';
+    auth._sessionDead = true;
+    auth._recoveryStreak = 5;
+  }
+
+  beforeEach(async () => {
+    clearInjectedCredentials();
+    resetStoredCredentialsForTest();
+    await boot();
+  });
+  afterEach(async () => {
+    if (srv) await srv.stop().catch(() => {});
+    srv = null;
+    rmSync(dir, { recursive: true, force: true });
+    clearInjectedCredentials();
+    resetStoredCredentialsForTest();
+  });
+
+  function assertNoSecretInReplies() {
+    for (const text of replies) for (const needle of SECRET_NEEDLES) assert.ok(!text.includes(needle), 'a reply carried a credential value');
+  }
+
+  describe('persist absent (older extensions)', () => {
+    it('replies exactly { ok: true } and never calls the secure store', async () => {
+      const r = await post(DL);
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true });
+      assert.deepEqual(fake.calls, []);
+      assert.equal(getInjectedCredentials().email, DL.email);
+      assert.equal(getStoredCredentials(), null);
+    });
+  });
+
+  describe('persist: true', () => {
+    it('writes exactly the pushed fields, sets both slots, and replies { ok, persisted, store }', async () => {
+      dirtyAuth();
+      const r = await post({ ...DL, persist: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true, persisted: true, store: 'dpapi' });
+      const writes = fake.calls.filter((c) => c[0] === 'write');
+      assert.equal(writes.length, 1);
+      assert.deepEqual(writes[0][1], DL);
+      assert.equal(writes[0][2].configDir, dir);
+      assert.equal(getInjectedCredentials().password, DL.password);
+      assert.deepEqual(getStoredCredentials(), DL);
+      assert.equal(getStoredCredentialsStatus().state, 'loaded');
+      // the existing reset still happens
+      assert.equal(auth._credentials, null);
+      assert.equal(auth.isSessionDead(), false);
+      assertNoSecretInReplies();
+    });
+
+    it('writes only the fields that were present', async () => {
+      await post({ ...BYO, persist: true });
+      const write = fake.calls.find((c) => c[0] === 'write');
+      assert.deepEqual(Object.keys(write[1]).sort(), ['authMode', 'cookie', 'csrf']);
+      assert.deepEqual(write[1], BYO);
+    });
+
+    it('a failed write still sets the credentials in memory and says why, with status 200', async () => {
+      fake.writeError = secureError('SECURE_STORE_UNAVAILABLE', 'secret-tool is not installed\nsecond line');
+      dirtyAuth();
+      const r = await post({ ...DL, persist: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true, persisted: false, persistError: 'SECURE_STORE_UNAVAILABLE: secret-tool is not installed' });
+      assert.equal(getInjectedCredentials().password, DL.password);
+      assert.equal(auth._credentials, null);
+      assert.equal(getStoredCredentials(), null);
+      assertNoSecretInReplies();
+    });
+
+    it('an error without a code is reported as SECURE_STORE_FAILED', async () => {
+      fake.writeError = new Error('disk full');
+      const r = await post({ ...DL, persist: true });
+      assert.deepEqual(r.body, { ok: true, persisted: false, persistError: 'SECURE_STORE_FAILED: disk full' });
+    });
+
+    it('credentials that were persisted resolve from the stored slot once the push is forgotten', async () => {
+      await post({ ...DL, persist: true });
+      clearInjectedCredentials();
+      assert.equal(getStoredCredentials().email, DL.email);
+    });
+  });
+
+  describe('persist: false', () => {
+    it('sets the credentials in memory, deletes the store and empties the stored slot', async () => {
+      setStoredCredentials({ authMode: 'direct-login', email: 'old@example.test', password: 'old-not-a-real-password' });
+      const r = await post({ ...DL, persist: false });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true, persisted: false, storeCleared: true });
+      assert.equal(fake.calls.filter((c) => c[0] === 'write').length, 0);
+      assert.equal(fake.calls.filter((c) => c[0] === 'delete').length, 1);
+      assert.equal(getInjectedCredentials().email, DL.email);
+      assert.equal(getStoredCredentials(), null);
+      assert.equal(getStoredCredentialsStatus().state, 'empty');
+      assertNoSecretInReplies();
+    });
+
+    it('reports storeCleared: false when nothing was stored', async () => {
+      fake.deleteResult = false;
+      const r = await post({ ...DL, persist: false });
+      assert.deepEqual(r.body, { ok: true, persisted: false, storeCleared: false });
+    });
+
+    it('a failed delete is reported as persistError, status 200, and the push still took effect', async () => {
+      fake.deleteError = secureError('SECURE_STORE_FAILED', 'could not remove credentials.secure: EBUSY');
+      const r = await post({ ...DL, persist: false });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true, persisted: false, persistError: 'SECURE_STORE_FAILED: could not remove credentials.secure: EBUSY' });
+      assert.equal(getInjectedCredentials().email, DL.email);
+    });
+  });
+
+  describe('clear: true', () => {
+    it('forgets everything: both slots, the store, and the auth object', async () => {
+      await post({ ...DL, persist: true });
+      dirtyAuth();
+      fake.calls.length = 0;
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true, cleared: true, storeCleared: true });
+      assert.equal(getInjectedCredentials(), null);
+      assert.equal(getStoredCredentials(), null);
+      assert.equal(getStoredCredentialsStatus().state, 'empty');
+      assert.deepEqual(fake.calls.map((c) => c[0]), ['delete']);
+      // the reset the push route already did
+      assert.equal(auth.isLoggedIn, false);
+      assert.equal(auth._credentials, null);
+      assert.equal(auth.csrfToken, null);
+      assert.equal(auth.isSessionDead(), false);
+      assert.equal(auth._recoveryStreak, 0);
+      assertNoSecretInReplies();
+    });
+
+    it('needs no authMode and no credential fields', async () => {
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.equal(r.body.cleared, true);
+    });
+
+    it('reports storeCleared: false when nothing was stored', async () => {
+      fake.deleteResult = false;
+      const r = await post({ clear: true });
+      assert.deepEqual(r.body, { ok: true, cleared: true, storeCleared: false });
+    });
+
+    it('a waiter on the push grace is released, not left hanging', async () => {
+      armPushGrace(5000);
+      const waiting = waitForPushGrace();
+      const t0 = Date.now();
+      await post({ clear: true });
+      await waiting;
+      assert.ok(Date.now() - t0 < 1000, 'the waiter was still waiting for the grace window');
+      // and the window is closed for the next caller too
+      const t1 = Date.now();
+      await waitForPushGrace();
+      assert.ok(Date.now() - t1 < 250);
+    });
+
+    it('a failed delete is reported as persistError (status 200), the memory is cleared anyway', async () => {
+      setInjectedCredentials(DL);
+      fake.deleteError = secureError('SECURE_STORE_FAILED', 'EBUSY');
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true, cleared: true, storeCleared: false, persistError: 'SECURE_STORE_FAILED: EBUSY' });
+      assert.equal(getInjectedCredentials(), null);
+    });
+
+    it('clear together with credential fields is a 400 and touches nothing', async () => {
+      setInjectedCredentials(DL);
+      for (const extra of [{ authMode: 'byo' }, { cookie: 'brw=1' }, { csrf: 'C' }, { email: 'u@example.test' }, { password: 'p' }, { totpSecret: 'T' }, { persist: true }]) {
+        const r = await post({ clear: true, ...extra });
+        assert.equal(r.status, 400, JSON.stringify(Object.keys(extra)));
+        assert.equal(r.body.ok, false);
+      }
+      assert.deepEqual(fake.calls, []);
+      assert.equal(getInjectedCredentials().email, DL.email);
+    });
+
+    it('clear must be a boolean', async () => {
+      const r = await post({ clear: 'yes' });
+      assert.equal(r.status, 400);
+      assert.equal(r.body.error, 'clear must be a boolean');
+    });
+
+    it('clear: false is an ordinary push (authMode still required)', async () => {
+      const bad = await post({ clear: false });
+      assert.equal(bad.status, 400);
+      const ok = await post({ ...DL, clear: false });
+      assert.deepEqual(ok.body, { ok: true });
+    });
+  });
+
+  describe('validation', () => {
+    it('a non-boolean persist is a 400, and nothing is stored or called', async () => {
+      for (const persist of ['true', 1, null, {}, []]) {
+        const r = await post({ ...DL, persist });
+        assert.equal(r.status, 400, String(persist));
+        assert.equal(r.body.error, 'persist must be a boolean');
+      }
+      assert.deepEqual(fake.calls, []);
+      assert.equal(getInjectedCredentials(), null);
+    });
+
+    it('an invalid authMode is still a 400 with persist set', async () => {
+      const r = await post({ authMode: 'browser', cookie: 'brw=x', persist: true });
+      assert.equal(r.status, 400);
+      assert.deepEqual(fake.calls, []);
+    });
+  });
+
+  describe('userInitiated', () => {
+    let noted;
+    beforeEach(() => {
+      noted = 0;
+      auth.noteUserSuppliedCredentials = () => { noted += 1; };
+    });
+
+    it('true: the auth object is told exactly once, after the reset', async () => {
+      let sawResetAtNote = null;
+      auth.noteUserSuppliedCredentials = () => { noted += 1; sawResetAtNote = auth._credentials === null && auth.isSessionDead() === false; };
+      dirtyAuth();
+      const r = await post({ ...DL, userInitiated: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true });
+      assert.equal(noted, 1);
+      assert.equal(sawResetAtNote, true);
+      assert.deepEqual(fake.calls, []);
+    });
+
+    it('absent or false: never called', async () => {
+      await post(DL);
+      await post({ ...DL, userInitiated: false });
+      await post({ ...DL, persist: true });
+      await post({ clear: true });
+      assert.equal(noted, 0);
+    });
+
+    it('combines with persist: true and persist: false', async () => {
+      const a = await post({ ...DL, persist: true, userInitiated: true });
+      assert.deepEqual(a.body, { ok: true, persisted: true, store: 'dpapi' });
+      assert.equal(noted, 1);
+      const b = await post({ ...DL, persist: false, userInitiated: true });
+      assert.deepEqual(b.body, { ok: true, persisted: false, storeCleared: true });
+      assert.equal(noted, 2);
+    });
+
+    it('is still called when the store write fails (the push itself worked)', async () => {
+      fake.writeError = secureError('SECURE_STORE_FAILED', 'nope');
+      const r = await post({ ...DL, persist: true, userInitiated: true });
+      assert.equal(r.status, 200);
+      assert.equal(r.body.persisted, false);
+      assert.equal(noted, 1);
+    });
+
+    it('an auth object without the method: nothing happens, the push succeeds', async () => {
+      delete auth.noteUserSuppliedCredentials;
+      const r = await post({ ...DL, userInitiated: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true });
+      assert.equal(getInjectedCredentials().email, DL.email);
+    });
+
+    it('a method that throws does not fail the push', async () => {
+      auth.noteUserSuppliedCredentials = () => { throw new Error('guard store unreadable'); };
+      const r = await post({ ...DL, userInitiated: true });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { ok: true });
+    });
+
+    it('a non-boolean value is a 400 and nothing is stored or called', async () => {
+      for (const userInitiated of ['true', 1, null, {}, []]) {
+        const r = await post({ ...DL, userInitiated });
+        assert.equal(r.status, 400, String(userInitiated));
+        assert.equal(r.body.error, 'userInitiated must be a boolean');
+      }
+      assert.equal(noted, 0);
+      assert.equal(getInjectedCredentials(), null);
+    });
+
+    it('with clear: true it is a 400 (clearing is not a reason to allow more attempts)', async () => {
+      setInjectedCredentials(DL);
+      for (const userInitiated of [true, false]) {
+        const r = await post({ clear: true, userInitiated });
+        assert.equal(r.status, 400);
+        assert.equal(r.body.ok, false);
+      }
+      assert.equal(noted, 0);
+      assert.deepEqual(fake.calls, []);
+      assert.equal(getInjectedCredentials().email, DL.email);
+    });
+  });
+
+  describe('GET /daemon/health', () => {
+    it('reports credentialStore and credentialsInjected without ever calling the secure store', async () => {
+      const before = await health();
+      assert.deepEqual(before.credentialStore, { state: 'not-read', backend: null, reason: null });
+      assert.equal(before.credentialsInjected, false);
+      await health();
+      await health();
+      assert.deepEqual(fake.calls, []);
+    });
+
+    it('follows the slots: injected after a push, loaded after a persisted push, empty after a clear', async () => {
+      await post(DL);
+      let h = await health();
+      assert.equal(h.credentialsInjected, true);
+      assert.equal(h.credentialStore.state, 'not-read');
+      await post({ ...DL, persist: true });
+      h = await health();
+      assert.deepEqual(h.credentialStore, { state: 'loaded', backend: 'dpapi', reason: null });
+      await post({ clear: true });
+      h = await health();
+      assert.equal(h.credentialsInjected, false);
+      assert.equal(h.credentialStore.state, 'empty');
+      assert.equal(JSON.stringify(h).includes(DL.password), false);
+      assert.equal(fake.calls.filter((c) => c[0] === 'read' || c[0] === 'describe').length, 0);
+    });
   });
 });
 

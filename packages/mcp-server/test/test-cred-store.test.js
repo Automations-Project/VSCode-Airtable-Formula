@@ -1,4 +1,4 @@
-import { describe, it, afterEach } from 'node:test';
+import { describe, it, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   setInjectedCredentials,
@@ -6,6 +6,12 @@ import {
   clearInjectedCredentials,
   armPushGrace,
   waitForPushGrace,
+  getStoredCredentials,
+  setStoredCredentials,
+  primeStoredCredentials,
+  getStoredCredentialsStatus,
+  resetStoredCredentialsForTest,
+  STORED_REREAD_INTERVAL_MS,
 } from '../src/daemon/cred-store.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
@@ -152,5 +158,278 @@ describe('cred-store push grace', () => {
     armPushGrace(100);
     const ms = await timed(waitForPushGrace());
     assert.ok(ms < 1000, `resolved after ${ms} ms`);
+  });
+});
+
+/**
+ * Second in-memory slot: what came out of the operating system's secret store.
+ * Every test injects a fake reader (the `read` option); nothing here starts an OS
+ * tool. Values are fake.
+ */
+describe('cred-store: the secure-store slot', () => {
+  const FAKE = { authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password', totpSecret: 'FAKETOTPSECRET234' };
+  const coded = (code, message) => Object.assign(new Error(message), { code });
+  const counting = (impl) => {
+    const calls = [];
+    const read = async (arg) => { calls.push(arg); return impl(arg); };
+    read.calls = calls;
+    return read;
+  };
+
+  afterEach(() => { resetStoredCredentialsForTest(); clearInjectedCredentials(); });
+
+  it('starts as not-read with an empty slot', () => {
+    resetStoredCredentialsForTest();
+    assert.equal(getStoredCredentials(), null);
+    assert.deepEqual(getStoredCredentialsStatus(), { state: 'not-read', backend: null, reason: null });
+  });
+
+  it('priming reads once for many concurrent callers, and later callers cause no further read', async () => {
+    const read = counting(async () => FAKE);
+    await Promise.all([primeStoredCredentials({ read }), primeStoredCredentials({ read }), primeStoredCredentials({ read })]);
+    await primeStoredCredentials({ read });
+    assert.equal(read.calls.length, 1);
+    assert.deepEqual(getStoredCredentials(), FAKE);
+  });
+
+  it('hands configDir and deps to the reader', async () => {
+    const read = counting(async () => null);
+    const deps = { platform: 'darwin' };
+    await primeStoredCredentials({ configDir: '/some/dir', deps, read });
+    assert.deepEqual(read.calls[0], { configDir: '/some/dir', deps });
+  });
+
+  it('an object -> state loaded, and the slot holds a copy', async () => {
+    await primeStoredCredentials({ read: async () => FAKE });
+    assert.equal(getStoredCredentialsStatus().state, 'loaded');
+    const out = getStoredCredentials();
+    out.password = 'tampered';
+    assert.equal(getStoredCredentials().password, 'not-a-real-password');
+  });
+
+  it('null -> state empty', async () => {
+    await primeStoredCredentials({ read: async () => null });
+    assert.equal(getStoredCredentials(), null);
+    assert.equal(getStoredCredentialsStatus().state, 'empty');
+  });
+
+  it('SECURE_STORE_UNAVAILABLE -> unavailable, with the reason', async () => {
+    await primeStoredCredentials({ read: async () => { throw coded('SECURE_STORE_UNAVAILABLE', 'secret-tool is not installed\nsecond line'); } });
+    assert.deepEqual(getStoredCredentialsStatus(), { state: 'unavailable', backend: getStoredCredentialsStatus().backend, reason: 'secret-tool is not installed' });
+    assert.equal(getStoredCredentials(), null);
+  });
+
+  it('SECURE_STORE_UNREADABLE -> unreadable', async () => {
+    await primeStoredCredentials({ read: async () => { throw coded('SECURE_STORE_UNREADABLE', 'the stored credentials cannot be decrypted'); } });
+    const status = getStoredCredentialsStatus();
+    assert.equal(status.state, 'unreadable');
+    assert.equal(status.reason, 'the stored credentials cannot be decrypted');
+  });
+
+  it('SECURE_STORE_FAILED and any other error -> failed', async () => {
+    await primeStoredCredentials({ read: async () => { throw coded('SECURE_STORE_FAILED', 'powershell exited 1'); } });
+    assert.equal(getStoredCredentialsStatus().state, 'failed');
+    resetStoredCredentialsForTest();
+    await primeStoredCredentials({ read: async () => { throw new TypeError('boom'); } });
+    assert.equal(getStoredCredentialsStatus().state, 'failed');
+    resetStoredCredentialsForTest();
+    await primeStoredCredentials({ read: async () => { throw 'a string, not an Error'; } });
+    assert.equal(getStoredCredentialsStatus().state, 'failed');
+  });
+
+  it('never throws, and a failed read is not retried by the next caller', async () => {
+    const read = counting(async () => { throw coded('SECURE_STORE_FAILED', 'nope'); });
+    await primeStoredCredentials({ read });
+    await primeStoredCredentials({ read });
+    assert.equal(read.calls.length, 1);
+  });
+
+  it('uses the real reader through injected deps: nothing stored -> empty, backend from the platform', async () => {
+    const runs = [];
+    const deps = {
+      platform: 'darwin',
+      exists: () => true,
+      run: async (a) => { runs.push(a); return { code: 44, stdout: '', stderr: '' }; },
+    };
+    await primeStoredCredentials({ configDir: '/tmp/never-used', deps });
+    assert.equal(runs.length, 1);
+    assert.deepEqual(getStoredCredentialsStatus(), { state: 'empty', backend: 'keychain', reason: null });
+  });
+
+  it('getStoredCredentialsStatus never contains a credential value, in any state', async () => {
+    const needles = Object.values(FAKE).filter((v) => v !== 'direct-login');
+    const states = [
+      () => primeStoredCredentials({ read: async () => FAKE }),
+      () => primeStoredCredentials({ read: async () => null }),
+      () => primeStoredCredentials({ read: async () => { throw coded('SECURE_STORE_UNAVAILABLE', 'no store here'); } }),
+      () => primeStoredCredentials({ read: async () => { throw coded('SECURE_STORE_UNREADABLE', 'cannot decrypt'); } }),
+      () => primeStoredCredentials({ read: async () => { throw coded('SECURE_STORE_FAILED', 'failed'); } }),
+    ];
+    for (const prime of states) {
+      resetStoredCredentialsForTest();
+      await prime();
+      const text = JSON.stringify(getStoredCredentialsStatus());
+      for (const needle of needles) assert.ok(!text.includes(needle), `status leaked a value in state ${getStoredCredentialsStatus().state}`);
+      assert.deepEqual(Object.keys(getStoredCredentialsStatus()).sort(), ['backend', 'reason', 'state']);
+    }
+  });
+
+  it('setStoredCredentials(creds) loads the slot without any read, and later priming does not read', async () => {
+    const read = counting(async () => null);
+    setStoredCredentials(FAKE, { backend: 'dpapi' });
+    assert.deepEqual(getStoredCredentials(), FAKE);
+    assert.deepEqual(getStoredCredentialsStatus(), { state: 'loaded', backend: 'dpapi', reason: null });
+    await primeStoredCredentials({ read });
+    assert.equal(read.calls.length, 0);
+    assert.deepEqual(getStoredCredentials(), FAKE);
+  });
+
+  it('setStoredCredentials(null) clears the slot and moves the state to empty', async () => {
+    await primeStoredCredentials({ read: async () => FAKE });
+    setStoredCredentials(null);
+    assert.equal(getStoredCredentials(), null);
+    assert.equal(getStoredCredentialsStatus().state, 'empty');
+  });
+
+  it('a set while a read is in flight wins over the read result', async () => {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const pending = primeStoredCredentials({ read: async () => { await gate; return FAKE; } });
+    setStoredCredentials(null);
+    release();
+    await pending;
+    assert.equal(getStoredCredentials(), null);
+    assert.equal(getStoredCredentialsStatus().state, 'empty');
+  });
+
+  it('clearInjectedCredentials leaves the stored slot alone, and the two slots are independent', async () => {
+    await primeStoredCredentials({ read: async () => FAKE });
+    setInjectedCredentials({ authMode: 'byo', cookie: 'brw=1' });
+    clearInjectedCredentials();
+    assert.equal(getInjectedCredentials(), null);
+    assert.deepEqual(getStoredCredentials(), FAKE);
+    assert.equal(getStoredCredentialsStatus().state, 'loaded');
+  });
+});
+
+/**
+ * A process that found nothing must be able to notice credentials saved later
+ * (for example `credentials set` in another terminal) without a restart, but at
+ * most once every STORED_REREAD_INTERVAL_MS. The clock is injected.
+ */
+describe('cred-store: re-reading the secure store', () => {
+  const FAKE = { authMode: 'direct-login', email: 'user@example.test', password: 'not-a-real-password' };
+  const coded = (code, message) => Object.assign(new Error(message), { code });
+  let t;
+  const now = () => t;
+  let reads;
+  let answer;
+  const read = async () => { reads += 1; const a = answer; if (a instanceof Error) throw a; return a; };
+
+  beforeEach(() => {
+    t = 1_000_000;
+    reads = 0;
+    answer = null;
+    resetStoredCredentialsForTest({ read, now });
+  });
+  afterEach(() => { resetStoredCredentialsForTest(); clearInjectedCredentials(); });
+
+  it('the interval is a named constant of 30 seconds', () => {
+    assert.equal(STORED_REREAD_INTERVAL_MS, 30_000);
+  });
+
+  it('empty: a second call inside 30 s does not read; after 30 s it reads once and picks up newly stored credentials', async () => {
+    await primeStoredCredentials();
+    assert.equal(reads, 1);
+    assert.equal(getStoredCredentialsStatus().state, 'empty');
+
+    answer = FAKE; // saved meanwhile from another terminal
+    t += STORED_REREAD_INTERVAL_MS - 1;
+    await primeStoredCredentials();
+    assert.equal(reads, 1, 'read again inside the interval');
+    assert.equal(getStoredCredentials(), null);
+
+    t += 1;
+    await primeStoredCredentials();
+    assert.equal(reads, 2);
+    assert.deepEqual(getStoredCredentials(), FAKE);
+    assert.equal(getStoredCredentialsStatus().state, 'loaded');
+  });
+
+  it('after a re-read that found nothing again, the next read waits another full interval', async () => {
+    await primeStoredCredentials();
+    t += STORED_REREAD_INTERVAL_MS;
+    await primeStoredCredentials();
+    assert.equal(reads, 2);
+    t += STORED_REREAD_INTERVAL_MS - 1;
+    await primeStoredCredentials();
+    assert.equal(reads, 2);
+    t += 1;
+    await primeStoredCredentials();
+    assert.equal(reads, 3);
+  });
+
+  it('unavailable and failed are retried after the interval, not before', async () => {
+    for (const code of ['SECURE_STORE_UNAVAILABLE', 'SECURE_STORE_FAILED']) {
+      resetStoredCredentialsForTest({ read, now });
+      reads = 0;
+      answer = coded(code, 'no luck');
+      await primeStoredCredentials();
+      t += STORED_REREAD_INTERVAL_MS - 1;
+      await primeStoredCredentials();
+      assert.equal(reads, 1, code);
+      answer = FAKE;
+      t += 1;
+      await primeStoredCredentials();
+      assert.equal(reads, 2, code);
+      assert.equal(getStoredCredentialsStatus().state, 'loaded');
+    }
+  });
+
+  it('unreadable is never retried automatically', async () => {
+    answer = coded('SECURE_STORE_UNREADABLE', 'cannot decrypt');
+    await primeStoredCredentials();
+    t += 10 * STORED_REREAD_INTERVAL_MS;
+    answer = FAKE;
+    await primeStoredCredentials();
+    assert.equal(reads, 1);
+    assert.equal(getStoredCredentialsStatus().state, 'unreadable');
+  });
+
+  it('loaded is never re-read', async () => {
+    answer = FAKE;
+    await primeStoredCredentials();
+    t += 10 * STORED_REREAD_INTERVAL_MS;
+    answer = null;
+    await primeStoredCredentials();
+    assert.equal(reads, 1);
+    assert.deepEqual(getStoredCredentials(), FAKE);
+  });
+
+  it('concurrent callers still share ONE read, also across the interval boundary', async () => {
+    await primeStoredCredentials();
+    t += STORED_REREAD_INTERVAL_MS;
+    answer = FAKE;
+    await Promise.all([primeStoredCredentials(), primeStoredCredentials(), primeStoredCredentials()]);
+    assert.equal(reads, 2);
+    assert.equal(getStoredCredentialsStatus().state, 'loaded');
+  });
+
+  it('a re-read keeps the old state while it runs (no flicker to not-read)', async () => {
+    await primeStoredCredentials();
+    t += STORED_REREAD_INTERVAL_MS;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const pending = primeStoredCredentials({ read: async () => { await gate; return FAKE; } });
+    assert.equal(getStoredCredentialsStatus().state, 'empty');
+    release();
+    await pending;
+    assert.equal(getStoredCredentialsStatus().state, 'loaded');
+  });
+
+  it('setStoredCredentials(null) counts as a settled read: no re-read inside the interval', async () => {
+    setStoredCredentials(null);
+    await primeStoredCredentials();
+    assert.equal(reads, 0);
   });
 });

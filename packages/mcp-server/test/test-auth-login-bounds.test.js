@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AirtableAuth } from '../src/auth.js';
-import { directLogin } from '../src/direct-login.js';
+import { directLogin, setOptionalImporter } from '../src/direct-login.js';
 import { setInjectedCredentials, clearInjectedCredentials } from '../src/daemon/cred-store.js';
 import { manageDaemon } from '../src/daemon/manage.js';
+import { GUARD_ERROR_CODES } from '../src/login-guard.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
 keepEventLoopAlive();
@@ -132,6 +133,7 @@ beforeEach(() => {
   clearInjectedCredentials();
 });
 afterEach(() => {
+  setOptionalImporter(null);
   for (const k of ENV_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k];
   }
@@ -142,14 +144,18 @@ afterEach(() => {
 const push = (creds) => setInjectedCredentials({ authMode: 'direct-login', ...creds });
 
 /** An AirtableAuth in direct-login mode over a fake Airtable and a fake API transport. */
-function setup() {
-  const c = clock();
-  const airtable = makeAirtable(c);
+function setup({ c = clock(), airtable = makeAirtable(c), realOtp = false, scheduler } = {}) {
   const transport = fakeTransport();
   const auth = new AirtableAuth({
     now: c.now,
-    // The REAL directLogin, but over the fake Airtable.
-    directLogin: (args) => directLogin({ ...args, impitFactory: () => airtable, otpFactory: () => '123456' }),
+    ...(scheduler ? { scheduler } : {}),
+    // The REAL directLogin, but over the fake Airtable. `realOtp` leaves TOTP generation to
+    // the real otpauth package (to meet a malformed secret); otherwise a fixed code.
+    directLogin: (args) => directLogin({
+      ...args,
+      impitFactory: () => airtable,
+      ...(realOtp ? {} : { otpFactory: () => '123456' }),
+    }),
   });
   auth._httpTransport = transport;
   auth._rlSleep = async () => {};
@@ -215,7 +221,7 @@ describe('wrong password: the number of password POSTs is bounded', () => {
     for (let i = 3; i < 50; i++) {
       assert.equal(errors[i].code, 'CREDENTIALS_REJECTED', `call ${i + 1}`);
       assert.match(errors[i].message, /^CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3 times \(last: DIRECT_LOGIN_BAD_CREDENTIALS at /);
-      assert.match(errors[i].message, /Re-enter the credentials in the Airtable Formula extension/);
+      assert.match(errors[i].message, /Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged\.$/);
     }
   });
 
@@ -591,7 +597,7 @@ describe('a failure that cannot fix itself sends the password once, not once per
     for (const e of errors.slice(1)) {
       assert.equal(e.code, 'LOGIN_BLOCKED');
       assert.match(e.message, /^LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials \(DIRECT_LOGIN_2FA_REQUIRED at \d{4}-/);
-      assert.match(e.message, /: DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET \(base32\) for this account\. Fix that, then retry;/);
+      assert.match(e.message, /: DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET \(base32\) for this account\. Save the credentials again in the Airtable Formula extension/);
     }
     assert.equal(auth.getLoginGuardState().state, 'blocked');
 
@@ -650,16 +656,17 @@ describe('a failure that cannot fix itself sends the password once, not once per
 // ─── the breaker heals itself (F4) ───────────────────────────
 
 describe('dead-session breaker: automatic probe after a cooldown', () => {
-  function breakerSetup() {
+  function breakerSetup(mode = 'direct-login') {
+    process.env.AIRTABLE_AUTH_MODE = mode;
     const c = clock();
     const auth = new AirtableAuth({ now: c.now });
     auth._sessionDeadAfter = 3;
     auth._rlSleep = async () => {};
     auth.ensureLoggedIn = async () => {};
-    auth._recoverSession = async () => {};
+    const raw = { calls: 0, recovers: 0, reply: () => ({ status: 401, body: '' }) };
+    auth._recoverSession = async () => { raw.recovers++; };
     auth._credentials = { cookieHeader: 'c=1', csrfToken: 'z' };
     auth.isLoggedIn = true;
-    const raw = { calls: 0, reply: () => ({ status: 401, body: '' }) };
     auth._rawApiCall = async () => { raw.calls++; return raw.reply(); };
     return { c, auth, raw };
   }
@@ -692,7 +699,8 @@ describe('dead-session breaker: automatic probe after a cooldown', () => {
       assert.equal(
         err.message,
         'SESSION_INVALID: Airtable rejected repeated requests even after re-authentication — the login has expired or been blocked. ' +
-        `Re-authenticate (run \`login\`) and retry. An automatic retry will be attempted after ${iso(at + 5 * MINUTE)}.`,
+        'Re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set` and retry. ' +
+        `An automatic retry will be attempted after ${iso(at + 5 * MINUTE)}.`,
       );
     }
     assert.equal(s.raw.calls, calls, 'no request was sent');
@@ -718,15 +726,17 @@ describe('dead-session breaker: automatic probe after a cooldown', () => {
     assert.ok(err.message.includes(`after ${iso(s.c.t + 5 * MINUTE)}.`));
   });
 
-  it('a failed probe re-latches at once (ONE request, not eight) with a doubled cooldown: 10, 20, 30, 30 minutes', async () => {
+  it('a failed probe makes ONE re-login and ONE retry, then re-latches (two requests, not eight) with a doubled cooldown: 10, 20, 30, 30 minutes', async () => {
     const s = breakerSetup();
     await latch(s);
     let expectedWait = 5;
     for (const next of [10, 20, 30, 30]) {
       s.c.t = Date.parse(s.auth.getBreakerRetryAt());   // the moment the cooldown ends
       const before = s.raw.calls;
+      const recovers = s.raw.recovers;
       const err = await outcome(s.auth);
-      assert.equal(s.raw.calls, before + 1, 'exactly one request for the probe');
+      assert.equal(s.raw.calls, before + 2, 'the probe, then exactly one retry after its re-login');
+      assert.equal(s.raw.recovers, recovers + 1, 'exactly one re-login');
       assert.match(err.message, /^SESSION_INVALID: /);
       assert.equal(s.auth.isSessionDead(), true);
       assert.equal(s.auth.getBreakerRetryAt(), iso(s.c.t + next * MINUTE), `next cooldown ${next} min after a ${expectedWait} min one`);
@@ -792,16 +802,55 @@ describe('dead-session breaker: automatic probe after a cooldown', () => {
     s.auth._rawApiCall = async () => { s.raw.calls++; await gate; return { status: 401, body: '' }; };
 
     const before = s.raw.calls;
+    const recoversBefore = s.raw.recovers;
     const probe = outcome(s.auth);
     const second = outcome(s.auth);
     await new Promise((r) => setImmediate(r));
     assert.equal(s.raw.calls, before + 1, 'only the probe is on the wire while it is in flight');
+    assert.equal(s.raw.recovers, recoversBefore, 'and it has not been to re-login yet');
     release();
     const [probeErr, secondErr] = await Promise.all([probe, second]);
     assert.match(probeErr.message, /^SESSION_INVALID/);
     assert.match(secondErr.message, /^SESSION_INVALID: Airtable rejected repeated requests/);
     assert.ok(secondErr.message.includes('An automatic retry will be attempted after'));
-    assert.equal(s.raw.calls, before + 1, 'the second call sent nothing');
+    assert.equal(s.raw.calls, before + 2, 'the probe and its one retry; the second call sent nothing');
+  });
+
+  it('_breakerProbing refuses a call that is NOT serialised behind the probe (fails without the flag)', async () => {
+    // The scheduler normally queues calls, so the flag is only reachable around it (a nested
+    // slot, a custom scheduler). While the probe runs the breaker is un-latched, so without a
+    // check on the flag itself a second call would simply walk through.
+    const passthrough = {
+      runExclusive: (_label, fn) => fn(),
+      onBusyChange: () => () => {},
+      getBusyState: () => ({ busy: false }),
+    };
+    process.env.AIRTABLE_AUTH_MODE = 'direct-login';
+    const c = clock();
+    const auth = new AirtableAuth({ now: c.now, scheduler: passthrough });
+    auth._sessionDeadAfter = 3;
+    auth.ensureLoggedIn = async () => {};
+    auth._recoverSession = async () => {};
+    auth._rlSleep = async () => {};
+    auth._credentials = { cookieHeader: 'c=1', csrfToken: 'z' };
+    let calls = 0;
+    auth._rawApiCall = async () => { calls++; return { status: 401, body: '' }; };
+    await outcome(auth);                                   // latches
+    assert.equal(auth.isSessionDead(), true);
+    c.t = Date.parse(auth.getBreakerRetryAt());
+
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    auth._rawApiCall = async () => { calls++; await gate; return { status: 200, body: '{}' }; };
+    const before = calls;
+    const probe = outcome(auth);
+    const second = outcome(auth);
+    await new Promise((r) => setImmediate(r));
+    release();
+    const [probeErr, secondErr] = await Promise.all([probe, second]);
+    assert.equal(probeErr, null);
+    assert.match(secondErr.message, /^SESSION_INVALID: /);
+    assert.equal(calls, before + 1, 'only the probe went out');
   });
 
   it('an explicit resetSessionHealth() clears the breaker immediately and starts the cooldown over', async () => {
@@ -817,6 +866,388 @@ describe('dead-session breaker: automatic probe after a cooldown', () => {
     s.raw.reply = () => ({ status: 401, body: '' });
     const err = await outcome(s.auth);
     assert.ok(err.message.includes(`after ${iso(s.c.t + 5 * MINUTE)}.`), 'cooldown is back to five minutes');
+  });
+});
+
+// ─── nothing that happens after the password was sent is unbounded ────
+
+describe('a failure after the password POST, whatever it is, is bounded', () => {
+  const BAD_SECRET = 'JBSWY3DPEHPK3PX1'; // "1" is not a base32 character
+
+  /** Capture console output while `fn` runs, so a leaked secret would be seen. */
+  async function capturing(fn) {
+    const lines = [];
+    const real = { error: console.error, log: console.log, warn: console.warn };
+    const grab = (...a) => lines.push(a.map(String).join(' '));
+    console.error = grab; console.log = grab; console.warn = grab;
+    try { return { result: await fn(), lines }; } finally { Object.assign(console, real); }
+  }
+  const ngrams = (secret, n = 4) => Array.from({ length: secret.length - n + 1 }, (_, i) => secret.slice(i, i + n));
+
+  it('a malformed TOTP secret is refused BEFORE any request: fifty calls, zero requests, no character of the secret in any message or log', async () => {
+    const { airtable, auth } = setup({ realOtp: true });
+    push({ ...GOOD, totpSecret: BAD_SECRET });
+    airtable.passwordReply = { status: 302, location: '/2fa/tfaFAKE1' };
+
+    const { result: errors, lines } = await capturing(async () => {
+      const out = [];
+      for (let i = 0; i < 50; i++) out.push(await outcome(auth));
+      return out;
+    });
+
+    assert.equal(airtable.requests.length, 0, 'zero requests, not even GET /login');
+    assert.equal(airtable.passwordPosts.length, 0);
+    assert.equal(errors[0].code, 'DIRECT_LOGIN_TOTP_SECRET_INVALID');
+    assert.equal(errors[0].loginFailureKind, 'blocked');
+    assert.equal(
+      errors[0].message,
+      'DIRECT_LOGIN_TOTP_SECRET_INVALID: the saved TOTP secret is not a valid base32 secret. Save the secret again (the text code shown when 2FA was set up, not a 6-digit code).',
+    );
+    for (const e of errors.slice(1)) assert.equal(e.code, 'LOGIN_BLOCKED');
+
+    const everything = [...errors.map((e) => e.message), ...lines, JSON.stringify(auth.getLoginGuardState())].join('\n');
+    for (const gram of ngrams(BAD_SECRET)) assert.ok(!everything.includes(gram), `no "${gram}" of the secret in any output`);
+    assert.ok(!everything.includes('Invalid character'), "the library's own message is never passed on");
+  });
+
+  it('a valid secret still logs in (the pre-flight does not break 2FA)', async () => {
+    const { airtable, auth } = setup({ realOtp: true });
+    push({ ...GOOD, totpSecret: 'JBSWY3DPEHPK3PXP' });
+    airtable.passwordReply = { status: 302, location: '/2fa/tfaFAKE1' };
+    assert.equal(await outcome(auth), null);
+    assert.equal(airtable.passwordPosts.length, 1);
+    assert.equal(airtable.requests.indexOf('POST /auth/verify2faCode') > airtable.requests.indexOf('POST /auth/login/'), true);
+  });
+
+  it('an arbitrary TypeError after the password POST: fifty calls three minutes apart send 3 password POSTs, back to back 1', async () => {
+    for (const [gap, expected] of [[3 * MINUTE, 3], [0, 1]]) {
+      const { c, airtable, auth } = setup();
+      push(GOOD);
+      const base = airtable.fetch;
+      airtable.fetch = async (url, o) => {
+        const r = await base(url, o);
+        // The answer to the password POST blows up when the flow reads it.
+        return new URL(url).pathname === '/auth/login/'
+          ? { get status() { throw new TypeError('kaboom'); }, headers: r.headers, text: r.text }
+          : r;
+      };
+      const errors = [];
+      for (let i = 0; i < 50; i++) { errors.push(await outcome(auth)); c.advance(gap); }
+      assert.equal(airtable.passwordPosts.length, expected, `gap ${gap / MINUTE} min`);
+      assert.ok(errors.every((e) => e instanceof Error));
+      if (gap) assert.equal(errors.at(-1).code, 'CREDENTIALS_REJECTED', 'unknown is treated as a rejection and latches');
+    }
+  });
+
+  describe('every config code is thrown before any request', () => {
+    const missing = (name) => async (id) => {
+      if (id === name) throw Object.assign(new Error(`Cannot find package '${name}'`), { code: 'ERR_MODULE_NOT_FOUND' });
+      return import(id);
+    };
+    let realFetch; let globalFetchCalls;
+    beforeEach(() => { realFetch = globalThis.fetch; globalFetchCalls = 0; globalThis.fetch = () => { globalFetchCalls++; throw new Error('no network in tests'); }; });
+    afterEach(() => { globalThis.fetch = realFetch; });
+
+    it('DIRECT_LOGIN_OTPAUTH_MISSING (a TOTP secret is saved, otpauth is not installed): fifty calls, zero requests', async () => {
+      setOptionalImporter(missing('otpauth'));
+      const { airtable, auth } = setup({ realOtp: true });
+      push({ ...GOOD, totpSecret: 'JBSWY3DPEHPK3PXP' });
+      const errors = [];
+      for (let i = 0; i < 50; i++) errors.push(await outcome(auth));
+      assert.ok(errors.every((e) => e.code === 'DIRECT_LOGIN_OTPAUTH_MISSING'));
+      assert.equal(errors[0].loginFailureKind, 'config');
+      assert.equal(airtable.requests.length, 0);
+      assert.equal(globalFetchCalls, 0);
+    });
+
+    it('DIRECT_LOGIN_IMPIT_MISSING (AIRTABLE_HTTP_CLIENT=impit, impit is not installed): thrown before any client exists', async () => {
+      setOptionalImporter(missing('impit'));
+      process.env.AIRTABLE_HTTP_CLIENT = 'impit';
+      const err = await directLogin({ credentials: GOOD }).then(() => null, (e) => e);
+      assert.equal(err.code, 'DIRECT_LOGIN_IMPIT_MISSING');
+      assert.equal(err.loginFailureKind, 'config');
+      assert.equal(globalFetchCalls, 0);
+    });
+  });
+});
+
+// ─── the breaker's probe can re-login, once ──────────────────
+
+describe('breaker probe: one guarded re-login', () => {
+  /** A logged-in direct-login session whose cookie then expires; the breaker is latched. */
+  async function expiredAndLatched() {
+    const ctx = setup();
+    push(GOOD);
+    ctx.auth._sessionDeadAfter = 3;
+    assert.equal(await outcome(ctx.auth), null, 'first call logs in (SESSION-1)');
+    ctx.transport.next = (req) => (/SESSION-1(;|$)/.test(req.headers.Cookie || '') ? { status: 401, body: '' } : { status: 200, body: '{}' });
+    ctx.auth._sessionDead = true;
+    ctx.auth._recoveryStreak = 3;
+    ctx.auth._markLatched();
+    return ctx;
+  }
+
+  it('latched + expired cookie + valid credentials: 31 minutes later the probe logs in ONCE and the call succeeds; the breaker is cleared', async () => {
+    const { c, airtable, auth } = await expiredAndLatched();
+    assert.equal(airtable.passwordPosts.length, 1);
+    const before = airtable.requests.length;
+    c.advance(31 * MINUTE);
+    assert.equal(await outcome(auth), null);
+    assert.equal(airtable.passwordPosts.length, 2, 'exactly one more login');
+    assert.equal(airtable.requests.length - before, 4, 'GET /login, getLoginTypeForEmail, POST /auth/login/, GET /');
+    assert.equal(auth.isSessionDead(), false);
+    assert.equal(auth.getBreakerRetryAt(), null);
+    assert.equal(auth._recoveryStreak, 0);
+  });
+
+  it('latched guard: the probe sends no request, re-latches, and the error says why', async () => {
+    const ctx = setup();
+    push(GOOD);
+    const { c, airtable, transport, auth } = ctx;
+    auth._sessionDeadAfter = 4;
+    assert.equal(await outcome(auth), null);
+    // The password was changed at Airtable: the old cookie dies and logins are refused.
+    transport.next = { status: 401, body: '' };
+    airtable.passwordReply = { status: 200, body: '<html>Incorrect email or password</html>' };
+
+    for (let i = 0; i < 3; i++) {
+      c.advance(3 * MINUTE);
+      assert.equal((await outcome(auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
+    }
+    assert.equal(airtable.passwordPosts.length, 4, 'one good login and three rejected ones');
+
+    c.advance(3 * MINUTE);
+    const latchedErr = await outcome(auth);     // the 4th failing call trips the breaker
+    assert.match(latchedErr.message, /^SESSION_INVALID: 4 consecutive auth failures/);
+    assert.match(latchedErr.message, / Login state: CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3 times /);
+    assert.equal(auth.isSessionDead(), true);
+
+    c.advance(31 * MINUTE);
+    const before = airtable.requests.length;
+    const err = await outcome(auth);
+    assert.equal(err.code, 'CREDENTIALS_REJECTED', 'the probe says why: the guard refused the re-login');
+    assert.equal(airtable.requests.length, before, 'no login request');
+    assert.equal(airtable.passwordPosts.length, 4);
+    assert.equal(auth.isSessionDead(), true, 're-latched');
+    assert.equal(auth.getBreakerRetryAt(), new Date(c.t + 10 * MINUTE).toISOString());
+  });
+});
+
+// ─── the breaker text: real reason, right advice ─────────────
+
+describe('breaker messages name the right remedy for the mode and the login state', () => {
+  async function latchedIn(mode, reply = () => ({ status: 401, body: '' })) {
+    process.env.AIRTABLE_AUTH_MODE = mode;
+    const c = clock();
+    const auth = new AirtableAuth({ now: c.now });
+    auth._sessionDeadAfter = 3;
+    auth._rlSleep = async () => {};
+    auth.ensureLoggedIn = async () => {};
+    auth._recoverSession = async () => {};
+    auth._credentials = { cookieHeader: 'c=1', csrfToken: 'z' };
+    auth._rawApiCall = async () => reply();
+    const atLatch = await outcome(auth);
+    const refused = await outcome(auth);
+    return { auth, atLatch, refused };
+  }
+  const retryNote = / An automatic retry will be attempted after \d{4}-\S+Z\.$/;
+
+  for (const [mode, advice] of [
+    ['browser', 'Re-authenticate (run `login`) and retry.'],
+    ['direct-login', 'Re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set` and retry.'],
+    ['byo', 'Paste a fresh cookie (`npx airtable-user-mcp credentials set --mode byo`) and retry.'],
+  ]) {
+    it(`${mode}: the latched error and the one at the moment of latching carry the advice`, async () => {
+      const { atLatch, refused } = await latchedIn(mode);
+      assert.ok(atLatch.message.includes(advice), atLatch.message);
+      assert.ok(refused.message.includes(advice), refused.message);
+      assert.match(refused.message, retryNote);
+      if (mode !== 'browser') assert.doesNotMatch(refused.message, /run `login`/);
+    });
+  }
+
+  it('the throttle latch message is mode-aware too (lower case inside the sentence)', async () => {
+    const { atLatch } = await latchedIn('direct-login', () => ({ status: 429, body: '' }));
+    assert.match(atLatch.message, /Let the limit reset \(wait\), or re-enter the credentials in the Airtable Formula extension or run `npx airtable-user-mcp credentials set`, then retry\./);
+    const byo = await latchedIn('byo', () => ({ status: 429, body: '' }));
+    assert.match(byo.atLatch.message, /or paste a fresh cookie \(`npx airtable-user-mcp credentials set --mode byo`\), then retry\./);
+    const browser = await latchedIn('browser', () => ({ status: 429, body: '' }));
+    assert.match(browser.atLatch.message, /or re-authenticate \(run `login`\), then retry\./);
+  });
+
+  it('with no guard state (nothing failed, or a success) no "Login state" is appended', async () => {
+    const { refused } = await latchedIn('direct-login');
+    assert.doesNotMatch(refused.message, /Login state/);
+  });
+
+  for (const [label, record, expected] of [
+    ['rejected', (g, key) => { for (let i = 0; i < 3; i++) g.recordFailure(key, Object.assign(new Error('DIRECT_LOGIN_BAD_CREDENTIALS: x'), { code: 'DIRECT_LOGIN_BAD_CREDENTIALS', loginFailureKind: 'rejected' })); }, /^LOGIN|CREDENTIALS_REJECTED/],
+    ['blocked', (g, key) => g.recordFailure(key, Object.assign(new Error('DIRECT_LOGIN_2FA_REQUIRED: set it'), { code: 'DIRECT_LOGIN_2FA_REQUIRED', loginFailureKind: 'blocked' })), /LOGIN_BLOCKED: no further/],
+    ['challenged', (g, key) => g.recordFailure(key, Object.assign(new Error('x'), { code: 'DIRECT_LOGIN_CHALLENGED', loginFailureKind: 'challenged' })), /LOGIN_CHALLENGED: Airtable is challenging/],
+    ['backing-off', (g, key) => g.recordFailure(key, Object.assign(new Error('x'), { code: 'DIRECT_LOGIN_NETWORK', loginFailureKind: 'transient' })), /LOGIN_BACKOFF: could not complete/],
+  ]) {
+    it(`appends " Login state: <the guard's message>" while the guard is ${label}`, async () => {
+      process.env.AIRTABLE_AUTH_MODE = 'direct-login';
+      const c = clock();
+      const auth = new AirtableAuth({ now: c.now });
+      auth._sessionDeadAfter = 3;
+      auth._rlSleep = async () => {};
+      auth.ensureLoggedIn = async () => {};
+      auth._recoverSession = async () => {};
+      auth._credentials = { cookieHeader: 'c=1', csrfToken: 'z' };
+      auth._rawApiCall = async () => ({ status: 401, body: '' });
+      const key = 'k'.repeat(64);
+      record(auth._loginGuard, key);
+      const expectedText = auth._loginGuard.check(key).error.message;
+      await outcome(auth);                                         // latches
+      const refused = await outcome(auth);
+      assert.ok(refused.message.includes(` Login state: ${expectedText}`), refused.message);
+      assert.match(expectedText, expected);
+    });
+  }
+});
+
+// ─── guard errors keep their code on the re-login path ───────
+
+describe('_recoverSession rethrows guard and classified errors unwrapped', () => {
+  it('every code in GUARD_ERROR_CODES (incl. LOGIN_BLOCKED and LOGIN_BUDGET_EXHAUSTED) survives', async () => {
+    assert.deepEqual([...GUARD_ERROR_CODES].sort(), ['CREDENTIALS_REJECTED', 'LOGIN_BACKOFF', 'LOGIN_BLOCKED', 'LOGIN_BUDGET_EXHAUSTED', 'LOGIN_CHALLENGED']);
+    for (const code of GUARD_ERROR_CODES) {
+      const { auth } = setup();
+      auth._loginGuarded = async () => { throw Object.assign(new Error(`${code}: reason`), { code }); };
+      const err = await auth._recoverSession().then(() => null, (e) => e);
+      assert.equal(err.code, code);
+      assert.doesNotMatch(err.message, /SESSION_INVALID/);
+    }
+  });
+
+  it('LOGIN_BLOCKED from the real guard, after a 2FA account without a secret', async () => {
+    const { auth, airtable } = setup();
+    push(GOOD);
+    airtable.passwordReply = { status: 302, location: '/2fa/tfaFAKE1' };
+    assert.equal((await auth._recoverSession().then(() => null, (e) => e)).code, 'DIRECT_LOGIN_2FA_REQUIRED');
+    const second = await auth._recoverSession().then(() => null, (e) => e);
+    assert.equal(second.code, 'LOGIN_BLOCKED');
+    assert.match(second.message, /^LOGIN_BLOCKED: /);
+    assert.equal(airtable.passwordPosts.length, 1);
+  });
+
+  it('DIRECT_LOGIN_TOTP_SECRET_INVALID from the real login, then LOGIN_BLOCKED', async () => {
+    const { auth, airtable } = setup({ realOtp: true });
+    push({ ...GOOD, totpSecret: 'JBSWY3DPEHPK3PX1' });
+    assert.equal((await auth._recoverSession().then(() => null, (e) => e)).code, 'DIRECT_LOGIN_TOTP_SECRET_INVALID');
+    assert.equal((await auth._recoverSession().then(() => null, (e) => e)).code, 'LOGIN_BLOCKED');
+    assert.equal(airtable.requests.length, 0);
+  });
+
+  it('an error nobody classified is still wrapped as SESSION_INVALID (the old behaviour)', async () => {
+    const { auth } = setup();
+    auth._loginGuarded = async () => { throw new Error('some plain failure'); };
+    const err = await auth._recoverSession().then(() => null, (e) => e);
+    assert.match(err.message, /^SESSION_INVALID: direct-login refresh failed — some plain failure/);
+  });
+});
+
+// ─── the budget survives a restart ───────────────────────────
+
+describe('a persisted, credential-free budget shared by every process on one config dir', () => {
+  const budgetFile = () => path.join(tmpHome, 'login-guard.json');
+
+  /** Five rejected attempts: three on one "process", two on the next. */
+  async function spendFive(c) {
+    const first = setup({ c });
+    push(WRONG);
+    for (let i = 0; i < 3; i++) { await outcome(first.auth); c.advance(3 * MINUTE); }
+    assert.equal(first.airtable.passwordPosts.length, 3);
+    // "restart": a new process, same config dir, same credentials, nothing remembered in memory.
+    const second = setup({ c });
+    for (let i = 0; i < 2; i++) { assert.equal((await outcome(second.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS'); c.advance(3 * MINUTE); }
+    assert.equal(second.airtable.passwordPosts.length, 2);
+    return [first, second];
+  }
+
+  it('5 rejected attempts across two instances: the 6th, on a third, is refused without a request', async () => {
+    const c = clock();
+    await spendFive(c);
+    const third = setup({ c });
+    const err = await outcome(third.auth);
+    assert.equal(err.code, 'LOGIN_BUDGET_EXHAUSTED');
+    assert.match(err.message, /^LOGIN_BUDGET_EXHAUSTED: Airtable rejected 5 login attempts from this machine in the last hour\. No further attempts will be made before \d{4}-/);
+    assert.equal(third.airtable.requests.length, 0);
+    // A different credential set cannot spend what is not there either.
+    repush(third.auth, GOOD);
+    assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
+    assert.equal(third.airtable.requests.length, 0);
+  });
+
+  it('the window slides, and a success clears the log', async () => {
+    const c = clock();
+    const start = c.t;
+    await spendFive(c);
+    const third = setup({ c });
+    repush(third.auth, GOOD);
+    c.t = start + 60 * MINUTE - 1;
+    assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
+    c.t = start + 60 * MINUTE;
+    assert.equal(await outcome(third.auth), null, 'one slot is free again; the good password logs in');
+    assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')), { v: 1, rejected: [] }, 'a success clears the log');
+  });
+
+  it('noteUserSuppliedCredentials() clears the in-memory guard (all keys) and the persisted log', async () => {
+    const c = clock();
+    const [, second] = await spendFive(c);
+    const third = setup({ c });
+    assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
+    third.auth.noteUserSuppliedCredentials();
+    assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')).rejected, []);
+    const err = await outcome(third.auth);
+    assert.equal(err.code, 'DIRECT_LOGIN_BAD_CREDENTIALS', 'a real attempt is made again');
+    assert.equal(third.airtable.passwordPosts.length, 1);
+
+    // And a latched key in memory is forgotten too (the same wrong values, saved again).
+    for (let i = 0; i < 2; i++) { c.advance(3 * MINUTE); await outcome(third.auth); }
+    assert.equal((await outcome(third.auth)).code, 'CREDENTIALS_REJECTED');
+    third.auth.noteUserSuppliedCredentials();
+    assert.equal((await outcome(third.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
+    assert.ok(second);
+  });
+
+  it('a corrupt or unreadable file counts as empty, and a failed write never fails a login', async () => {
+    const c = clock();
+    fs.writeFileSync(budgetFile(), 'not json {{{');
+    const a = setup({ c });
+    push(WRONG);
+    assert.equal((await outcome(a.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
+    // The write replaced the junk with a valid file...
+    assert.equal(JSON.parse(fs.readFileSync(budgetFile(), 'utf8')).rejected.length, 1);
+
+    // ...and with a directory where the file should be, reading and writing both fail quietly.
+    fs.rmSync(budgetFile());
+    fs.mkdirSync(budgetFile());
+    const b = setup({ c });
+    c.advance(3 * MINUTE);
+    assert.equal((await outcome(b.auth)).code, 'DIRECT_LOGIN_BAD_CREDENTIALS');
+    // Wrong shapes are empty too.
+    fs.rmSync(budgetFile(), { recursive: true });
+    for (const junk of ['[]', '{"v":2,"rejected":[1]}', '{"v":1,"rejected":"x"}', '{"v":1,"rejected":["a",null,5]}']) {
+      fs.writeFileSync(budgetFile(), junk);
+      const d = setup({ c });
+      assert.notEqual((await outcome(d.auth)).code, 'LOGIN_BUDGET_EXHAUSTED', junk);
+    }
+  });
+
+  it('the file holds the version and timestamps and nothing else (no credential, no hash, no account id)', async () => {
+    const c = clock();
+    await spendFive(c);
+    const text = fs.readFileSync(budgetFile(), 'utf8');
+    const parsed = JSON.parse(text);
+    assert.deepEqual(Object.keys(parsed).sort(), ['rejected', 'v']);
+    assert.equal(parsed.v, 1);
+    assert.equal(parsed.rejected.length, 5);
+    assert.ok(parsed.rejected.every((n) => Number.isFinite(n)));
+    for (const needle of [WRONG.email, WRONG.password, 'example', 'sha', 'usr']) assert.ok(!text.includes(needle), needle);
+    assert.ok(!/[0-9a-f]{32}/.test(text.replace(/[0-9]{13}/g, '')), 'no hash');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(budgetFile()).mode & 0o777, 0o600);
   });
 });
 

@@ -16,7 +16,12 @@
  * Loaders (byo-credentials, direct-login) read this store FIRST, then fall back
  * to env, then file — so with an empty store, behavior is unchanged.
  *
- * Keep this module tiny and dependency-free. Do NOT add persistence or logging.
+ * A SECOND slot (below) holds what was loaded from the operating system's secret
+ * store (src/secure-store.js). It is a memory copy only, filled lazily by
+ * primeStoredCredentials() or by the daemon route after it writes the store.
+ * This module never WRITES the store and never logs a credential.
+ *
+ * Do NOT add persistence or logging of values here.
  *
  * @typedef {Object} InjectedCredentials
  * @property {'byo'|'direct-login'} [authMode]
@@ -26,6 +31,8 @@
  * @property {string} [password]
  * @property {string} [totpSecret]
  */
+
+import { readSecureCredentials } from '../secure-store.js';
 
 /** @type {InjectedCredentials | null} */
 let injected = null;
@@ -103,4 +110,143 @@ export function waitForPushGrace() {
     }
     graceWaiters.add(release);
   });
+}
+
+// ── Secure-store slot ─────────────────────────────────────────────────
+
+/** @type {InjectedCredentials | null} */
+let stored = null;
+/** @type {{ state: string, backend: string | null, reason: string | null }} */
+let storedStatus = { state: 'not-read', backend: null, reason: null };
+/** The read in progress (shared by every caller); null when none is running. */
+let primeInFlight = null;
+/** True once a read settled (or a set replaced it). Only an unsettled slot or a retryable result reads again. */
+let primed = false;
+/** When the last read settled (clock below); gates the re-read of a negative result. */
+let primedAt = 0;
+/** Bumped by every set/reset so a read that was in flight when it happened cannot overwrite it. */
+let storedGeneration = 0;
+/** Test seams: a reader used when primeStoredCredentials is not given one, and the clock. */
+let readerOverride = null;
+let clockOverride = null;
+
+const clock = () => (clockOverride ?? Date.now)();
+
+/**
+ * A process that found nothing must be able to notice credentials saved later (the
+ * user runs `credentials set` in another terminal) without a restart, but a read can
+ * start an OS tool (PowerShell on Windows), so a negative result is re-read at most
+ * this often. `loaded` is never re-read; `unreadable` (the store holds something
+ * broken) is not retried either, only a new save changes that.
+ */
+export const STORED_REREAD_INTERVAL_MS = 30_000;
+const RETRYABLE_STATES = new Set(['empty', 'unavailable', 'failed']);
+
+const BACKEND_BY_PLATFORM = { win32: 'dpapi', darwin: 'keychain', linux: 'secret-service' };
+const MAX_REASON_CHARS = 200;
+
+function backendFor(deps) {
+  return BACKEND_BY_PLATFORM[deps?.platform ?? process.platform] ?? null;
+}
+
+/** First line of an error message. secure-store.js guarantees it holds no secret. */
+function reasonOf(err) {
+  const text = String(err && err.message !== undefined ? err.message : err ?? '');
+  const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+  return line.slice(0, MAX_REASON_CHARS) || null;
+}
+
+function isCredentialObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
+/** @returns {InjectedCredentials | null} a copy of what was loaded from the secure store. */
+export function getStoredCredentials() {
+  return stored ? { ...stored } : null;
+}
+
+/**
+ * Put `creds` in the stored slot (null clears it). The daemon route calls this
+ * after it wrote or deleted the secure store, so memory and store agree without a
+ * second OS read; it also counts as a settled read.
+ *
+ * @param {InjectedCredentials | null | undefined} creds
+ * @param {{ backend?: string | null }} [info]
+ */
+export function setStoredCredentials(creds, info = {}) {
+  storedGeneration += 1;
+  const backend = info.backend ?? storedStatus.backend ?? backendFor();
+  if (isCredentialObject(creds)) {
+    stored = { ...creds };
+    storedStatus = { state: 'loaded', backend, reason: null };
+  } else {
+    stored = null;
+    storedStatus = { state: 'empty', backend, reason: null };
+  }
+  primed = true;
+  primedAt = clock();
+}
+
+/**
+ * Load the secure store into the stored slot. ONE shared read per process while
+ * the result is `loaded` or `unreadable`; after `empty`, `unavailable` or `failed`
+ * a later call reads again, but no more often than STORED_REREAD_INTERVAL_MS.
+ * Concurrent callers share one read; a call that does not read returns the settled
+ * status at once. Never throws.
+ */
+export function primeStoredCredentials({ configDir, deps, read, now } = {}) {
+  if (primeInFlight) return primeInFlight;
+  const at = now ?? clock;
+  if (primed && (!RETRYABLE_STATES.has(storedStatus.state) || at() - primedAt < STORED_REREAD_INTERVAL_MS)) {
+    return Promise.resolve(getStoredCredentialsStatus());
+  }
+  const generation = storedGeneration;
+  const reader = read ?? readerOverride ?? readSecureCredentials;
+  const running = (async () => {
+    await null; // `running` must be assigned before this body can finish (a reader may throw synchronously)
+    let next;
+    try {
+      const result = await reader({ configDir, deps });
+      next = isCredentialObject(result)
+        ? { creds: { ...result }, status: { state: 'loaded', backend: backendFor(deps), reason: null } }
+        : { creds: null, status: { state: 'empty', backend: backendFor(deps), reason: null } };
+    } catch (err) {
+      const state = err?.code === 'SECURE_STORE_UNAVAILABLE' ? 'unavailable'
+        : err?.code === 'SECURE_STORE_UNREADABLE' ? 'unreadable'
+        : 'failed';
+      next = { creds: null, status: { state, backend: backendFor(deps), reason: reasonOf(err) } };
+    }
+    if (generation === storedGeneration) {
+      stored = next.creds;
+      storedStatus = next.status;
+      primed = true;
+      primedAt = at();
+    }
+    if (primeInFlight === running) primeInFlight = null;
+    return getStoredCredentialsStatus();
+  })();
+  primeInFlight = running;
+  return running;
+}
+
+/** What the secure-store slot knows. Never carries a credential value. */
+export function getStoredCredentialsStatus() {
+  return { ...storedStatus };
+}
+
+/**
+ * Tests only: forget the stored slot and its read history. `read` replaces the real
+ * secure-store reader for later primeStoredCredentials() calls that pass none (the
+ * resolvers call it with no arguments), `now` replaces the clock that spaces
+ * re-reads; the next reset removes both.
+ */
+export function resetStoredCredentialsForTest({ read, now } = {}) {
+  storedGeneration += 1;
+  stored = null;
+  storedStatus = { state: 'not-read', backend: null, reason: null };
+  primeInFlight = null;
+  primed = false;
+  primedAt = 0;
+  readerOverride = read ?? null;
+  clockOverride = now ?? null;
 }

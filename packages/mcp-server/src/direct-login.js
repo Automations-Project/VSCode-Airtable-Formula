@@ -33,9 +33,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getHomeDir } from './paths.js';
-import { scrapeCsrf, PAGE_HEADERS, isBotChallenge, DAEMON_DELIVERY_HINT } from './byo-credentials.js';
+import { scrapeCsrf, PAGE_HEADERS, isBotChallenge, DAEMON_DELIVERY_HINT, storeUnreadableClause, noticePlaintextFile } from './byo-credentials.js';
 import { scrapeSessionUserId } from './session-user.js';
-import { getInjectedCredentials, waitForPushGrace } from './daemon/cred-store.js';
+import { getInjectedCredentials, getStoredCredentials, primeStoredCredentials, waitForPushGrace } from './daemon/cred-store.js';
 import { getProxyDispatcher, describeFetchError } from './proxy.js';
 
 const BASE = 'https://airtable.com';
@@ -102,11 +102,21 @@ async function classifyPostFailure(res) {
 
 // ── Lazy optional-dependency loaders ────────────────────────────────
 
+// Test seam: how the optional packages are imported. The default is a plain dynamic
+// import; a test swaps it to prove what happens when one is not installed. Setting it
+// (or null to restore) also forgets the cached modules.
+let importOptional = (name) => import(name);
+export function setOptionalImporter(fn) {
+  importOptional = fn || ((name) => import(name));
+  _ImpitClass = null;
+  _OTPAuth = null;
+}
+
 let _ImpitClass = null;
 async function loadImpit() {
   if (_ImpitClass) return _ImpitClass;
   try {
-    const mod = await import('impit');
+    const mod = await importOptional('impit');
     _ImpitClass = mod.Impit || mod.default?.Impit;
     if (!_ImpitClass) throw new Error('the `impit` module did not export `Impit`');
     return _ImpitClass;
@@ -123,7 +133,7 @@ let _OTPAuth = null;
 async function loadOtpAuth() {
   if (_OTPAuth) return _OTPAuth;
   try {
-    const mod = await import('otpauth');
+    const mod = await importOptional('otpauth');
     _OTPAuth = mod.default?.TOTP ? mod.default : mod;
     if (!_OTPAuth?.TOTP) throw new Error('the `otpauth` module did not export TOTP/Secret');
     return _OTPAuth;
@@ -170,11 +180,24 @@ async function makeHttpClient(impitFactory) {
   };
 }
 
+/**
+ * One code from the saved secret. otpauth missing is DIRECT_LOGIN_OTPAUTH_MISSING
+ * ('config'); a secret that cannot produce a code is DIRECT_LOGIN_TOTP_SECRET_INVALID
+ * ('blocked'). The library's own message is NEVER passed on: it can quote a character
+ * of the secret ("Invalid character found: 1").
+ */
 async function generateTotp(secret, otpFactory) {
-  if (otpFactory) return otpFactory(secret);
-  const OTPAuth = await loadOtpAuth();
-  const totp = new OTPAuth.TOTP({ secret: OTPAuth.Secret.fromBase32(secret) });
-  return totp.generate();
+  try {
+    if (otpFactory) return await otpFactory(secret);
+    const OTPAuth = await loadOtpAuth();
+    const totp = new OTPAuth.TOTP({ secret: OTPAuth.Secret.fromBase32(secret) });
+    return totp.generate();
+  } catch (err) {
+    if (err?.code === 'DIRECT_LOGIN_OTPAUTH_MISSING') throw err;
+    throw loginError('blocked', 'DIRECT_LOGIN_TOTP_SECRET_INVALID',
+      'DIRECT_LOGIN_TOTP_SECRET_INVALID: the saved TOTP secret is not a valid base32 secret. ' +
+      'Save the secret again (the text code shown when 2FA was set up, not a 6-digit code).');
+  }
 }
 
 // ── Cookie-jar helpers ──────────────────────────────────────────────
@@ -335,51 +358,99 @@ async function readBody(res) {
 
 // ── Credential resolution ───────────────────────────────────────────
 
-function resolveCredentials({ email, password, totpSecret }) {
-  // Priority: injected in-memory store (daemon runtime channel — cred-store.js)
-  // → explicit params → env (AIRTABLE_EMAIL/PASSWORD/TOTP_SECRET) → login.json.
-  // The injected store is in-memory only (never env/disk) and empty for stdio,
-  // so the env/file path is unchanged when nothing is injected.
+const nonEmpty = (v) => (typeof v === 'string' && v ? v : undefined);
+
+function resolveCredentials({ email, password, totpSecret }, { stored: useStored = true, file: useFile = true } = {}) {
+  // Priority, decided per field: injected in-memory store (daemon runtime channel —
+  // cred-store.js) → explicit params → env (AIRTABLE_EMAIL/PASSWORD/TOTP_SECRET) →
+  // the stored slot (what the operating system's secret store held, loaded by
+  // resolveCredentialsWithGrace) → login.json (plaintext; still read, never recommended).
+  // `scope` ({ stored, file }, both on by default) is how the asynchronous entry point
+  // leaves a source out of a phase. This function only READS the slots, so it stays
+  // synchronous for callers that cannot await. The injected store is
+  // in-memory only (never env/disk) and empty for stdio, so the env/file path is
+  // unchanged when nothing is injected.
   const injected = getInjectedCredentials() || {};
+  const stored = (useStored && getStoredCredentials()) || {};
   let e = injected.email ?? email ?? process.env.AIRTABLE_EMAIL;
   let p = injected.password ?? password ?? process.env.AIRTABLE_PASSWORD;
   let t = injected.totpSecret ?? totpSecret ?? process.env.AIRTABLE_TOTP_SECRET;
+  e = e || nonEmpty(stored.email);
+  p = p || nonEmpty(stored.password);
+  t = t || nonEmpty(stored.totpSecret);
 
-  if (!e || !p) {
+  const file = path.join(getHomeDir(), 'login.json');
+  let usedFile = false;
+  let fileInvalid = false;
+  if ((!e || !p) && useFile) {
     // File fallback: ~/.airtable-user-mcp/login.json { email, password, totpSecret }
-    const file = path.join(getHomeDir(), 'login.json');
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-      e = e || parsed.email;
-      p = p || parsed.password;
-      t = t || parsed.totpSecret;
-    } catch { /* no file / invalid — fall through to the missing-creds error */ }
+    let raw = null;
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { /* no file: fall through to the missing-creds error */ }
+    if (raw !== null) {
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch { fileInvalid = true; }
+      if (parsed && typeof parsed === 'object') {
+        const fromFile = { e: nonEmpty(parsed.email), p: nonEmpty(parsed.password), t: nonEmpty(parsed.totpSecret) };
+        usedFile = Boolean((!e && fromFile.e) || (!p && fromFile.p) || (!t && fromFile.t));
+        e = e || fromFile.e;
+        p = p || fromFile.p;
+        t = t || fromFile.t;
+      }
+    }
   }
 
   if (!e || !p) {
     throw new Error(
-      'DIRECT_LOGIN_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=direct-login needs an email + password. ' +
-      'Set AIRTABLE_EMAIL and AIRTABLE_PASSWORD (and AIRTABLE_TOTP_SECRET for 2FA accounts), ' +
-      `or write ${path.join(getHomeDir(), 'login.json')} as { "email", "password", "totpSecret"? }.` +
-      DAEMON_DELIVERY_HINT
+      'DIRECT_LOGIN_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=direct-login needs an email + password, and none was found. ' +
+      'Save them once with `npx airtable-user-mcp credentials set` (kept in the operating system\'s secret store), ' +
+      'or turn on "Keep credentials for the daemon" in the Airtable Formula extension\'s settings, ' +
+      'or set AIRTABLE_EMAIL and AIRTABLE_PASSWORD (and AIRTABLE_TOTP_SECRET for 2FA accounts) in this process\'s environment.' +
+      DAEMON_DELIVERY_HINT +
+      storeUnreadableClause() +
+      (fileInvalid ? ` (${file} exists but is not valid JSON.)` : '')
     );
   }
+  if (usedFile) noticePlaintextFile(file);
   return { email: e, password: p, totpSecret: t || null };
 }
 
 /**
- * resolveCredentials, but a freshly started daemon gets one chance to receive
- * the editor's credential push (~1 s after start-up) before the call fails.
- * Waits only after a MISSING failure; a second failure propagates unchanged.
+ * Resolve in phases, so a source that costs something is only used when the cheaper
+ * ones came up short (decided per field, as in resolveCredentials):
+ *   a. injected, explicit params and environment only. Complete -> done: a process
+ *      that already has credentials never starts an OS tool;
+ *   b. otherwise load the operating system's secret store (primeStoredCredentials:
+ *      once per process, re-read at most every 30 s after a negative result) and
+ *      include the stored slot;
+ *   c. otherwise include the plaintext login.json (with a one-line stderr notice
+ *      when it is what supplied them) - only after the store was read;
+ *   d. otherwise a freshly started daemon waits for the editor's credential push
+ *      (~1 s after start-up) and runs a-c once more; still missing -> the error.
+ * Only a MISSING failure moves to the next phase; anything else propagates.
  */
 export async function resolveCredentialsWithGrace(params) {
+  const isMissing = (err) => String(err?.message).startsWith('DIRECT_LOGIN_CREDENTIALS_MISSING');
+  const round = async () => {
+    try {
+      return resolveCredentials(params, { stored: false, file: false });
+    } catch (err) {
+      if (!isMissing(err)) throw err;
+    }
+    await primeStoredCredentials();
+    try {
+      return resolveCredentials(params, { stored: true, file: false });
+    } catch (err) {
+      if (!isMissing(err)) throw err;
+    }
+    return resolveCredentials(params, { stored: true, file: true });
+  };
   try {
-    return resolveCredentials(params);
+    return await round();
   } catch (err) {
-    if (!String(err?.message).startsWith('DIRECT_LOGIN_CREDENTIALS_MISSING')) throw err;
-    await waitForPushGrace();
-    return resolveCredentials(params);
+    if (!isMissing(err)) throw err;
   }
+  await waitForPushGrace();
+  return round();
 }
 
 /**
@@ -420,6 +491,11 @@ function indicatesSso(body) {
  */
 export async function directLogin({ email, password, totpSecret, impitFactory, otpFactory, credentials } = {}) {
   const creds = credentials ?? await resolveCredentialsWithGrace({ email, password, totpSecret });
+  // Everything that can fail locally fails BEFORE the first request, so a failure that
+  // needs the user to act can never follow a password POST: a saved TOTP secret must be
+  // able to produce a code now (otpauth installed, secret valid base32), and the HTTP
+  // client must exist.
+  if (creds.totpSecret) await generateTotp(creds.totpSecret, otpFactory);
   const client = await makeHttpClient(impitFactory);
   const jar = new Map();
 

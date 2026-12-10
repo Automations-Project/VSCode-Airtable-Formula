@@ -10,7 +10,10 @@ import {
   CHALLENGED_MAX_MS,
   TRANSIENT_BASE_MS,
   TRANSIENT_MAX_MS,
+  CHALLENGED_LATCH_AT,
+  MAX_LATCHED_KEYS,
 } from '../src/login-guard.js';
+import { createLoginBudget, BUDGET_MAX, BUDGET_WINDOW_MS } from '../src/login-budget.js';
 
 /**
  * LoginGuard policy, per failure kind, on an injected clock (nothing sleeps).
@@ -38,9 +41,9 @@ const challenged = () => failure('challenged', 'DIRECT_LOGIN_CHALLENGED');
 const transient = (code = 'DIRECT_LOGIN_NETWORK', message = 'DIRECT_LOGIN_NETWORK: could not reach Airtable to log in (ECONNREFUSED).') => failure('transient', code, message);
 
 describe('credentialKey', () => {
-  it('is the sha256 hex of email, password and TOTP secret separated by NUL', () => {
-    const expected = crypto.createHash('sha256').update('a@example.test\0pw\0totp').digest('hex');
-    assert.equal(credentialKey({ email: 'a@example.test', password: 'pw', totpSecret: 'totp' }), expected);
+  it('is the sha256 hex of the normalised email, the password and the normalised TOTP secret separated by NUL', () => {
+    const expected = crypto.createHash('sha256').update('a@example.test\0pw\0TOTP').digest('hex');
+    assert.equal(credentialKey({ email: 'a@example.test', password: 'pw', totpSecret: 'TOTP' }), expected);
   });
   it('treats a missing TOTP secret as empty and distinguishes every field', () => {
     const base = { email: 'a@example.test', password: 'pw', totpSecret: null };
@@ -119,7 +122,7 @@ describe('LoginGuard — rejected', () => {
       v.error.message,
       `CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3 times (last: DIRECT_LOGIN_2FA_REJECTED at ${at}). ` +
       'No further login attempts will be made with them, to protect the account from a lockout. ' +
-      'Re-enter the credentials in the Airtable Formula extension (or fix AIRTABLE_EMAIL / AIRTABLE_PASSWORD / AIRTABLE_TOTP_SECRET), then retry.',
+      'Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged.',
     );
   });
 
@@ -136,18 +139,32 @@ describe('LoginGuard — rejected', () => {
 });
 
 describe('LoginGuard — challenged', () => {
-  it('cools down 15 min, doubling per consecutive challenge, capped at 2 h, never latched', () => {
+  it('cools down 15 min, doubling per consecutive challenge (15, 30, 60, 120), and latches on the 5th', () => {
     assert.equal(CHALLENGED_BASE_MS, 15 * MINUTE);
     assert.equal(CHALLENGED_MAX_MS, 120 * MINUTE);
+    assert.equal(CHALLENGED_LATCH_AT, 5);
     const c = clock();
     const g = new LoginGuard({ now: c.now });
-    for (const minutes of [15, 30, 60, 120, 120, 120]) {
+    for (const minutes of [15, 30, 60, 120]) {
       g.recordFailure(KEY, challenged());
       c.advance(minutes * MINUTE - 1);
       assert.equal(g.check(KEY).allowed, false, `still cooling at ${minutes} min - 1 ms`);
       c.advance(1);
       assert.equal(g.check(KEY).allowed, true, `open at ${minutes} min`);
     }
+    g.recordFailure(KEY, challenged());           // the 5th consecutive challenge
+    for (const wait of [0, 3 * 60 * MINUTE, 24 * 60 * MINUTE]) {
+      c.advance(wait);
+      const v = g.check(KEY);
+      assert.equal(v.allowed, false, 'latched for good');
+      assert.equal(v.error.code, 'LOGIN_CHALLENGED');
+      assert.match(v.error.message, / No further attempts will be made automatically; saving the credentials again lifts this\./);
+      assert.doesNotMatch(v.error.message, /Next automatic attempt after/);
+    }
+    assert.deepEqual(
+      { state: g.describe().state, retryAt: g.describe().retryAt },
+      { state: 'challenged', retryAt: null },
+    );
   });
 
   it('LOGIN_CHALLENGED text carries the code and the ISO time of the next attempt', () => {
@@ -172,12 +189,12 @@ describe('LoginGuard — challenged', () => {
 });
 
 describe('LoginGuard — transient', () => {
-  it('backs off 2 s doubling to a 5 minute cap, never latched', () => {
+  it('backs off 2 s doubling to a 30 minute cap, never latched', () => {
     assert.equal(TRANSIENT_BASE_MS, 2 * SECOND);
-    assert.equal(TRANSIENT_MAX_MS, 5 * MINUTE);
+    assert.equal(TRANSIENT_MAX_MS, 30 * MINUTE);
     const c = clock();
     const g = new LoginGuard({ now: c.now });
-    const waits = [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300];
+    const waits = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800, 1800, 1800];
     for (const seconds of waits) {
       g.recordFailure(KEY, transient());
       c.advance(seconds * SECOND - 1);
@@ -237,14 +254,14 @@ describe('LoginGuard — blocked', () => {
       v.error.message,
       `LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials (DIRECT_LOGIN_2FA_REQUIRED at ${at}): ` +
       'DIRECT_LOGIN_2FA_REQUIRED: set AIRTABLE_TOTP_SECRET (base32) for this account. ' +
-      'Fix that, then retry; changing the saved credentials (for example adding the TOTP secret) lifts this at once.',
+      'Save the credentials again in the Airtable Formula extension, or run `npx airtable-user-mcp credentials set`: saving them again lifts this, even when the values are unchanged.',
     );
   });
 
   it('does not double the full stop when the original message ends with one', () => {
     const g = new LoginGuard({ now: clock().now });
     g.recordFailure(KEY, blocked('DIRECT_LOGIN_SSO_UNSUPPORTED', 'DIRECT_LOGIN_SSO_UNSUPPORTED: this account uses SSO.'));
-    assert.match(g.check(KEY).error.message, /uses SSO\. Fix that, then retry;/);
+    assert.match(g.check(KEY).error.message, /uses SSO\. Save the credentials again in the Airtable Formula extension/);
   });
 
   it('adding the TOTP secret is a different credential set with a clean slate', () => {
@@ -267,7 +284,22 @@ describe('LoginGuard — blocked', () => {
   });
 });
 
-describe('LoginGuard — config and unclassified failures never block', () => {
+describe('LoginGuard — an error nobody classified is treated as a rejection', () => {
+  it('three spaced attempts, then latched: unknown is the safe case, not the unbounded one', () => {
+    const c = clock();
+    const g = new LoginGuard({ now: c.now });
+    g.recordFailure(KEY, new TypeError('something nobody expected'));
+    assert.equal(g.check(KEY).error.code, 'LOGIN_BACKOFF');
+    c.advance(15 * SECOND);
+    g.recordFailure(KEY, new Error('again'));
+    c.advance(2 * MINUTE);
+    g.recordFailure(KEY, 'not even an Error');
+    assert.equal(g.check(KEY).error.code, 'CREDENTIALS_REJECTED');
+    assert.equal(g.describe().lastCode, 'UNKNOWN');
+  });
+});
+
+describe('LoginGuard — config failures never block', () => {
   it('records them for describe() and always allows the next attempt', () => {
     const g = new LoginGuard({ now: clock().now });
     for (let i = 0; i < 20; i++) {
@@ -277,9 +309,6 @@ describe('LoginGuard — config and unclassified failures never block', () => {
     assert.equal(g.describe().failures, 20);
     assert.equal(g.describe().lastCode, 'DIRECT_LOGIN_IMPIT_MISSING');
     assert.equal(g.describe().state, 'ok');
-    g.recordFailure(KEY, new Error('no kind, no code'));
-    assert.deepEqual(g.check(KEY), { allowed: true });
-    assert.equal(g.describe().lastCode, 'UNKNOWN');
   });
 
   it('a config failure does not erase an earlier rejection count', () => {
@@ -318,10 +347,12 @@ describe('LoginGuard — success and isolation', () => {
     assert.equal(g.check(KEY).error.code, 'CREDENTIALS_REJECTED', 'still the rejection, not the challenge');
   });
 
-  it(`remembers at most ${MAX_KEYS} keys: the least recently used is forgotten`, () => {
+  const setKey = (i) => credentialKey({ email: `u${i}@example.test`, password: 'x' });
+
+  it(`remembers at most ${MAX_KEYS} keys that are not latched: the one recorded longest ago is forgotten`, () => {
     assert.equal(MAX_KEYS, 8);
     const g = new LoginGuard({ now: clock().now });
-    const keys = Array.from({ length: 10 }, (_, i) => credentialKey({ email: `u${i}@example.test`, password: 'x' }));
+    const keys = Array.from({ length: 10 }, (_, i) => setKey(i));
     for (const k of keys) g.recordFailure(k, rejected());
     assert.deepEqual(g.check(keys[0]), { allowed: true }, 'oldest evicted');
     assert.deepEqual(g.check(keys[1]), { allowed: true }, 'second oldest evicted');
@@ -332,13 +363,177 @@ describe('LoginGuard — success and isolation', () => {
   it('touching a key again keeps it among the most recent', () => {
     const c = clock();
     const g = new LoginGuard({ now: c.now });
-    const keys = Array.from({ length: 8 }, (_, i) => credentialKey({ email: `u${i}@example.test`, password: 'x' }));
+    const keys = Array.from({ length: 8 }, (_, i) => setKey(i));
     for (const k of keys) g.recordFailure(k, rejected());
     c.advance(MINUTE);
     g.recordFailure(keys[0], rejected()); // now the most recent
-    g.recordFailure(credentialKey({ email: 'new@example.test', password: 'x' }), rejected()); // evicts keys[1]
+    g.recordFailure(setKey(99), rejected()); // evicts keys[1]
     assert.equal(g.check(keys[0]).allowed, false, 'refreshed key survives');
     assert.deepEqual(g.check(keys[1]), { allowed: true }, 'the stalest was evicted');
+  });
+
+  it('a latched or blocked key is never evicted by newer failing sets', () => {
+    const c = clock();
+    const g = new LoginGuard({ now: c.now });
+    const latched = setKey(1000);
+    const blockedKey = setKey(1001);
+    g.recordFailure(latched, rejected()); c.advance(15 * SECOND);
+    g.recordFailure(latched, rejected()); c.advance(2 * MINUTE);
+    g.recordFailure(latched, rejected());
+    g.recordFailure(blockedKey, failure('blocked', 'DIRECT_LOGIN_2FA_REQUIRED'));
+    for (let i = 0; i < 30; i++) g.recordFailure(setKey(i), rejected());
+    c.advance(24 * 60 * MINUTE);
+    assert.equal(g.check(latched).error.code, 'CREDENTIALS_REJECTED');
+    assert.equal(g.check(blockedKey).error.code, 'LOGIN_BLOCKED');
+    assert.deepEqual(g.check(setKey(0)), { allowed: true }, 'ordinary keys are still bounded');
+  });
+
+  it(`keeps up to ${MAX_LATCHED_KEYS} latched keys, then forgets the oldest of them`, () => {
+    assert.equal(MAX_LATCHED_KEYS, 64);
+    const g = new LoginGuard({ now: clock().now });
+    for (let i = 0; i < 66; i++) g.recordFailure(setKey(i), failure('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED'));
+    assert.deepEqual(g.check(setKey(0)), { allowed: true });
+    assert.deepEqual(g.check(setKey(1)), { allowed: true });
+    assert.equal(g.check(setKey(2)).allowed, false);
+    assert.equal(g.check(setKey(65)).allowed, false);
+  });
+});
+
+describe('credentialKey — trivial variants do not buy a fresh budget', () => {
+  const base = { email: 'user@example.test', password: 'Not-A-Real-Password', totpSecret: 'JBSWY3DPEHPK3PXP' };
+  it('trims and lowercases the email', () => {
+    assert.equal(credentialKey({ ...base, email: '  User@Example.TEST ' }), credentialKey(base));
+  });
+  it('removes spaces and dashes from the TOTP secret and uppercases it', () => {
+    assert.equal(credentialKey({ ...base, totpSecret: 'jbsw y3dp-ehpk 3pxp' }), credentialKey(base));
+  });
+  it('uses the password exactly as given', () => {
+    assert.notEqual(credentialKey({ ...base, password: 'not-a-real-password' }), credentialKey(base));
+    assert.notEqual(credentialKey({ ...base, password: 'Not-A-Real-Password ' }), credentialKey(base));
+    assert.notEqual(credentialKey({ ...base, password: ' Not-A-Real-Password' }), credentialKey(base));
+  });
+  it('still tells real differences apart', () => {
+    assert.notEqual(credentialKey({ ...base, email: 'other@example.test' }), credentialKey(base));
+    assert.notEqual(credentialKey({ ...base, totpSecret: 'JBSWY3DPEHPK3PXQ' }), credentialKey(base));
+    assert.notEqual(credentialKey({ ...base, totpSecret: null }), credentialKey(base));
+  });
+});
+
+// ─── the persisted, credential-free budget ───────────────────
+
+/** A budget on an in-memory store, same rules as the file-backed one. */
+function memoryBudget(c) {
+  const store = { log: [], read() { return this.log; }, write(next) { this.log = next; } };
+  return { store, budget: createLoginBudget({ now: c.now, store }) };
+}
+
+describe('LoginGuard + login budget', () => {
+  const keyN = (i) => credentialKey({ email: `u${i}@example.test`, password: 'x' });
+
+  it(`${BUDGET_MAX} rejected/blocked attempts in an hour exhaust it, whatever the credential set`, () => {
+    assert.equal(BUDGET_MAX, 5);
+    assert.equal(BUDGET_WINDOW_MS, 60 * MINUTE);
+    const c = clock();
+    const { budget } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    const first = c.t;
+    for (let i = 0; i < 4; i++) { g.recordFailure(keyN(i), rejected()); c.advance(MINUTE); }
+    assert.deepEqual(g.check(keyN(50)), { allowed: true }, 'four is still fine');
+    g.recordFailure(keyN(4), failure('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED'));
+
+    const v = g.check(keyN(50));
+    assert.equal(v.allowed, false);
+    assert.equal(v.error.code, 'LOGIN_BUDGET_EXHAUSTED');
+    assert.equal(
+      v.error.message,
+      'LOGIN_BUDGET_EXHAUSTED: Airtable rejected 5 login attempts from this machine in the last hour. ' +
+      `No further attempts will be made before ${new Date(first + 60 * MINUTE).toISOString()}, to protect the account from a lockout. ` +
+      'Saving the credentials again in the Airtable Formula extension, or with `npx airtable-user-mcp credentials set`, lifts this at once.',
+    );
+  });
+
+  it('the window slides: one hour after the oldest attempt a slot opens', () => {
+    const c = clock();
+    const { budget } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    const first = c.t;
+    for (let i = 0; i < 5; i++) { g.recordFailure(keyN(i), rejected()); c.advance(MINUTE); }
+    c.t = first + 60 * MINUTE - 1;
+    assert.equal(g.check(keyN(50)).error.code, 'LOGIN_BUDGET_EXHAUSTED');
+    c.t = first + 60 * MINUTE;
+    assert.deepEqual(g.check(keyN(50)), { allowed: true });
+    g.recordFailure(keyN(50), rejected());          // back to 5 in the window
+    assert.equal(g.check(keyN(51)).error.code, 'LOGIN_BUDGET_EXHAUSTED');
+    assert.ok(g.check(keyN(51)).error.message.includes(new Date(first + MINUTE + 60 * MINUTE).toISOString()));
+  });
+
+  it('transient, challenged and config failures do not spend it', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    for (let i = 0; i < 10; i++) {
+      g.recordFailure(keyN(i), transient());
+      g.recordFailure(keyN(i), challenged());
+      g.recordFailure(keyN(i), failure('config', 'DIRECT_LOGIN_IMPIT_MISSING'));
+    }
+    assert.deepEqual(store.log, []);
+  });
+
+  it('an unclassified error counts as a rejection', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    new LoginGuard({ now: c.now, budget }).recordFailure(KEY, new TypeError('x'));
+    assert.equal(store.log.length, 1);
+  });
+
+  it('a success clears the log', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    for (let i = 0; i < 5; i++) g.recordFailure(keyN(i), rejected());
+    assert.equal(g.check(keyN(50)).error.code, 'LOGIN_BUDGET_EXHAUSTED');
+    g.recordSuccess(keyN(50));
+    assert.deepEqual(store.log, []);
+    assert.deepEqual(g.check(keyN(51)), { allowed: true });
+  });
+
+  it('reset() forgets every key and clears the log', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    for (let i = 0; i < 5; i++) g.recordFailure(keyN(i), rejected());
+    g.recordFailure(KEY, failure('blocked', 'DIRECT_LOGIN_2FA_REQUIRED'));
+    g.reset();
+    assert.deepEqual(store.log, []);
+    assert.deepEqual(g.check(KEY), { allowed: true });
+    assert.deepEqual(g.check(keyN(0)), { allowed: true });
+    assert.equal(g.describe().state, 'ok');
+  });
+
+  it('a key that is latched keeps its own, more specific message even when the budget is also exhausted', () => {
+    const c = clock();
+    const { budget } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    for (let i = 0; i < 3; i++) { g.recordFailure(KEY, rejected()); c.advance(3 * MINUTE); }
+    for (let i = 0; i < 3; i++) g.recordFailure(keyN(i), rejected());
+    assert.equal(g.check(KEY).error.code, 'CREDENTIALS_REJECTED');
+  });
+
+  it('no guard message tells the user to restart anything', () => {
+    const c = clock();
+    const { budget } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    const messages = [];
+    for (let i = 0; i < 5; i++) g.recordFailure(keyN(i), rejected());
+    messages.push(g.check(keyN(50)).error.message, g.check(keyN(0)).error.message);
+    g.reset();
+    for (let i = 0; i < 3; i++) { g.recordFailure(KEY, rejected()); c.advance(3 * MINUTE); }
+    messages.push(g.check(KEY).error.message);
+    g.recordFailure(OTHER, failure('blocked', 'DIRECT_LOGIN_2FA_REQUIRED'));
+    messages.push(g.check(OTHER).error.message);
+    for (let i = 0; i < 5; i++) g.recordFailure(keyN(100), challenged());
+    messages.push(g.check(keyN(100)).error.message);
+    for (const m of messages) assert.doesNotMatch(m, /restart/i);
   });
 });
 
