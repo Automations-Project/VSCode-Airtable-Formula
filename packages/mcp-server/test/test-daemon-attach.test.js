@@ -171,7 +171,8 @@ describe('stdio entry heals itself around the shared daemon', () => {
     const client = startClient(home);
     await client.initialize();
     const first = lockPidOf(home);
-    assert.ok(first && alive(first));
+    // The client's stderr says why when it is NOT attached (it then serves in-process).
+    assert.ok(first && alive(first), `the client must be attached to a live daemon before the test kills it (lock pid ${first}); client stderr: ${client.stderr().slice(-600)}`);
 
     process.kill(first); // immediate on Windows; the lockfile stays behind
     const deadline = Date.now() + 10_000;
@@ -192,7 +193,8 @@ describe('stdio entry heals itself around the shared daemon', () => {
     const client = startClient(home);
     await client.initialize();
     const first = lockPidOf(home);
-    assert.ok(first && alive(first));
+    // The client's stderr says why when it is NOT attached (it then serves in-process).
+    assert.ok(first && alive(first), `the client must be attached to a live daemon before the test kills it (lock pid ${first}); client stderr: ${client.stderr().slice(-600)}`);
 
     process.kill(first);
     // The "extension": brings its own daemon up almost at once (a daemon takes 1-3 s to
