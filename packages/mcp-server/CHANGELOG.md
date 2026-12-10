@@ -11,9 +11,12 @@
   Secret Service through `secret-tool` (it must be installed and a Secret Service must be running). The
   macOS and Linux items are keyed by the config directory (account `default` for `~/.airtable-user-mcp`,
   otherwise `home-` plus 16 hex characters of a hash of its path), so a test home or a relocated home never
-  touches the real item. It is opt-in: nothing is stored unless the user turns on the extension setting
-  `airtableFormula.mcp.persistCredentials` ("Keep credentials for the daemon", off by default) or runs
-  `npx airtable-user-mcp credentials set`.
+  touches the real item. On macOS a value is stored as pieces of at most 512 characters under accounts
+  `<key>.<i>`, with a head item `<key>` that holds `v2:<count>:<sha256 of the whole value>`, all written in one
+  `security -i` session: the interactive line length of that tool is limited (and its size could not be
+  verified), so no line is longer than about 600 characters. An item written in the earlier single-item form still reads. It is opt-in: nothing is stored unless the user
+  turns on the extension setting `airtableFormula.mcp.persistCredentials` ("Keep credentials for the daemon",
+  off by default) or runs `npx airtable-user-mcp credentials set`.
 - **What protects a saved secret, and what does not.** On Windows it is DPAPI ciphertext that only your Windows
   account on that machine can decrypt, so a copy of `credentials.secure` is useless anywhere else. On macOS it
   is protected by the login Keychain, and on Linux by whatever your Secret Service (GNOME Keyring, KWallet)
@@ -31,73 +34,115 @@
   process that already has credentials never starts an OS tool, and the plaintext file is read only after the
   store was. The store is read once per process, and while it comes back empty, unavailable or failed it is
   read again at most every 30 s, so credentials saved with `credentials set` in another terminal are noticed
-  without a restart. A daemon started a moment ago still waits up to 10 s for the editor's push before it
-  reports the credentials missing.
-- **`POST /daemon/auth-credentials` takes three optional fields.** `persist: true` also writes the pushed
-  credentials to the secret store; the reply carries `persisted: true` and `store` (the backend), or
-  `persisted: false` and `persistError` (`<CODE>: <first line>`) when the write failed, and the push itself
-  still took effect. `persist: false` deletes the stored copy (`storeCleared`). With `persist` absent no store
-  is touched, which is what an older extension sends. `clear: true` makes the daemon forget what it holds and
-  deletes the stored copy (`{ ok, cleared, storeCleared }`); it cannot be combined with credential fields,
-  `persist` or `userInitiated`. `userInitiated: true` says a person just saved these credentials, and
-  starts the login guard and its persisted budget over (below). A value that is not a boolean is a 400.
-- **`GET /daemon/health` reports where the daemon's credentials stand.** `credentialsInjected` (boolean) and
-  `credentialStore` (`{ state, backend, reason }`, with `state` one of `not-read`, `loaded`, `empty`,
-  `unavailable`, `unreadable`, `failed`). Both come from memory: health is polled constantly and must not start
-  an OS tool. Neither ever carries a value.
+  without a restart. A server that runs in its own process (no daemon) also marks a loaded copy for re-reading
+  when a login it came from was rejected, or its byo cookie was refused (`markStoredCredentialsStale`, the same
+  30 s rule), so credentials saved afterwards are picked up without restarting it. A daemon started a moment
+  ago still waits up to 10 s for the editor's push before it reports the credentials missing.
+- **`POST /daemon/auth-credentials` takes three optional fields, and refuses a push without credentials.**
+  `persist: true` also writes the pushed credentials to the secret store; the reply carries `persisted: true`
+  and `store` (the backend), or `persisted: false` and `persistError` (`<CODE>: <first line>`) when the write
+  failed, and the push itself still took effect. `persist: false` deletes the stored copy (`storeCleared`).
+  With `persist` absent no store is touched, which is what an older extension sends. `clear: true` makes the
+  daemon forget what it holds and deletes the stored copy (`{ ok, cleared, storeCleared }`); it cannot be
+  combined with credential fields, `persist` or `userInitiated`. `userInitiated: true` says a person just saved
+  these credentials; the daemon then forgets the login latches it holds in memory (it does not touch the login
+  limit, below). A value that is not a boolean is a 400. A push that is not a `clear` must carry what its
+  mode needs, as non-blank strings, or it is a 400 before anything changes: `direct-login credentials need
+  email and password`, `byo credentials need cookie`. Anyone who can read `daemon.lock` holds the bearer
+  token, and a push with no credentials used to replace what the daemon held, lift the login guard and, with
+  `persist`, overwrite the saved credentials.
+- **`GET /daemon/health` reports where the daemon's credentials stand.** `credentialsInjected` (boolean, true
+  only when the injected set could log in: an email and a password, or a cookie) and `credentialStore`
+  (`{ state, backend, reason }`, with `state` one of `not-read`, `loaded`, `empty`, `unavailable`,
+  `unreadable`, `failed`). Both come from memory: health is polled constantly and must not start an OS tool.
+  Neither ever carries a value.
 - **`npx airtable-user-mcp credentials set | status | clear` manages the saved copy without the editor.**
   `set [--mode direct-login|byo] [--stdin-json]` asks at a prompt that does not echo (the mode defaults to
   `AIRTABLE_AUTH_MODE` when that is `direct-login` or `byo`, else `direct-login`), or with `--stdin-json` reads
   one JSON object from stdin (`{ "email", "password", "totpSecret" }` or `{ "cookie", "csrf" }`), which is the
   form for scripts. It refuses to run when the machine has no secret store (exit 1, naming the reason and the
-  `AIRTABLE_*` alternative), and a running daemon is told in the same call, so the new credentials take
-  effect at once. `status [--json]` prints the backend, whether something is saved and which fields (never a
-  value), which `AIRTABLE_*` variables are set, whether a `login.json` / `credentials.json` exists, and what the
-  running daemon reports; it exits 1 when the saved copy cannot be read. `clear` removes the saved copy and
-  tells a running daemon to forget what it holds. `logout` now removes the saved copy too, and says so.
+  `AIRTABLE_*` alternative). A running daemon is told in the same call, so the new credentials take effect at
+  once; if the daemon refuses them (HTTP 400) nothing is saved; a daemon that predates the store takes them
+  into memory only, and `set` says so (`Saved in <backend> and delivered to the running daemon (an older
+  version, which holds them in memory only and cannot save them itself).`). It ends with `If Airtable rejected
+  earlier login attempts, the server will try again with these within its limit of five failed attempts per
+  hour.`: saving does not reset that limit. `status [--json]` prints the backend, whether something is saved
+  and which fields (never a value), which `AIRTABLE_*` variables are set, whether a `login.json` /
+  `credentials.json` exists, `login attempts: N failed in the last hour` (with the time before which none will
+  be made, when that applies) and what the running daemon reports; it exits 1 when the saved copy cannot be
+  read. `clear` removes the saved copy and tells a running daemon to forget what it holds. `logout` now removes
+  the saved copy too, and says so.
 - **Airtable logins are bounded, and a failed login says which kind of failure it was.** A wrong password used
-  to be sent to Airtable on every tool call. Every direct login now goes through `src/login-guard.js`, which
-  keeps, per credential set and in memory, how the last attempts went. A rejection (`DIRECT_LOGIN_BAD_CREDENTIALS`,
-  `DIRECT_LOGIN_2FA_REJECTED`, `DIRECT_LOGIN_NO_SESSION`, `DIRECT_LOGIN_UNVERIFIED`, or a failure nobody
-  classified) allows a second attempt after 15 s, a third after 2 min and then no more for the life of that
-  process. A block (`DIRECT_LOGIN_SSO_UNSUPPORTED`, `DIRECT_LOGIN_2FA_REQUIRED`,
-  `DIRECT_LOGIN_TOTP_SECRET_INVALID`) stops after the first one; adding a TOTP secret is a different credential
-  set and is tried at once. A challenge from Airtable's bot protection waits 15 min, doubling up to 2 h, and
-  stops after 5 challenges with no successful login in between. A transient failure (network, rate limit, 5xx,
-  a changed page) waits 2 s, doubling up to 30 min, and never stops for good. A missing optional package (`DIRECT_LOGIN_IMPIT_MISSING`,
-  `DIRECT_LOGIN_OTPAUTH_MISSING`) sent nothing and never blocks. What spans processes is a small budget,
-  `<configDir>/login-guard.json`: the times (nothing else: no credential, no hash) of the last rejected or
-  blocked attempts, at most 5 in any hour for the whole config directory, so restarting the daemon does not
-  hand out fresh attempts. Saving the credentials again (in the dashboard, or `credentials set`) starts the
-  guard and the budget over, even when the values are unchanged, and so does one successful login.
-- **New error codes a failing tool call can show.** `CREDENTIALS_REJECTED`: Airtable rejected the saved
-  credentials 3 times and no further attempts will be made until they are saved again. `LOGIN_BLOCKED`: this
-  account cannot log in this way (SSO, 2FA without a TOTP secret, an invalid TOTP secret); the message names the
-  cause. `LOGIN_BACKOFF`: no request was sent because the last attempt was too recent; it says how many
-  seconds to wait, and whether it looked like a rejection or like something temporary. `LOGIN_CHALLENGED`:
-  Airtable's bot protection answered; try `AIRTABLE_HTTP_CLIENT=impit` or `AIRTABLE_AUTH_MODE=browser`.
-  `LOGIN_BUDGET_EXHAUSTED`: 5 attempts from this machine were rejected in the last hour; the message gives the
-  time after which attempts resume. All five are thrown before anything is sent to Airtable. When a login is
-  re-run in the middle of a session, they and the classified `DIRECT_LOGIN_*` failures now reach the caller as
-  they are, instead of inside `SESSION_INVALID: direct-login refresh failed`.
-  New `DIRECT_LOGIN_*` codes: `DIRECT_LOGIN_CHALLENGED` (bot-protection answer to the login POST),
-  `DIRECT_LOGIN_RATE_LIMITED` (HTTP 429), `DIRECT_LOGIN_UPSTREAM_ERROR` (HTTP 5xx), `DIRECT_LOGIN_NETWORK`
+  to be sent to Airtable on every tool call. The bound has two parts. **Persisted, and unconditional:** at most
+  5 failed password submissions in any rolling hour for the whole config directory, counted for every kind of
+  failure once the password was sent, and kept in `<configDir>/login-guard.json` (timestamps and one cooldown
+  time: no credential, no hash). It is shared by every process and survives restarts, and **nothing clears
+  it**: not a successful login, not saving the credentials again, not the CLI. Time is the only way out. A
+  rate limit, an Airtable error or a challenge also stores a cooldown (`notBefore`) there, so a new process
+  continues that wait instead of starting its own. **In memory, per credential set** (`src/login-guard.js`): a
+  rejection (`DIRECT_LOGIN_BAD_CREDENTIALS`, `DIRECT_LOGIN_2FA_REJECTED`, `DIRECT_LOGIN_NO_SESSION`,
+  `DIRECT_LOGIN_UNVERIFIED`, or a failure nobody classified) allows a second attempt after 15 s, a third after
+  2 min and then no more in that process; a block (`DIRECT_LOGIN_SSO_UNSUPPORTED`, `DIRECT_LOGIN_2FA_REQUIRED`,
+  `DIRECT_LOGIN_TOTP_SECRET_INVALID`) stops after the first one, and adding a TOTP secret is a different
+  credential set; a challenge from Airtable's bot protection waits 15 min, doubling up to 2 h, and stops after 5
+  challenges with no successful login in between; a transient failure (network, rate limit, 5xx, a changed
+  page) waits 2 s, doubling up to 30 min, while the password has not been sent, and 30 s, 2 min, 8 min, 30 min
+  once it has, and never stops for good. A failure counts against the hour only if the password was sent
+  (`passwordSent` in `direct-login.js`: from the moment the password POST is issued, including that POST
+  failing on the network); a missing optional package, an invalid TOTP secret, SSO detection and a failed `GET
+  /login` happen before it and do not. **What this means for a user: five wrong tries within an hour, including
+  wrong passwords typed into the editor, stop every login attempt from that machine until the oldest of them is
+  an hour old.** Saving credentials again (`userInitiated`) only clears the in-memory latches of the daemon it
+  reaches, so the server may try again, but always within that limit.
+- **New error codes a failing tool call can show.** The five guard codes are thrown before anything is sent to
+  Airtable, and each ends with what to do. `CREDENTIALS_REJECTED: Airtable rejected the saved credentials 3
+  times (…)`: ends `Do not retry: ask the user to check their Airtable email, password and 2FA secret, and to
+  save them again in the Airtable Formula extension or with the airtable-user-mcp credentials command.`
+  `LOGIN_BLOCKED: no further Airtable login attempts will be made with the saved credentials (<code> at
+  <time>): …`: this account cannot log in this way (SSO, 2FA without a TOTP secret, an invalid TOTP secret);
+  ends `Do not retry: ask the user to fix that and save the credentials again.`
+  `LOGIN_BUDGET_EXHAUSTED: <N> Airtable login attempts from this machine failed in the last hour.`: gives the
+  time before which no attempt is made, says `nothing lifts this earlier` and ends `Do not retry: tell the
+  user, and ask them to check their saved credentials in the meantime.` `LOGIN_CHALLENGED`: Airtable's bot
+  protection answered. While it waits it names the time of the next attempt and suggests
+  `AIRTABLE_HTTP_CLIENT=impit` or `AIRTABLE_AUTH_MODE=browser`; once latched it ends `Do not retry: tell the
+  user that Airtable is challenging logins from this machine; signing in to Airtable in a browser on the same
+  network, or switching to AIRTABLE_AUTH_MODE=browser, usually clears it.` `LOGIN_BACKOFF`: no request was sent
+  because the last attempt was too recent; it says how many seconds to wait and whether the last attempt was
+  rejected or looked temporary, or (a wait another process on this config directory started) `an earlier
+  Airtable login attempt from this machine did not succeed (a rate limit, a server error or a challenge)` with
+  the time of the next attempt. When a login is re-run in the middle of a session, these and the classified
+  `DIRECT_LOGIN_*` failures reach the caller as they are, instead of inside `SESSION_INVALID: direct-login
+  refresh failed`. New `DIRECT_LOGIN_*` codes: `DIRECT_LOGIN_CHALLENGED` (bot-protection answer to the login
+  POST), `DIRECT_LOGIN_RATE_LIMITED` (HTTP 429), `DIRECT_LOGIN_UPSTREAM_ERROR` (HTTP 5xx), `DIRECT_LOGIN_NETWORK`
   (Airtable could not be reached), `DIRECT_LOGIN_TOTP_SECRET_INVALID` (the saved secret is not valid base32).
   The secret store raises `SECURE_STORE_UNAVAILABLE` (this machine has no usable store: no PowerShell 5.1,
   `security` or `secret-tool`, or no Secret Service), `SECURE_STORE_FAILED` (the OS tool failed, timed out or
-  could not write) and `SECURE_STORE_UNREADABLE` (the stored copy is damaged, or belongs to another user or
-  machine: save it again). They appear in `credentials` output, in a push reply's `persistError` and in
-  `manage_daemon action="doctor"`.
+  could not write) and `SECURE_STORE_UNREADABLE` (the stored copy is damaged or incomplete, or belongs to
+  another user or machine: save it again). They appear in `credentials` output, in a push reply's
+  `persistError` and in `manage_daemon action="doctor"`.
 - **`manage_daemon action="doctor"` says what is wrong and what to do.** One call runs eight checks, each
   returning `pass`, `warn`, `fail` or `skip` with a detail and, when it is not a pass, a fix: `lockfile`,
   `daemon`, `spawn-entry` (the file a daemon is started from exists), `version` (daemon against this server),
   `stop-sentinel`, `config` (the daemon's `authMode` / `httpClient` against this process's), `credentials`
-  (which source will supply them, checked in the order above; names the source or the variable, never a value)
-  and `session`. The answer is `{ action, ok, summary, checks }`, with `ok` false when a check failed. It is
-  read-only and sends nothing to Airtable unless `probe: true` is passed, which tests the login for real (in
-  browser mode that can open a browser). It does read the secret store, which can start an OS tool for under a
-  second. For a caller that arrives through the tunnel the same verdicts come back with paths, pids and ports
-  left out.
+  (which source will supply them, checked in the order above; names the source or the variable, never a
+  value) and `session`. The answer is `{ action, ok, summary, checks }`, with `ok` false when a check failed.
+  The `summary` says `All checks passed.` only when every check passed; otherwise it names the failed checks,
+  the warnings and `Not tested: <checks>.`. The fix is chosen by cause (network, rate limit, challenge,
+  rejected credentials, exhausted budget): a proxy or certificate failure says to check `HTTPS_PROXY` /
+  `NODE_EXTRA_CA_CERTS` and that the credentials need not be re-entered, and no fix is a command that saves
+  credentials or restarts anything. In `browser` mode a profile folder that merely exists is a `warn` (it
+  exists after any browser launch, signed in or not); it is a `pass` only with `probe: true`, and the `session`
+  check then tests the login. In `direct-login` mode `session` also reports the persisted login limit
+  (`fail` while it is exhausted, `warn` during a stored cooldown). A plaintext credentials file counts as a
+  source only if it parses and holds what the mode needs; otherwise it is reported as present but unusable.
+  With `AIRTABLE_NO_DAEMON` set (and this process not being the daemon) the `daemon`, `version`,
+  `stop-sentinel` and `config` checks are skipped by configuration: a client that chose to run without the
+  shared daemon is never told to start one. The `version` fix says to restart the daemon only when this process
+  is the daemon. The tool is read-only and sends nothing to Airtable unless `probe: true` is passed, which
+  tests the login for real (in browser mode that can open a browser). It does read the secret store, which can
+  start an OS tool for under a second. For a caller that arrives through the tunnel the same verdicts come
+  back with paths, pids, ports and the stop reason left out.
 - **`manage_daemon action="status"` reports the login guard and the breaker.** `session.login` is the guard's
   state for the credential set last used (`state` is `ok`, `backing-off`, `challenged`, `rejected` or
   `blocked`, with `failures`, `lastCode`, `lastAt` and `retryAt`; no key, no secret), `null` outside
@@ -106,7 +151,8 @@
   `the shared daemon was stopped on purpose (<who>, at <time>)`, from the stop sentinel, and `manage_daemon
   action="doctor"` reports the same facts, with the reason when one was given. When that error is the answer
   to a call that was forwarded to the daemon, the long missing-credentials advice is left out: it would send
-  the model to start a daemon a person stopped.
+  the model to start a daemon a person stopped. The sentence that follows it reads `(This server found no
+  credentials of its own either.)`.
 - **The build smoke covers the daemon's whole lifecycle, and packaging runs it against the VSIX.**
   `scripts/smoke-bundled-daemon.mjs` now continues after the attach: `manage_daemon` status, restart (a new
   pid, and the same client keeps working), stop (the daemon is gone, `daemon.stopped` exists and the client does
@@ -126,29 +172,40 @@
   store holds a copy that could not be decrypted. `BYO_CREDENTIALS_EXPIRED` says to save a fresh cookie with
   `credentials set --mode byo` (or in the extension, or `AIRTABLE_COOKIE`).
 - **`SESSION_INVALID` names the recovery that fits the auth mode and the next automatic try.** In
-  `direct-login` it says to re-enter the credentials in the extension or run `credentials set`; in `byo` to paste
-  a fresh cookie; in `browser` mode it still says to run `login`. While the breaker is latched it ends with
-  `An automatic retry will be attempted after <time>.` and, when the login guard is the one refusing, with
-  `Login state: <the guard's message>`.
+  `direct-login` it says to re-enter the credentials in the extension or with the airtable-user-mcp
+  credentials command; in `byo` to paste a fresh cookie in the extension or with that command; in `browser`
+  mode it still says to run `login`. While the breaker is latched it ends with `An automatic retry will be
+  attempted after <time>.` and, when the login guard is the one refusing, with `Login state: <the guard's
+  message>`.
 - **`DIRECT_LOGIN_NO_CSRF` is classified.** The bot-protection page counts as a challenge; a page that simply
   has no token counts as transient.
+- **A refused login aborts a records job the way `SESSION_INVALID` does.** `sync_base` records jobs stop, with
+  the resume hint, on the guard codes (`CREDENTIALS_REJECTED`, `LOGIN_BLOCKED`, `LOGIN_BUDGET_EXHAUSTED`,
+  `LOGIN_CHALLENGED`, `LOGIN_BACKOFF`), any `DIRECT_LOGIN_*` code and `BYO_CREDENTIALS_EXPIRED`, instead of
+  writing rows as warnings until the breaker latches. These errors reach the caller unwrapped (not as
+  `SESSION_INVALID`), so the abort now matches them by code.
 
 ### Fixed (2026-12-10 — credentials without the editor, bounded logins, `doctor`)
 
-- **A wrong password is no longer sent to Airtable on every tool call.** See the guard above: before it, an
-  agent that retried a failing call fifty times sent the password fifty times, which is how accounts get locked
-  and CAPTCHA walls go up. `resetSessionHealth()` deliberately does not clear the guard, because the records
-  job calls it at the start of every sync.
+- **A wrong password is no longer sent to Airtable on every tool call.** See the login limit above: before it,
+  an agent that retried a failing call fifty times sent the password fifty times, which is how accounts get
+  locked and CAPTCHA walls go up. `resetSessionHealth()` deliberately does not clear the guard, because the
+  records job calls it at the start of every sync.
 - **The dead-session breaker heals.** It latches after `AIRTABLE_SESSION_DEAD_AFTER` consecutive failures
   (default 8) and used to stay latched until the daemon was restarted. After a cooldown of 5 min (doubling per
   failed probe, up to 30 min) the next call is let through as one probe. Any answer below 500 other than 401,
   403 and 429 clears the breaker; 401, 403, 429, a 5xx or no answer at all latches it again with the longer
-  cooldown.
-  Calls that arrive before the cooldown ends, or while the probe runs, are refused without a request.
+  cooldown. Calls that arrive before the cooldown ends, or while the probe runs, are refused without a request.
+- **Credential temp files on Windows are cleaned up.** A crash between writing `credentials.secure.<pid>.<random>.tmp`
+  and renaming it left ciphertext behind, and `credentials clear` removed only a file name the writer never
+  used. Writing or deleting now removes such files that are older than a minute.
 - **Tests that await only an unref'd handle are no longer cancelled on Node 22.** The code under test unrefs
   its own timers and its detached daemon child on purpose; `test/keep-alive.js` holds the event loop open for
   the life of a test file. CI runs Node 22, where the runner cancels such a test (and every test after it in
-  the file); Node 24 does not, which is how these passed locally.
+  the file); Node 24 does not, which is how these passed locally. Separately, a test that constructs
+  `AirtableAuth` or resolves credentials now uses `test/isolate-credentials.js` (a temporary home, the
+  credential variables removed, the secret-store reader stubbed): without it the test read the developer's
+  real credentials and wrote the result of a fake login into the real login budget.
 
 ### Fixed (2026-12-10 — daemon self-heal)
 
@@ -318,22 +375,31 @@ Windsurf — they all run `~/.airtable-user-mcp/start.mjs`) failed every Airtabl
   `npx airtable-user-mcp credentials set`), or supply the credentials another way: `AIRTABLE_EMAIL` /
   `AIRTABLE_PASSWORD` / `AIRTABLE_TOTP_SECRET` or `AIRTABLE_COOKIE` in the client's `env`. `login.json` /
   `credentials.json` in the config directory still work but are discouraged.
-- **The login guard is per process; only the persisted budget spans processes.** The per-credential-set
-  counters live in the memory of the process that runs the logins, so a daemon restart forgets them. What
-  survives is `login-guard.json`: 5 rejected or blocked attempts per rolling hour for the config directory. It
-  counts rejections and blocks only: challenges and transient failures do not spend it (a transient failure is
-  slowed down by its growing wait, not capped in number). Two processes can each read the file before the other
-  writes, so the cap can be exceeded by one attempt per process that races (the `ponytail:` note in
-  `login-budget.js` names a lock file as the fix if that ever matters).
+- **The login limit is rolling and cannot be lifted; a wrong guess costs the whole machine.** At most 5 failed
+  password submissions per rolling hour per config directory (`login-guard.json`), counted for every kind of
+  failure once the password was sent. Nothing clears it, not a success, not saving the credentials again, not
+  the CLI, so five wrong tries, including wrong passwords typed into the editor, stop every login attempt from
+  that machine until the oldest is an hour old. Saving again only clears the in-memory latches of the daemon it
+  reaches. The per-credential-set counters live in the memory of the process that runs the logins, so a restart
+  forgets them; the file is what carries over. Two processes can each read it before the other writes, so the
+  cap can be exceeded by one attempt per process that races (the `ponytail:` note in `login-budget.js` names a
+  lock file as the fix if that ever matters).
 - **How Airtable's answers are classified is conservative and was only tested against fakes.** What counts as a
   bot-protection page (HTTP 403, or a page saying so), as an SSO account or as a rate limit was written from the
   HAR-verified login flow and the existing code; the tests run against fake responses and send nothing to Airtable.
-  Anything unrecognised is treated as a rejection, which means three spaced attempts and then a stop: a
-  response that is really a challenge or a temporary failure can therefore stop logins earlier than it should,
-  and saving the credentials again lifts that.
+  Anything unrecognised is treated as a rejection, which means three spaced attempts and then a stop in that
+  process, and it counts against the hour: a response that is really a challenge or a temporary failure can
+  therefore stop logins earlier than it should.
 - **The macOS and Linux secret-store backends have not been run by a person.** CI runs the tests on Linux, Windows and
   macOS; the cold-start test uses the real store of the machine it runs on and, where there is none (a Linux
-  runner without a Secret Service), checks the missing-credentials message instead.
+  runner without a Secret Service), checks the missing-credentials message instead. The macOS piece layout
+  exists because the interactive line length of `security -i` is limited; it has been exercised on CI only.
+- **An extension older than this feature, used with a new daemon, keeps the user signed in after a sign-out.**
+  Its sign-out restarts the daemon, and the new daemon loads a copy saved earlier by the CLI or by a newer
+  extension from the secret store. Run `npx airtable-user-mcp credentials clear` to remove it.
+- **`ai.autoInstallFiles` and `ai.installScope` remain per-workspace settings by design.** Unlike the
+  `airtableFormula.mcp.*` and `airtableFormula.auth.*` settings (user level only), a repository's settings file can
+  set them; the content they install is the extension's own skill folder.
 - **A daemon runs under the environment of whichever process started it.** One started by an MCP client uses
   that client's launch-time `AIRTABLE_AUTH_MODE` and `AIRTABLE_HTTP_CLIENT`, and an automatic port instead of
   `airtableFormula.mcp.daemonPort` (only the extension's own spawn passes `--port`). The extension re-reads

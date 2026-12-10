@@ -85,7 +85,7 @@ and use airtable-user-mcp `query_records` to read/search data (especially when l
 - **NEVER** call `sync_base` with `mode=apply` — especially with `policy=mirror` plus the confirmation flags — without explicit user confirmation; it mutates (and can delete from) the destination base
 - **NEVER** set `force: true` on `delete_field` before showing the user the returned dependencies
 - **NEVER** call `manage_daemon` with `action=stop`/`restart`/`token_rotate` without explicit user confirmation — you are turning off or re-keying the server carrying this conversation. `action=status` and `action=doctor` are read-only and always safe
-- **NEVER** retry a call that fails with `CREDENTIALS_REJECTED`, `LOGIN_BLOCKED` or `LOGIN_BUDGET_EXHAUSTED` — each retry cannot succeed, and the message says what the user must do. Stop, quote the message to the user, and (if `manage_daemon` is available) call it with `action="doctor"` to see which check failed
+- **NEVER** retry a call that fails with `CREDENTIALS_REJECTED`, `LOGIN_BLOCKED` or `LOGIN_BUDGET_EXHAUSTED` (or a `LOGIN_CHALLENGED` that says `Do not retry`) — each retry cannot succeed, each message ends with what to ask the user, and every failed password submission counts against a limit of five per hour for the whole machine. Stop, tell the user what the message says, and (if `manage_daemon` is available) call it with `action="doctor"` to see which check failed
 - **ALWAYS** validate formulas before creating or updating formula fields
 - **ALWAYS** use read tools to discover IDs — never guess or fabricate Airtable IDs
 - **PREFER** lightweight reads: `list_tables` over `get_base_schema` when only table names are needed

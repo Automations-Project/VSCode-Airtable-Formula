@@ -229,7 +229,7 @@ two browsers on one Airtable profile crash. Each such client prints one stderr l
 [Sharing one daemon across clients](packages/mcp-server/README.md#sharing-one-daemon-across-clients).
 
 The daemon is a separate process that outlives an extension update; when the extension finds one that runs an
-older server than the one it bundles, it restarts it (at most once every 10 minutes).
+older server than the one it bundles, it restarts it (at most once every 10 minutes) when it is the editor's own, that is, it reports the same auth mode, HTTP client and config directory; a daemon another app started gets a warning with a **Restart daemon** button instead.
 
 #### Credentials while the editor is closed
 
