@@ -727,12 +727,11 @@ export class AirtableClient {
 
     this.cache.invalidate(appId);
     const data = await res.json().catch(() => ({}));
-    // fieldType is the type as stored; requestedFieldType (only when it differs) is the alias the caller used.
+    // storedType (only when it differs from the type the caller asked for) is Airtable's internal name.
     return {
       columnId,
       ...data,
-      fieldType: normalized.type,
-      ...(normalized.type !== fieldConfig.type ? { requestedFieldType: fieldConfig.type } : {}),
+      ...(normalized.type !== fieldConfig.type ? { storedType: normalized.type } : {}),
     };
   }
 

@@ -306,3 +306,39 @@ describe('sync-engine path: no validate option', () => {
     assert.deepEqual(posts.map((p) => [p.columnId, p.cellValue]), [['fldSel', 'B'], ['fldMulti', [SEL_A]]]);
   });
 });
+
+describe('single collaborator column is a scalar (user id), multiCollaborator is an array kind', () => {
+  const T = {
+    id: 'tblT',
+    views: [{ id: 'viwFIRST' }],
+    columns: [
+      { id: 'fldOne', name: 'Reviewer', type: 'collaborator' },
+      { id: 'fldMany', name: 'Owners', type: 'multiCollaborator' },
+    ],
+  };
+
+  it('passes a user id on a single collaborator column through unchanged, in update and in create', () => {
+    assert.deepEqual(prepareCells([['fldOne', 'usrAAAAAAAAAAAAAA']], T, { mode: 'update' }).entries, [['fldOne', 'usrAAAAAAAAAAAAAA']]);
+    assert.deepEqual(prepareCells([['fldOne', 'usrAAAAAAAAAAAAAA']], T, { mode: 'create' }).entries, [['fldOne', 'usrAAAAAAAAAAAAAA']]);
+  });
+
+  it('still refuses an array on a single collaborator column in update, with the collaborator message', () => {
+    assert.match(prepareCells([['fldOne', ['usrX']]], T, { mode: 'update' }).error, /Reviewer is a collaborator field: update_records cannot change that kind of cell yet\./);
+  });
+
+  it('keeps refusing multiCollaborator in update (value or array) and lets null clear it', () => {
+    assert.match(prepareCells([['fldMany', ['usrX']]], T, { mode: 'update' }).error, /Owners is a collaborator field/);
+    assert.match(prepareCells([['fldMany', 'usrX']], T, { mode: 'update' }).error, /Owners is a collaborator field/);
+    assert.deepEqual(prepareCells([['fldMany', null]], T, { mode: 'update' }).entries, [['fldMany', null]]);
+  });
+
+  it('updateRecords with validate sends the user id of a single collaborator cell', async () => {
+    const auth = createMockAuth({});
+    const { client } = clientWithTable(auth, T);
+    const result = await client.updateRecords('appT', 'tblT', [
+      { rowId: 'rec1', cellValuesByColumnId: { fldOne: 'usrAAAAAAAAAAAAAA' } },
+    ], { validate: true });
+    assert.equal(result.failed?.length || 0, 0);
+    assert.deepEqual(cellPosts(auth).map(payloadOf).map((p) => [p.columnId, p.cellValue]), [['fldOne', 'usrAAAAAAAAAAAAAA']]);
+  });
+});

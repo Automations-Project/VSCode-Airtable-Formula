@@ -110,7 +110,10 @@ const SELECT_TYPES = new Set(['select', 'singleSelect']);
 const MULTI_SELECT_TYPES = new Set(['multiSelect', 'multipleSelects']);
 const ATTACHMENT_TYPES = new Set(['multipleAttachment', 'multipleAttachments']);
 const LINK_TYPES = new Set(['foreignKey', 'multipleRecordLinks']);
-const COLLABORATOR_TYPES = new Set(['collaborator', 'multiCollaborator', 'multipleCollaborators']);
+// A single `collaborator` cell is a scalar (one user id; the sync engine writes it through updateRecords).
+// Only the multi kinds are arrays. Duplicate still skips both: no recording shows what row/create takes.
+const MULTI_COLLABORATOR_TYPES = new Set(['multiCollaborator', 'multipleCollaborators']);
+const COLLABORATOR_TYPES = new Set(['collaborator', ...MULTI_COLLABORATOR_TYPES]);
 const MAX_CHOICES_LISTED = 20;
 
 const columnLabel = (column) => column.name || column.id;
@@ -165,7 +168,7 @@ function refuseUpdateOfArray(column) {
 }
 
 const isArrayKind = (type) =>
-  MULTI_SELECT_TYPES.has(type) || ATTACHMENT_TYPES.has(type) || LINK_TYPES.has(type) || COLLABORATOR_TYPES.has(type);
+  MULTI_SELECT_TYPES.has(type) || ATTACHMENT_TYPES.has(type) || LINK_TYPES.has(type) || MULTI_COLLABORATOR_TYPES.has(type);
 
 /**
  * Check every cell of one row against the table schema BEFORE any request for the row, and

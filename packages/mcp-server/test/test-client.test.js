@@ -1,5 +1,6 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { AirtableClient } from '../src/client.js';
 
 // Minimal mock auth that records calls and returns configurable responses
@@ -638,21 +639,32 @@ describe('AirtableClient', () => {
     });
 
     // Cosmetic: the reply echoed the alias the caller passed.
-    it('createField returns the stored type, and the alias only when it differs', async () => {
+    it('createField returns the internal stored type as storedType, only when it differs from the requested type', async () => {
       trackingPostForm(successRes);
       const dt = await client.createField('appXXX', 'tblAAA', { name: 'T', type: 'dateTime' });
-      assert.equal(dt.fieldType, 'date');
-      assert.equal(dt.requestedFieldType, 'dateTime');
+      assert.equal(dt.storedType, 'date');
       const url = await client.createField('appXXX', 'tblAAA', { name: 'U', type: 'url' });
-      assert.equal(url.fieldType, 'text');
-      assert.equal(url.requestedFieldType, 'url');
+      assert.equal(url.storedType, 'text');
       const email = await client.createField('appXXX', 'tblAAA', { name: 'E', type: 'email' });
-      assert.equal(email.fieldType, 'text');
-      assert.equal(email.requestedFieldType, 'email');
+      assert.equal(email.storedType, 'text');
+      const single = await client.createField('appXXX', 'tblAAA', { name: 'S', type: 'singleSelect', typeOptions: { choices: [{ name: 'a' }] } });
+      assert.equal(single.storedType, 'select');
       const plain = await client.createField('appXXX', 'tblAAA', { name: 'N', type: 'number', typeOptions: { format: 'integer' } });
-      assert.equal(plain.fieldType, 'number');
-      assert.equal('requestedFieldType' in plain, false);
+      assert.equal('storedType' in plain, false);
+      for (const r of [dt, url, email, single, plain]) {
+        assert.equal('fieldType' in r, false);
+        assert.equal('requestedFieldType' in r, false);
+      }
       assert.match(plain.columnId, /^fld/);
+    });
+
+    it('the create_field reply keeps `type` (what the caller asked for) and adds storedType, never fieldType', () => {
+      const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+      const start = src.indexOf('  async create_field(');
+      const handler = src.slice(start, src.indexOf('  async create_formula_field(', start));
+      assert.match(handler, /created: true,\n\s+fieldId: result\.columnId,\n\s+name,\n\s+type: fieldType,/);
+      assert.match(handler, /result\.storedType \? \{ storedType: result\.storedType \}/);
+      assert.doesNotMatch(handler, /fieldType: result|requestedFieldType/);
     });
 
     it('updateFieldConfig also normalizes dateTime', async () => {

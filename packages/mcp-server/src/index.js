@@ -635,7 +635,7 @@ TYPE OPTIONS by fieldType:
   multipleSelects:        { choices: [{ name: "PC", color: "blue" }, { name: "Xbox", color: "cyan" }], default: ["selXXX"] }
   text / multilineText / checkbox: omit typeOptions entirely — passing {} causes a 422
 
-The reply is { created, fieldId, name, fieldType, requestedFieldType? }: fieldType is the type as stored ("date" for "dateTime", "text" for "url" / "email"); requestedFieldType is the alias you passed and appears only when it differs.
+The reply is { created, fieldId, name, type, storedType? }: type is the type you asked for; storedType is Airtable's internal name for it and appears only when it differs (for example "date" for "dateTime", "text" for "url" / "email", "select" for "singleSelect"). Keep using the names above in later calls, never storedType.
 
 SELECT CHOICES:
   - Pass choices as an array [{ name, color? }] or as an object { selXXX: { name, color? } }.
@@ -2088,8 +2088,8 @@ const handlers = {
         created: true,
         fieldId: result.columnId,
         name,
-        fieldType: result.fieldType,
-        ...(result.requestedFieldType ? { requestedFieldType: result.requestedFieldType } : {}),
+        type: fieldType,
+        ...(result.storedType ? { storedType: result.storedType } : {}),
       },
       result,
       debug,
