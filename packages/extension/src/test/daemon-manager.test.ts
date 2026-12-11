@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -36,29 +36,10 @@ vi.mock('vscode', () => ({
 // and createHttpDefinition is not yet exported from registration.ts (05-07-PLAN.md).
 import { DaemonManager, DAEMON_TOO_OLD_FOR_STORE, describeDaemonConfigMismatch, isDaemonOlder } from '../mcp/daemon-manager.js';
 import { createHttpDefinition } from '../mcp/registration.js';
+import { pinOwnPid, useRealPid } from './own-pid.js';
 
 // Test scaffolds for EXT-01 (HTTP definition duck-type) and EXT-03 (buildDaemonEnv)
 // Requirements: DAEMON-01, DAEMON-03, DAEMON-07, EXT-01, EXT-03
-
-/**
- * A pid no fixture uses. `_sweepOrphans`, `_parseProcessList` and `_killTree` skip
- * `process.pid`, and the tests below feed them made-up pids (1..999999). On a fresh Linux CI
- * runner real pids are small, so the worker's own pid was 5008 and the fixture row with
- * pid 5008 was silently dropped ("expected [ 5007 ] to deeply equal [ 5007, 5008 ]").
- * Call inside a describe that runs that real code on made-up pids; the real pid comes back
- * afterwards. Do NOT use it for describes that need the real pid (lockfiles, `kill(pid, 0)`).
- */
-const PINNED_OWN_PID = 2_000_000_001;
-function pinOwnPid(): void {
-  let saved: PropertyDescriptor | undefined;
-  beforeAll(() => {
-    saved = Object.getOwnPropertyDescriptor(process, 'pid');
-    Object.defineProperty(process, 'pid', { ...saved, value: PINNED_OWN_PID });
-  });
-  afterAll(() => {
-    if (saved) Object.defineProperty(process, 'pid', saved);
-  });
-}
 
 describe('DaemonManager.buildDaemonEnv', () => {
   let tmpDir: string;
@@ -1728,6 +1709,7 @@ describe('describeDaemonConfigMismatch (final-review finding 4)', () => {
 });
 
 describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
+  useRealPid(); // the lockfile names process.pid and is checked for liveness
   let tmpDir: string;
   let dm: InstanceType<typeof DaemonManager>;
   let health: Record<string, unknown> = {};
@@ -2365,6 +2347,7 @@ describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS s
   });
 
   describe('a push is a complete set or no push at all', () => {
+    useRealPid(); // the lockfile names process.pid and is checked for liveness
     // The daemon answers 400 to a non-clear push that lacks what its mode needs, as non-blank strings
     // (direct-login: email AND password; byo: cookie). The extension never sends such a push.
     const authCalls = () => calls.filter(c => c.path === '/daemon/auth-credentials');

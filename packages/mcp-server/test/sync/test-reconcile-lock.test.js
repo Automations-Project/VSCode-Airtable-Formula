@@ -9,6 +9,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { reconcile } from '../../src/sync/records.js';
 import { saveIdmap, loadIdmap, syncDir } from '../../src/sync/idmap.js';
+import { useRealPid } from '../own-pid.js';
+
+// Real-pid liveness: a lock written with our own pid must read as a live holder.
+// No made-up pid reaches code that compares against process.pid, so this file opts out of the
+// suite-wide pin (test/pin-own-pid.mjs).
+useRealPid();
 
 const SRC = 'appSrcLkXXXXXXXXX';
 const DEST = 'appDstLkXXXXXXXXX';

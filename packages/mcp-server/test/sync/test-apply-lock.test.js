@@ -11,6 +11,12 @@ import { MockClient } from './helpers/mock-client.js';
 import { apply, fingerprintSchema, ENGINE_VERSION } from '../../src/sync/index.js';
 import { snapshotBase } from '../../src/sync/snapshot.js';
 import { savePlan, syncDir } from '../../src/sync/idmap.js';
+import { useRealPid } from '../own-pid.js';
+
+// Real-pid liveness: a lock written with our own pid must read as a live holder.
+// No made-up pid reaches code that compares against process.pid, so this file opts out of the
+// suite-wide pin (test/pin-own-pid.mjs).
+useRealPid();
 
 const SRC = 'appSSSSSSSSSSSSSS';
 const DEST = 'appDDDDDDDDDDDDDD';

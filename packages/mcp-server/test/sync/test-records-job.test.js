@@ -8,6 +8,12 @@ import { writeRecordsJobStatus, readRecordsJobStatus } from '../../src/sync/reco
 import { recordsStatus } from '../../src/sync/index.js';
 import { saveIdmap, syncDir } from '../../src/sync/idmap.js';
 import { renderApplyResult } from '../../src/sync/report.js';
+import { useRealPid } from '../own-pid.js';
+
+// Real-pid liveness: job files carry the writing pid and are checked for liveness.
+// No made-up pid reaches code that compares against process.pid, so this file opts out of the
+// suite-wide pin (test/pin-own-pid.mjs).
+useRealPid();
 
 /** A pid guaranteed dead: spawn a no-op node process synchronously — by the time spawnSync
  *  returns it has exited, so its pid no longer maps to a live process. */

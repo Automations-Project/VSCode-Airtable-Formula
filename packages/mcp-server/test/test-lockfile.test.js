@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { acquire, read, release, replace, isStale, getLockfilePath } from '../src/daemon/lockfile.js';
 import { getDaemonStatus, ensureDaemon } from '../src/daemon/launcher.js';
+import { useRealPid } from './own-pid.js';
+
+// Real-pid liveness: lockfiles are written with process.pid and checked for liveness.
+// No made-up pid reaches code that compares against process.pid, so this file opts out of the
+// suite-wide pin (test/pin-own-pid.mjs).
+useRealPid();
 
 let tmpDir;
 
