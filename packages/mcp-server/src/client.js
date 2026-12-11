@@ -391,6 +391,12 @@ function flattenFormatOption(value, fallback) {
   return fallback;
 }
 
+// set_view_cell_wrap sends the request recorded from the web app in April 2026 (which got 200), yet
+// Airtable answers 403 today on grid and gallery views; the cause is unknown, so the request is unchanged.
+const CELL_WRAP_403_NOTE = 'Airtable refused this request although it matches the one recorded from its web app in April 2026; the web app\'s request has probably changed since. This tool is currently not working on at least grid and gallery views.';
+
+const GANTT_REFUSAL = 'Gantt views cannot be created by this tool yet: Airtable does not accept "gantt" as a view type in this request, and the request its web app sends for a Gantt view has not been recorded. Use type "timeline" for a timeline view.';
+
 /** Most dependents listed in one refusal; the rest are counted (`dependentsOmitted`). */
 const MAX_DEPENDENTS = 50;
 
@@ -1323,11 +1329,17 @@ export class AirtableClient {
   /**
    * Create a new view in a table.
    * Verified payload: { tableId, name, type, copyFromViewId?, copyMode?, personalForUserId?, lock? }
-   * View types: "grid", "form", "kanban", "calendar", "gallery", "gantt", "levels" (list)
+   * View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list).
+   * "gantt" is refused before any request: Airtable answers it with 422 "Invalid data", the request its
+   * web app sends for a Gantt view has not been recorded, and mapping it to "timeline" would silently
+   * create a different kind of view.
    */
   async createView(appId, tableId, viewConfig) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
+    if (typeof viewConfig?.type === 'string' && viewConfig.type.trim().toLowerCase() === 'gantt') {
+      throw new Error(GANTT_REFUSAL);
+    }
     // Airtable requires copyFromViewId — resolve first view if not provided
     let copyFromViewId = viewConfig.copyFromViewId || null;
     if (!copyFromViewId) {
@@ -1797,10 +1809,49 @@ export class AirtableClient {
     const res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`moveViewOrViewSection failed (${res.status}): ${errBody}`);
+      const failure = `moveViewOrViewSection failed (${res.status}): ${errBody}`;
+      // A VIEW moved to the top level (no target section) at an index below the number of sections:
+      // the recorded top-level order lists every section first and the ungrouped views after them, so
+      // that index would put the view in front of a section. This is an inference from recorded read
+      // responses, not a recorded failure, so what was asked is sent first and only a refusal with
+      // FAILED_STATE_CHECK is retried, ONCE, at the first slot after the sections.
+      if (!targetViewSectionId && String(viewIdOrViewSectionId).startsWith('viw') && /FAILED_STATE_CHECK/.test(errBody)) {
+        const sectionCount = await this._countViewSections(appId, tableId);
+        if (sectionCount > payload.targetIndex) {
+          const retry = { ...payload, targetIndex: sectionCount };
+          const res2 = await this.auth.postForm(url, this._mutationParams(retry, appId), appId);
+          if (res2.ok) {
+            this.cache.invalidate(appId);
+            const data = await res2.json().catch(() => ({}));
+            return {
+              ...(data && typeof data === 'object' ? data : {}),
+              indexAdjusted: { requestedTargetIndex: payload.targetIndex, targetIndex: sectionCount, sectionCount },
+            };
+          }
+          throw new Error(
+            `${failure} (a second try at index ${sectionCount} failed too.) ` +
+            `At the top level of a table the sections are listed first and the ungrouped views after them, so the first position for an ungrouped view is the number of sections (${sectionCount}).`,
+          );
+        }
+      }
+      throw new Error(failure);
     }
     this.cache.invalidate(appId);
     return res.json();
+  }
+
+  /** How many sidebar sections a table has (read fresh; used only after a refused move). 0 when it cannot be read. */
+  async _countViewSections(appId, tableId) {
+    try {
+      this.cache.invalidate(appId);
+      const table = await this.resolveTable(appId, tableId);
+      const byId = table.viewSectionsById || table.viewSections || {};
+      const n = Object.keys(byId).length;
+      if (n > 0) return n;
+      return (Array.isArray(table.viewOrder) ? table.viewOrder : []).filter((id) => typeof id === 'string' && id.startsWith('vsc')).length;
+    } catch {
+      return 0;
+    }
   }
 
   // ─── View Columns (visibility, ordering, freezing) ────────────
@@ -2017,10 +2068,21 @@ export class AirtableClient {
     assertAirtableId(viewId, 'viewId');
     const url = `https://airtable.com/v0.3/view/${viewId}/updateShouldWrapCellValues`;
     const payload = { shouldWrapCellValues: !!shouldWrapCellValues };
-    const res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
+    let res;
+    try {
+      res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
+    } catch (err) {
+      // The transport throws a permanent 403 as FIELD_FORBIDDEN; the explanation belongs on it as well.
+      if (err?.code === 'FIELD_FORBIDDEN' || /\(403\)/.test(String(err?.message))) {
+        const wrapped = new Error(`${err.message} ${CELL_WRAP_403_NOTE}`, { cause: err });
+        if (err.code) wrapped.code = err.code;
+        throw wrapped;
+      }
+      throw err;
+    }
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`updateShouldWrapCellValues failed (${res.status}): ${errBody}`);
+      throw new Error(`updateShouldWrapCellValues failed (${res.status}): ${errBody}${res.status === 403 ? ` ${CELL_WRAP_403_NOTE}` : ''}`);
     }
     return res.json();
   }

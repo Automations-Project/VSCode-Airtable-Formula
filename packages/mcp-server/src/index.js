@@ -893,7 +893,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   // ── View Tools ──
   {
     name: 'create_view',
-    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "gantt", "levels" (list view).',
+    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list view).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -903,7 +903,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
         name: { type: 'string', description: 'Name for the new view' },
         type: {
           type: 'string',
-          description: 'View type: "grid", "form", "kanban", "calendar", "gallery", "gantt", "levels" (list). Default: "grid".',
+          description: 'View type: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list). Default: "grid".',
         },
         copyFromViewId: {
           type: 'string',
@@ -1080,7 +1080,7 @@ EXAMPLES:
   },
   {
     name: 'reorder_view_fields',
-    description: 'Reorder the fields (columns) displayed in a view. Accepts a partial map: pass only the field IDs you want to move, e.g. `{ "fldX": 1 }` to move fldX to position 1. Other fields keep their relative order. Index 0 is the leftmost position after the primary field. Internally the tool reads the view\'s current columnOrder, applies the moves, and sends the complete map (the underlying internal API rejects single-key inputs with FAILED_STATE_CHECK — user report 2026-04-30 §2.6).',
+    description: 'Reorder the fields (columns) displayed in a view. Accepts a partial map: pass only the field IDs you want to move, e.g. `{ "fldX": 1 }` to move fldX to position 1. Other fields keep their relative order. The number is the field\'s position in the view\'s overall column order (visible and hidden fields together), where the primary field is position 0 and cannot be moved: 1 is the first position after the primary, and 0 is treated as 1. Internally the tool reads the view\'s current columnOrder, applies the moves, and sends the complete map (the underlying internal API rejects single-key inputs with FAILED_STATE_CHECK — user report 2026-04-30 §2.6).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1089,7 +1089,7 @@ EXAMPLES:
         viewId: { type: 'string', description: 'The view ID (e.g. "viwXXX")' },
         fieldOrder: {
           type: 'object',
-          description: 'Map of field IDs to target column indices: { "fldXXX": 0, "fldYYY": 1, "fldZZZ": 2 }. Index 0 is the leftmost position after the primary field.',
+          description: 'Map of field IDs to target positions in the view\'s overall column order: { "fldXXX": 1, "fldYYY": 2, "fldZZZ": 3 }. The primary field is position 0 and cannot be moved; 1 is the first position after the primary; 0 is treated as 1.',
         },
         debug: debugProp,
       },
@@ -1261,7 +1261,8 @@ EXAMPLES:
   - viewId + sectionId: null   → move the view OUT to ungrouped at table-level targetIndex
   - sectionId-as-viewIdOrSectionId + targetIndex → reorder the section among other sections
   - viewId + same section      → reorder the view within its current section
-For section reorders, targetIndex is into the table's top-level mixed viewOrder; for in-section moves, it's into that section's viewOrder.`,
+For section reorders, targetIndex is into the table's top-level mixed viewOrder; for in-section moves, it's into that section's viewOrder.
+At the top level the sections come first and the ungrouped views after them, so the first position for an ungrouped view is the number of sections of the table. When a view is moved out of a section to a lower index and Airtable refuses it (FAILED_STATE_CHECK), the move is retried once at the number of sections, and the reply { moved: true, targetIndex, requestedTargetIndex, note } says so.`,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1270,7 +1271,7 @@ For section reorders, targetIndex is into the table's top-level mixed viewOrder;
         tableId: { type: 'string', description: 'The table ID (tbl-prefixed)' },
         viewIdOrSectionId: { type: 'string', description: 'A view ID (viw...) or section ID (vsc...) to move' },
         targetIndex: { type: 'number', description: 'Destination index (0 = top). Per-section for in-section moves; per-table for section reorders.' },
-        targetSectionId: { type: 'string', description: 'Optional vsc-prefixed section ID to move INTO. Omit (or pass null) to move the view to ungrouped.' },
+        targetSectionId: { type: ['string', 'null'], description: 'Optional vsc-prefixed section ID to move INTO. Omit (or pass null) to move the view to ungrouped.' },
         debug: debugProp,
       },
       required: ['appId', 'tableId', 'viewIdOrSectionId', 'targetIndex'],
@@ -1394,7 +1395,7 @@ For section reorders, targetIndex is into the table's top-level mixed viewOrder;
   },
   {
     name: 'set_view_cell_wrap',
-    description: 'Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis).',
+    description: 'Known issue (2026-12): Airtable currently refuses this request (HTTP 403) on at least grid and gallery views. Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -2512,6 +2513,15 @@ const handlers = {
       appId, tableId, viewIdOrSectionId, targetIndex,
       targetSectionId === null || targetSectionId === undefined ? undefined : targetSectionId,
     );
+    if (result?.indexAdjusted) {
+      const { requestedTargetIndex, targetIndex: usedIndex, sectionCount } = result.indexAdjusted;
+      return ok({
+        moved: true,
+        targetIndex: usedIndex,
+        requestedTargetIndex,
+        note: `At the top level the ${sectionCount} section(s) are listed first and the ungrouped views after them, so index ${requestedTargetIndex} was refused and the view was placed at index ${usedIndex}, the first position after the sections.`,
+      }, result, debug);
+    }
     return ok({ updated: true, viewIdOrSectionId, targetIndex, targetSectionId: targetSectionId ?? null }, result, debug);
   },
 
