@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Fixed — `credentials set` on a machine with no secret store, and two more senders that refuse redirects (2026-12-11)
+
+- **`credentials set` now gives a running daemon its credentials when the machine has no secret store.** On a
+  headless Linux machine without `secret-tool` it exited 1 with "The operating system's secret store is not
+  available here" before it looked for a daemon, so the one command meant to hand credentials to a running daemon
+  delivered nothing. The notes of 2.7.2 described `credentials set` with a daemon running as delivering to the
+  daemon's memory when nothing could be saved: that was true only when the store was available and its write
+  failed, not when there was no store at all. Now, with no store: no healthy daemon means the same refusal as
+  before (exit 1, nothing asked, nothing sent) plus one sentence saying that a running daemon would be handed the
+  credentials; a healthy daemon gets them through `POST /daemon/auth-credentials` with `userInitiated: true` and
+  no `persist` and no `clear` key, the store is never written, and the command prints that nothing was saved, that
+  the daemon holds them in memory only (a restart through `manage_daemon` carries them over; a stop, a crash or a
+  reboot loses them) and the usual note about the login limit, exit 0. A daemon that answers HTTP 400, answers
+  anything else, does not confirm or does not answer within 30 s gives "Nothing was delivered or saved." and exit
+  1. In an interactive session one line before the first prompt says where the credentials will go. The path with
+  an available store is unchanged.
+- **The default daemon request of the CLI (`adminRequest`) and the editor's credential push no longer follow
+  redirects.** Node's `fetch` re-sends the body of a 307/308 to its `Location`, and these two requests carry the
+  credentials; the restart hand-over already refused redirects in 2.7.2. Every sender of credentials to a daemon
+  now does, and a redirect is reported like any failed request (no body, no credential in the message).
+- **README:** the "who sets it" cell of the daemon-memory row now matches this; the headless-Linux paragraph says
+  that `credentials set` gives a running daemon the credentials with no environment variable, and that the server
+  reads exactly `AIRTABLE_EMAIL`, `AIRTABLE_PASSWORD`, `AIRTABLE_TOTP_SECRET` (and `AIRTABLE_COOKIE` /
+  `AIRTABLE_CSRF` for `byo`): a variable with any other name is ignored.
+
 ### Fixed — a daemon restart no longer loses credentials held in memory (2026-12-11)
 
 - **`manage_daemon action="restart"` now hands the credentials held in the daemon's memory to its replacement.**

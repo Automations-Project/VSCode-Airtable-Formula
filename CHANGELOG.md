@@ -6,6 +6,18 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — `credentials set` on a machine with no secret store, and the editor's credential push refuses redirects (2026-12-11)
+
+- **`npx airtable-user-mcp credentials set` now hands the credentials to a running daemon when the machine has no
+  secret store** (headless Linux without `secret-tool`). It used to exit 1 before it looked for the daemon, so
+  nothing was delivered. The notes of the previous release described that case as working; it did not. With no
+  store and no running daemon it still refuses (and now says that a running daemon would be handed the
+  credentials); with a daemon it delivers them to the daemon's memory only (nothing is saved; a restart through
+  the `manage_daemon` tool carries them over, a stop or a reboot loses them) and exits 0.
+- **The editor's credential push to the daemon no longer follows a redirect.** A 307/308 would have made `fetch`
+  re-send the request body, which holds the credentials, to the address in the redirect; a redirect is now a failed
+  push.
+
 ### Fixed — a daemon restart no longer loses credentials held in memory (2026-12-11)
 
 - **`manage_daemon action="restart"` on the daemon now hands the credentials it holds in memory to the replacement**
