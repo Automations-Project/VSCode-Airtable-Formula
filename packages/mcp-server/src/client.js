@@ -387,46 +387,66 @@ function flattenFormatOption(value, fallback) {
   return fallback;
 }
 
-/**
- * Summarize the dependency graph returned by a failed delete_field check.
- * Airtable returns `applicationDependencyGraphEdgesBySourceObjectId` which can
- * be hundreds of KB. Compress it to a usable list per consumer type.
- */
-function summarizeFieldDependencies(details, fieldId) {
-  const edges = details?.applicationDependencyGraphEdgesBySourceObjectId?.[fieldId];
-  if (!Array.isArray(edges)) {
-    // Unknown shape — return a compact stub so callers can still act
-    return { edgeCount: 0, viewGroupings: [], viewSorts: [], viewFilters: [], fields: [], other: [] };
+/** Most dependents listed in one refusal; the rest are counted (`dependentsOmitted`). */
+const MAX_DEPENDENTS = 50;
+
+/** Keep the small scalar keys of one entry of the server's `dependents` list; never a nested graph. */
+function slimDependent(entry) {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(entry)) {
+    if (typeof v === 'string') out[k] = v.length > 200 ? `${v.slice(0, 200)}...` : v;
+    else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v;
   }
-  const viewGroupings = [];
-  const viewSorts = [];
-  const viewFilters = [];
-  const fields = [];
-  const other = [];
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Summarize the refusal details of a failed column destroy (SCHEMA_DEPENDENCIES_VALIDATION_FAILED).
+ * The details hold the server's whole dependency graph (hundreds of edges across the base), so the
+ * result is only what a caller can act on: { dependents, dependentCount, dependentsOmitted?, edgeCounts? }.
+ *
+ *  - When the details carry a `dependents` array (found by key at the top level, never by position) the
+ *    entries come from it, reduced to their small scalar keys, at most `max` of them.
+ *  - Otherwise the edges of this field are read in the shape recorded from a real refusal
+ *    ({ source: { modelId, modelClassName }, destination: { modelId, modelClassName }, edgeType }):
+ *    the column destinations become dependents ({ kind: 'field', id, edgeType }) and every edge is
+ *    counted per edgeType in `edgeCounts`. Edges to views (viewVisibleColumn and the like) exist for
+ *    nearly every field, so they are only counted, never listed.
+ */
+function summarizeFieldDependencies(details, fieldId, max = MAX_DEPENDENTS) {
+  const given = Array.isArray(details?.dependents) ? details.dependents : [];
+  if (given.length > 0) {
+    const slim = given.map(slimDependent).filter(Boolean);
+    const out = { dependents: slim.slice(0, max), dependentCount: slim.length };
+    if (slim.length > max) out.dependentsOmitted = slim.length - max;
+    return out;
+  }
+  const edges = details?.applicationDependencyGraphEdgesBySourceObjectId?.[fieldId];
+  if (!Array.isArray(edges) || edges.length === 0) return { dependents: [], dependentCount: 0 };
+  const edgeCounts = {};
+  const seen = new Map();
   for (const edge of edges) {
-    const kind = edge?.dependencyType || edge?.edgeType || edge?.type || 'unknown';
-    const target = edge?.targetObjectId || edge?.objectId || null;
-    const entry = { targetObjectId: target, dependencyType: kind };
-    if (target && target.startsWith('viw')) {
-      if (/group/i.test(kind)) viewGroupings.push(entry);
-      else if (/sort/i.test(kind)) viewSorts.push(entry);
-      else if (/filter/i.test(kind)) viewFilters.push(entry);
-      else other.push(entry);
-    } else if (target && target.startsWith('fld')) {
-      fields.push(entry);
-    } else {
-      other.push(entry);
+    const edgeType = typeof edge?.edgeType === 'string' ? edge.edgeType : 'unknown';
+    edgeCounts[edgeType] = (edgeCounts[edgeType] || 0) + 1;
+    const id = edge?.destination?.modelId;
+    const cls = String(edge?.destination?.modelClassName || '').toLowerCase();
+    if (typeof id === 'string' && id !== fieldId && !seen.has(id) && (cls === 'column' || id.startsWith('fld'))) {
+      seen.set(id, { kind: 'field', id, edgeType });
     }
   }
-  return {
-    edgeCount: edges.length,
-    viewGroupings,
-    viewSorts,
-    viewFilters,
-    fields,
-    other,
-  };
+  const all = [...seen.values()];
+  const out = { dependents: all.slice(0, max), dependentCount: all.length, edgeCounts };
+  if (all.length > max) out.dependentsOmitted = all.length - max;
+  return out;
 }
+
+/** What force: true does, in one plain sentence (the same promise the tool descriptions make, no more). */
+/** Dependents listed per field when several fields are refused in one delete_fields call. */
+const MAX_ENTRY_DEPENDENTS = 10;
+const FORCE_DELETE_HINT_MANY = 'Fields listed with dependents were refused because other objects depend on them; force: true deletes such fields anyway (the dependents are not deleted and may stop working or show errors).';
+const FORCE_DELETE_HINT = 'force: true deletes the field anyway; the dependents are not deleted and may stop working or show errors.';
+const DEPENDENCY_REFUSAL_REASON = 'Airtable refused to delete this field because other objects depend on it (SCHEMA_DEPENDENCIES_VALIDATION_FAILED).';
 
 /**
  * Airtable Internal API Client.
@@ -748,7 +768,7 @@ export class AirtableClient {
    *
    * Requires expectedName as safety guard.
    */
-  async deleteField(appId, fieldId, expectedName, { force = false } = {}) {
+  async deleteField(appId, fieldId, expectedName, { force = false, debug = false } = {}) {
     const { field } = await this.resolveField(appId, fieldId);
 
     if (field.name !== expectedName) {
@@ -783,18 +803,17 @@ export class AirtableClient {
     }
 
     if (!force) {
-      // Return a summarized dep list so callers can read the response without
-      // wading through hundreds of KB of graph JSON. Full graph still available
-      // via the MCP tool's debug mode.
+      // A short refusal: the dependents, never the server's whole-base graph. The raw details
+      // are returned only when the caller asked for debug (the handler moves them out of the reply).
       const summary = summarizeFieldDependencies(checkBody.error.details, fieldId);
       return {
         deleted: false,
         fieldId,
         name: expectedName,
-        hasDependencies: true,
-        dependencies: summary,
-        rawDependencyGraph: checkBody.error.details,
-        message: 'Field has downstream dependencies. Set force=true to delete anyway.',
+        reason: DEPENDENCY_REFUSAL_REASON,
+        ...summary,
+        hint: FORCE_DELETE_HINT,
+        ...(debug ? { rawDependencyGraph: checkBody.error.details } : {}),
       };
     }
 
@@ -875,6 +894,17 @@ export class AirtableClient {
       }
     }
 
+    const total = fields.length;
+    // Progress after each field the fallback settles one by one, and once at the end. `settledFieldIds`
+    // lists the fields that are final (deleted, or failed for good), so a checkpoint can name what is left.
+    const settle = async () => {
+      if (!onProgress) return;
+      const settledFieldIds = [...succeeded.map((x) => x.fieldId), ...failed.map((x) => x.fieldId)];
+      try {
+        await onProgress({ index: settledFieldIds.length - 1, total, succeeded: succeeded.length, failed: failed.length, settledFieldIds });
+      } catch { /* a checkpoint that cannot be written must not undo a deletion */ }
+    };
+
     // Step 2: Batch-delete each table's fields via destroyMultipleColumns (1-2 calls per table).
     for (const [tableId, tableFields] of byTable) {
       const columnIds = tableFields.map(f => f.fieldId);
@@ -909,12 +939,22 @@ export class AirtableClient {
       const checkBody = await checkRes.json().catch(() => null);
       const isDependencyError = checkBody?.error?.type === 'SCHEMA_DEPENDENCIES_VALIDATION_FAILED';
 
-      if (!isDependencyError || !force) {
-        const errMsg = isDependencyError
-          ? 'Fields have schema dependencies and force=false'
-          : `destroyMultipleColumns failed (${checkRes.status})`;
+      if (!isDependencyError) {
         for (const f of tableFields) {
-          failed.push({ fieldId: f.fieldId, name: f.expectedName, error: errMsg });
+          failed.push({ fieldId: f.fieldId, name: f.expectedName, error: `destroyMultipleColumns failed (${checkRes.status})` });
+        }
+        continue;
+      }
+
+      if (!force) {
+        // The server refuses the batch as a whole, which says nothing about WHICH field has
+        // dependents. A group of one needs no further question; a larger group is asked field by
+        // field so only the fields that really have dependents are reported.
+        if (tableFields.length === 1) {
+          const [f] = tableFields;
+          failed.push(this._refusedFieldEntry(f, summarizeFieldDependencies(checkBody?.error?.details, f.fieldId, MAX_ENTRY_DEPENDENTS)));
+        } else {
+          await this._deleteFieldsOneByOne(appId, tableFields, { succeeded, failed, settle });
         }
         continue;
       }
@@ -950,10 +990,83 @@ export class AirtableClient {
       }
     }
 
-    if (fields.length > 0) {
-      onProgress?.({ index: fields.length - 1, total: fields.length, succeeded: succeeded.length, failed: failed.length });
+    if (fields.length > 0) await settle();
+    const refused = failed.some((f) => f.dependentCount !== undefined);
+    return { succeeded, failed, ...(refused ? { hint: FORCE_DELETE_HINT_MANY } : {}) };
+  }
+
+  /** A failed entry for a field the server refused to delete because of its dependents. */
+  _refusedFieldEntry({ fieldId, expectedName }, summary) {
+    return {
+      fieldId,
+      name: expectedName,
+      error: 'Field has schema dependencies (dependents listed); force=false',
+      ...summary,
+    };
+  }
+
+  /**
+   * One checked delete (the request delete_field sends first). Returns
+   *   { kind: 'deleted' } | { kind: 'refused', details } | { kind: 'failed', error }.
+   * A request that throws is checked against a fresh schema: the field may be gone although the
+   * answer was lost, and it must not be reported as not deleted when it may have been.
+   */
+  async _destroyColumnChecked(appId, { fieldId, expectedName }) {
+    let res;
+    try {
+      res = await this.auth.postForm(
+        `https://airtable.com/v0.3/column/${fieldId}/destroy`,
+        this._mutationParams({ checkSchemaDependencies: true }, appId),
+        appId,
+      );
+    } catch (err) {
+      try {
+        const verified = await this._verifyFieldsDeletion(appId, [{ fieldId, expectedName }]);
+        if (verified.succeeded.length > 0) return { kind: 'deleted' };
+        return { kind: 'failed', error: `column destroy failed: ${err.message}; the field still exists` };
+      } catch (ve) {
+        return { kind: 'failed', error: `column destroy failed: ${err.message}; checking afterwards also failed (${ve.message}), so the field may or may not be deleted` };
+      }
     }
-    return { succeeded, failed };
+    if (res.ok) {
+      this.cache.invalidate(appId);
+      return { kind: 'deleted' };
+    }
+    const body = await res.json().catch(() => null);
+    if (body?.error?.type === 'SCHEMA_DEPENDENCIES_VALIDATION_FAILED') return { kind: 'refused', details: body.error.details };
+    return { kind: 'failed', error: `column destroy failed (${res.status}): ${JSON.stringify(body)?.slice(0, 300)}` };
+  }
+
+  /**
+   * delete_fields without force, after the server refused the batch of one table: ask for each field
+   * on its own. Refused fields are asked again in further passes for as long as a pass deletes at
+   * least one field (a field whose only dependent was another field of this batch can then go); what
+   * is still refused at the end is reported per field with its own dependents.
+   */
+  async _deleteFieldsOneByOne(appId, tableFields, { succeeded, failed, settle }) {
+    let pending = tableFields.map((f) => ({ ...f, details: undefined }));
+    while (pending.length > 0) {
+      const stillRefused = [];
+      let deletedInPass = 0;
+      for (const f of pending) {
+        const r = await this._destroyColumnChecked(appId, f);
+        if (r.kind === 'deleted') {
+          succeeded.push({ fieldId: f.fieldId, name: f.expectedName, deleted: true, forced: false });
+          deletedInPass++;
+          await settle();
+        } else if (r.kind === 'refused') {
+          stillRefused.push({ ...f, details: r.details });
+        } else {
+          failed.push({ fieldId: f.fieldId, name: f.expectedName, error: r.error });
+          await settle();
+        }
+      }
+      if (deletedInPass === 0) {
+        for (const f of stillRefused) failed.push(this._refusedFieldEntry(f, summarizeFieldDependencies(f.details, f.fieldId, MAX_ENTRY_DEPENDENTS)));
+        return;
+      }
+      pending = stillRefused;
+    }
   }
 
   // ─── Formula Validation ───────────────────────────────────────

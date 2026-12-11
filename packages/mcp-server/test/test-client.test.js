@@ -175,7 +175,7 @@ describe('AirtableClient', () => {
 
       const result = await client.deleteField('appXXX', 'fld222', 'Status');
       assert.equal(result.deleted, false);
-      assert.equal(result.hasDependencies, true);
+      assert.equal(result.dependentCount, 0);
       assert.equal(callCount, 1); // Only the check call, no force
     });
 
@@ -846,7 +846,12 @@ describe('AirtableClient', () => {
   });
 
   describe('deleteField dependency summarization', () => {
-    it('summarizes the dependency graph into compact categorized lists', async () => {
+    it('summarizes the dependency graph from the recorded edge shape (source/destination/edgeType)', async () => {
+      const edge = (id, cls, edgeType) => ({
+        source: { modelId: 'fld222', modelClassName: 'column' },
+        destination: { modelId: id, modelClassName: cls },
+        edgeType,
+      });
       mockAuth.postForm = () => ({
         ok: false,
         status: 422,
@@ -856,10 +861,10 @@ describe('AirtableClient', () => {
             details: {
               applicationDependencyGraphEdgesBySourceObjectId: {
                 fld222: [
-                  { targetObjectId: 'viw001', dependencyType: 'viewGroup' },
-                  { targetObjectId: 'viw002', dependencyType: 'viewSort' },
-                  { targetObjectId: 'viw003', dependencyType: 'viewFilter' },
-                  { targetObjectId: 'fld444', dependencyType: 'fieldReference' },
+                  edge('viw001', 'view', 'viewVisibleColumn'),
+                  edge('viw002', 'view', 'viewSort'),
+                  edge('viw003', 'view', 'viewFilters'),
+                  edge('fld444', 'column', 'referencedColumnIdForValue'),
                 ],
               },
             },
@@ -869,14 +874,13 @@ describe('AirtableClient', () => {
       });
 
       const result = await client.deleteField('appXXX', 'fld222', 'Status');
-      assert.equal(result.hasDependencies, true);
-      assert.equal(result.dependencies.edgeCount, 4);
-      assert.equal(result.dependencies.viewGroupings.length, 1);
-      assert.equal(result.dependencies.viewSorts.length, 1);
-      assert.equal(result.dependencies.viewFilters.length, 1);
-      assert.equal(result.dependencies.fields.length, 1);
-      // Raw graph remains available for debug mode consumers
-      assert.ok(result.rawDependencyGraph);
+      assert.equal(result.deleted, false);
+      assert.deepEqual(result.dependents, [{ kind: 'field', id: 'fld444', edgeType: 'referencedColumnIdForValue' }]);
+      assert.deepEqual(result.edgeCounts, { viewVisibleColumn: 1, viewSort: 1, viewFilters: 1, referencedColumnIdForValue: 1 });
+      // The raw graph is only returned with debug
+      assert.equal(result.rawDependencyGraph, undefined);
+      const debugResult = await client.deleteField('appXXX', 'fld222', 'Status', { debug: true });
+      assert.ok(debugResult.rawDependencyGraph);
     });
   });
 

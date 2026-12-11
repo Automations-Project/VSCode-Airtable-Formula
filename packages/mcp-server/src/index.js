@@ -831,7 +831,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   },
   {
     name: 'delete_field',
-    description: 'Delete a field from an Airtable table. Requires fieldId AND expectedName as a safety guard — deletion is refused if the name does not match. ⚠️ Irreversible: deleted field data is permanently lost and cannot be recovered. Always checks downstream dependencies first (formula fields, lookups, rollups referencing this field); returns dependency info without deleting unless force=true.',
+    description: 'Delete a field from an Airtable table. Requires fieldId AND expectedName as a safety guard — deletion is refused if the name does not match. ⚠️ Irreversible: deleted field data is permanently lost and cannot be recovered. Always checks downstream dependencies first (formula fields, lookups, rollups referencing this field). When there are dependents nothing is deleted and the reply is a short refusal { deleted: false, fieldId, name, reason, dependents, dependentCount, hint } (dependents: at most 50 entries, dependentsOmitted says how many were left out; when Airtable lists no dependents the reply carries edgeCounts instead, the number of dependency edges per type). The raw dependency graph of the whole base is returned only with debug. force=true deletes the field anyway; the dependents are not deleted and may stop working or show errors.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -853,7 +853,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   },
   {
     name: 'delete_fields',
-    description: 'Delete multiple fields from an Airtable table in a single call. Each entry requires fieldId and expectedName as a safety guard (deletion is refused if names do not match). Fields are processed sequentially and all are attempted even if some fail — partial results are always returned. Optionally writes a JSON checkpoint file after each deletion so the batch can be resumed if interrupted.',
+    description: 'Delete multiple fields from an Airtable table in a single call. Each entry requires fieldId and expectedName as a safety guard (deletion is refused if names do not match). Fields are processed per table and all are attempted even if some fail — partial results are always returned. Without force, Airtable refuses a whole table batch when any field in it has dependents; the server then asks about each field of that batch on its own (repeating for the refused ones for as long as a pass deletes something, because a field whose only dependent was another field of this call can then go), so only the fields that really have dependents are refused. Each refused entry in failures carries its own dependents (at most 10), dependentCount and, when Airtable names no dependents, edgeCounts; the reply carries one hint about force. With force=true every field is deleted even with dependents. Optionally writes a JSON checkpoint file (checkpointFile): it is rewritten after each field that is deleted or refused one by one and once when the call ends; a table batch deleted in one request is recorded when the call ends. The file lists the fields not yet settled in remaining.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -877,7 +877,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
         },
         checkpointFile: {
           type: 'string',
-          description: 'Absolute path to a JSON file updated after each deletion. Stores remaining fields so the batch can be resumed after a crash.',
+          description: 'Absolute path to a JSON file updated after each field deleted or refused one by one, and once at the end of the call (a table batch deleted in one request is recorded at the end). Stores the fields not yet settled in remaining so the batch can be resumed after a crash.',
         },
         debug: debugProp,
       },
@@ -2293,7 +2293,7 @@ const handlers = {
   },
 
   async delete_field({ appId, fieldId, expectedName, force, debug }) {
-    const result = await client.deleteField(appId, fieldId, expectedName, { force: !!force });
+    const result = await client.deleteField(appId, fieldId, expectedName, { force: !!force, debug: !!debug });
     if (result.deleted) {
       return ok(
         { deleted: true, fieldId, name: expectedName, forced: result.forced || false },
@@ -2301,8 +2301,9 @@ const handlers = {
         debug,
       );
     }
-    // Has dependencies — return info for caller to decide
-    return ok(result, result, debug);
+    // Has dependents — a short refusal; the server's raw dependency graph (hundreds of KB) only with debug.
+    const { rawDependencyGraph, ...refusal } = result;
+    return ok(refusal, rawDependencyGraph ? { rawDependencyGraph } : null, debug);
   },
 
   async delete_fields({ appId, fields, force, checkpointFile, debug }) {
@@ -2315,12 +2316,14 @@ const handlers = {
     const result = await client.deleteFields(appId, fields, {
       force: !!force,
       onProgress: checkpointPath
-        ? async ({ index, total, succeeded, failed }) => {
+        ? async ({ index, total, succeeded, failed, settledFieldIds }) => {
+            // remaining = the fields not settled yet (deleted, or failed for good), whatever order they were processed in
+            const settled = new Set(settledFieldIds || []);
             const checkpoint = {
               appId,
               processedUpTo: index,
               total,
-              remaining: fields.slice(index + 1),
+              remaining: settledFieldIds ? fields.filter((f) => !settled.has(f.fieldId)) : fields.slice(index + 1),
               succeededCount: succeeded,
               failedCount: failed,
               savedAt: new Date().toISOString(),
@@ -2336,6 +2339,7 @@ const handlers = {
         failed:    result.failed.length,
         total:     fields.length,
         ...(result.failed.length > 0 ? { failures: result.failed } : {}),
+        ...(result.hint ? { hint: result.hint } : {}),
       },
       result,
       debug,
