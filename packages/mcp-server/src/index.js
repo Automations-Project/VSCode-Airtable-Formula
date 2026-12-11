@@ -202,7 +202,7 @@ const headerSafe = (s) => String(s).replace(/[\r\n]+/g, ' ').replace(/"/g, "'");
 import { stripHeader } from './formula-header.js';
 import { formulaRefsToNames, buildFieldNameMap } from './formula-refs.js';
 import { uploadAttachmentsByUrl } from './attachments.js';
-import { forbiddenHint } from './record-cells.js';
+import { recordWriteHint } from './record-cells.js';
 import { lintAirtableCode, MAX_TEXT_LENGTH as LINT_MAX_TEXT_LENGTH } from './lint.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1653,7 +1653,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   // ── Record Write Tools ──
   {
     name: 'duplicate_records',
-    description: 'Duplicate one or more existing records within a table. Creates exact copies of the specified source records in the same table and view. Returns the new record IDs.',
+    description: 'Duplicate one or more existing records within a table. Reads each source record through the given view (only the first 1000 rows of that view are visible, and only rows its filters show) and creates a new record with the same cells: every writable cell except attachments and collaborators, linked-record cells included; computed fields recompute. Returns { duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns } (skippedColumns names the columns that were not copied, linkWarnings lists link cells that could not be added to a duplicated record).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1673,7 +1673,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'create_records',
-    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
+    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal, and wrote nothing. Every row is checked against the table schema before it is sent. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC. Select cells take a choice id (sel…) or an exact choice name; multiple-select cells take an array of either.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1693,7 +1693,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'update_records',
-    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. (Array cells — multi-select, links, attachments — are not set here.) Per-row isolation. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
+    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. Array cells (multi-select, links, attachments, collaborators) cannot be written here: a row that contains one is refused before anything is sent (create_records sets multi-select on a new record; upload_attachment adds files). Select cells take a choice id (sel…) or an exact choice name. Per-row isolation. Cells are written one request at a time: if a request fails, the cells before it stay written, and the failed entry lists writtenColumnIds, failedColumnId and notAttemptedColumnIds. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -2665,14 +2665,14 @@ const handlers = {
   },
 
   async create_records({ appId, tableId, viewId, records, debug }) {
-    const result = await client.createRecords(appId, tableId, records, { viewId });
-    const hint = forbiddenHint(result.failed);
+    const result = await client.createRecords(appId, tableId, records, { viewId, validate: true });
+    const hint = recordWriteHint(result.failed);
     return ok(hint ? { ...result, hint } : result, result, debug);
   },
 
   async update_records({ appId, tableId, updates, debug }) {
-    const result = await client.updateRecords(appId, tableId, updates);
-    const hint = forbiddenHint(result.failed);
+    const result = await client.updateRecords(appId, tableId, updates, { validate: true });
+    const hint = recordWriteHint(result.failed);
     return ok(hint ? { ...result, hint } : result, result, debug);
   },
 

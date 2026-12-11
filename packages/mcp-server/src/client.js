@@ -1,7 +1,8 @@
 import { SchemaCache } from './cache.js';
 import { formulaRefsToIds } from './formula-refs.js';
 import { isColumnVisible } from './column-visibility.js';
-import { needsDateNormalization, normalizeDateCellValue, isDateColumn } from './record-cells.js';
+import { needsDateNormalization, normalizeDateCellValue, isDateColumn, prepareCells, planDuplicateColumns } from './record-cells.js';
+import { buildCreateCells, linkRecId } from './sync/cells.js';
 import { randomBytes, createHash } from 'node:crypto';
 
 /**
@@ -449,6 +450,9 @@ function assertAirtableId(id, label = 'id') {
     throw new Error(`Invalid ${label}: "${id}". Expected an Airtable-style ID (e.g., appXXX, tblXXX, fldXXX).`);
   }
 }
+
+/** queryRecords never reads more than this many rows of a view (its own clamp). */
+const DUPLICATE_READ_LIMIT = 1000;
 
 export class AirtableClient {
   constructor(auth) {
@@ -2440,13 +2444,21 @@ export class AirtableClient {
   // ─── Record Write ─────────────────────────────────────────────
 
   /**
-   * Duplicate records via the pasteCells endpoint.
-   * Creates exact copies of the specified sourceRowIds within the same table.
+   * Duplicate records in the same table: read the source rows through `viewId`, create new rows
+   * with the same writable cells (createRecords), then add each row's linked-record cells
+   * (addLinkItems). The web app's own "Duplicate record" request was never recorded, so this only
+   * uses requests the client already sends (readQueries, row/create, updateArrayTypeCellByAddingItem).
+   *
+   * The per-type rules are the sync engine's (sync/cells.js `buildCreateCells`) with an identity
+   * map: same table, so every choice id maps to itself. Computed columns are left out (they
+   * recompute); attachment and collaborator columns are left out and returned in `skippedColumns`.
+   * A source row whose create fails is `failed`; a link failure never undoes the row (`linkWarnings`).
    *
    * @param {string} appId
    * @param {string} tableId
-   * @param {string} viewId
+   * @param {string} viewId  the view the source rows are read through (and the new rows placed in)
    * @param {string[]} sourceRowIds
+   * @returns {Promise<{duplicated: {sourceRowId:string, newRowId:string}[], failed: {sourceRowId:string, error:string}[], skippedColumns: {id:string, name:string, reason:string}[], linkWarnings?: object[], cellWarnings?: object[]}>}
    */
   async duplicateRecords(appId, tableId, viewId, sourceRowIds) {
     assertAirtableId(appId, 'appId');
@@ -2458,37 +2470,80 @@ export class AirtableClient {
     }
 
     const table = await this.resolveTable(appId, tableId);
-    const sourceColumnConfigs = (table.columns || table.fields || []).map(f => ({
-      id: f.id,
-      name: f.name,
-      type: f.type,
-      typeOptions: f.typeOptions || null,
-    }));
+    const plan = planDuplicateColumns(table.columns || table.fields || []);
+    const readIds = [...plan.copy, ...plan.links].map((c) => c.id);
+    const { summary } = await this.queryRecords(appId, tableId, viewId, {
+      columnIds: readIds.length ? readIds : undefined,
+      limit: DUPLICATE_READ_LIMIT,
+    });
+    const sourceById = new Map(summary.rows.map((r) => [r.id, r]));
 
-    const payload = {
-      viewId,
-      sourceApplicationId: appId,
-      sourceTableId: tableId,
-      sourceColumnConfigs,
-      isCut: false,
-      sourceRowIds,
-    };
-
-    const url = `https://airtable.com/v0.3/table/${tableId}/pasteCells`;
-    const res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`pasteCells failed (${res.status}): ${errText}`);
+    // Identity id map for the sync engine's cell rules: every choice id (and field id) maps to itself.
+    const idmap = { fields: {}, records: {} };
+    for (const c of plan.copy) {
+      const choices = {};
+      for (const [key, ch] of Object.entries(c.typeOptions?.choices || {})) { const id = ch?.id ?? key; choices[id] = id; }
+      idmap.fields[c.id] = { destFld: c.id, choices };
     }
 
-    const data = await res.json().catch(() => ({}));
-    const result = data?.data || {};
-    return {
-      duplicated: true,
-      count: result.pastedRowIds?.length ?? 0,
-      rowIds: result.pastedRowIds || [],
-    };
+    const failed = [];
+    const cellWarnings = [];
+    const toCreate = [];
+    sourceRowIds.forEach((sourceRowId, index) => {
+      const source = sourceById.get(sourceRowId);
+      if (!source) {
+        failed.push({
+          sourceRowId,
+          error: `Source row not found in view ${viewId}: reads see only the first ${DUPLICATE_READ_LIMIT} rows of a view, and only the rows its filters show. Pass a view that shows this row.`,
+        });
+        return;
+      }
+      const warnings = [];
+      const cells = buildCreateCells(plan.copy, source.fields, idmap, warnings, sourceRowId);
+      for (const w of warnings) cellWarnings.push({ sourceRowId, message: w.message });
+      toCreate.push({ cellValuesByColumnId: cells, sourceKey: index, source });
+    });
+
+    const duplicated = [];
+    const linkWarnings = [];
+    if (toCreate.length > 0) {
+      const res = await this.createRecords(
+        appId, tableId,
+        toCreate.map(({ cellValuesByColumnId, sourceKey }) => ({ cellValuesByColumnId, sourceKey })),
+        { viewId },
+      );
+      for (const f of res.failed) failed.push({ sourceRowId: sourceRowIds[f.sourceKey], error: f.error });
+      for (const c of res.created) {
+        const sourceRowId = sourceRowIds[c.sourceKey];
+        duplicated.push({ sourceRowId, newRowId: c.rowId });
+        const source = toCreate.find((t) => t.sourceKey === c.sourceKey).source;
+        for (const col of plan.links) {
+          const items = (Array.isArray(source.fields[col.id]) ? source.fields[col.id] : [])
+            .map((elem) => {
+              const foreignRowId = linkRecId(elem);
+              if (!foreignRowId) return null;
+              const name = elem && typeof elem === 'object' ? elem.foreignRowDisplayName : null;
+              return { foreignRowId, foreignRowDisplayName: typeof name === 'string' ? name : '' };
+            })
+            .filter(Boolean);
+          if (items.length === 0) continue;
+          let res2;
+          try {
+            res2 = await this.addLinkItems(appId, c.rowId, col.id, items);
+          } catch (err) {
+            res2 = { ok: false, error: String(err?.message || err) };
+          }
+          if (!res2.ok) {
+            linkWarnings.push({ sourceRowId, newRowId: c.rowId, fieldId: col.id, fieldName: col.name || col.id, error: res2.error });
+          }
+        }
+      }
+    }
+
+    const result = { duplicated, failed, skippedColumns: plan.skipped };
+    if (linkWarnings.length > 0) result.linkWarnings = linkWarnings;
+    if (cellWarnings.length > 0) result.cellWarnings = cellWarnings;
+    return result;
   }
 
   /**
@@ -2610,10 +2665,14 @@ export class AirtableClient {
    * @param {string} appId
    * @param {string} tableId
    * @param {{cellValuesByColumnId: object, sourceKey?: string}[]} rows
-   * @param {{viewId?: string}} [opts]
+   * @param {{viewId?: string, gate?: Function, validate?: boolean}} [opts]
+   *   `validate` (the create_records tool sets it; the sync engine does not): read the table schema
+   *   and check every cell of a row with `prepareCells` before the row's request. A row that fails a
+   *   check is reported failed and nothing is sent for it. All cells of a row travel in ONE request,
+   *   so a failed row wrote nothing.
    * @returns {Promise<{created: {rowId:string, sourceKey:any}[], failed: {sourceKey:any, error:string}[]}>}
    */
-  async createRecords(appId, tableId, rows, { viewId, gate } = {}) {
+  async createRecords(appId, tableId, rows, { viewId, gate, validate = false } = {}) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -2635,7 +2694,9 @@ export class AirtableClient {
     // caller that already sends canonical values (the sync engine) pays no extra request. The table
     // fetched for the view above is reused; if the lookup itself fails the values go out unchanged.
     let dateColumnIds = null;
-    if (rows.some((r) => Object.values(r?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
+    if (validate && !table) table = await this.resolveTable(appId, tableId).catch(() => null);
+    const checkTable = validate ? table : null; // a failed lookup sends the values unchanged
+    if (!checkTable && rows.some((r) => Object.values(r?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
       if (!table) table = await this.resolveTable(appId, tableId).catch(() => null);
       dateColumnIds = this._dateColumnIds(table);
     }
@@ -2645,7 +2706,14 @@ export class AirtableClient {
     for (const row of rows) {
       const rowId = 'rec' + this._genRandomId();
       let cells = row.cellValuesByColumnId || {};
-      if (dateColumnIds) {
+      if (checkTable) {
+        const checked = prepareCells(Object.entries(cells), checkTable, { mode: 'create' });
+        if (checked.error) {
+          failed.push({ sourceKey: row.sourceKey ?? null, error: checked.error });
+          continue;
+        }
+        cells = Object.fromEntries(checked.entries);
+      } else if (dateColumnIds) {
         try {
           cells = Object.fromEntries(this._normalizeDateEntries(Object.entries(cells), dateColumnIds));
         } catch (err) {
@@ -2672,25 +2740,37 @@ export class AirtableClient {
   }
 
   /**
-   * Update records' PRIMITIVE / single-select cells via updatePrimitiveCell.
+   * Update records' PRIMITIVE / single-select cells via updatePrimitiveCell, one request per cell.
    * Array cells (multi-select / link / attachment) are NOT handled here — the
    * engine sets those via pasteCells (Milestone 3) where column configs exist.
+   *
+   * A request that fails mid-row leaves the cells before it written, so a failed entry says which:
+   * `{ rowId, error, failedColumnId, writtenColumnIds, notAttemptedColumnIds }`. A row that fails
+   * BEFORE its first request (empty, bad date, failed `validate` check) has only `{ rowId, error }`.
    *
    * @param {string} appId
    * @param {string} tableId   (kept for symmetry / future routing)
    * @param {{rowId:string, cellValuesByColumnId:object}[]} updates
-   * @returns {Promise<{updated:{rowId:string}[], failed:{rowId:string, error:string}[]}>}
+   * @param {{gate?: Function, validate?: boolean}} [opts]
+   *   `validate` (the update_records tool sets it; the sync engine does not): read the table schema
+   *   and check every cell of a row with `prepareCells` before the row's first request — unknown or
+   *   computed columns, select names (turned into ids), arrays (refused), dates.
+   * @returns {Promise<{updated:{rowId:string}[], failed:{rowId:string, error:string, failedColumnId?:string, writtenColumnIds?:string[], notAttemptedColumnIds?:string[]}[]}>}
    */
-  async updateRecords(appId, tableId, updates, { gate } = {}) {
+  async updateRecords(appId, tableId, updates, { gate, validate = false } = {}) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
     if (!Array.isArray(updates) || updates.length === 0) {
       throw new Error('updates must be a non-empty array');
     }
     const g = gate || ((fn) => fn()); // see createRecords: paces inner per-cell POSTs when supplied
-    // Date values: same rule as createRecords — one schema read, only when a value needs converting.
+    // Without `validate`, date values only: same rule as createRecords — one schema read, only when a value needs converting.
     let dateColumnIds = null;
-    if (updates.some((u) => Object.values(u?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
+    let checkTable = null;
+    if (validate) {
+      checkTable = await this.resolveTable(appId, tableId).catch(() => null); // a failed lookup sends the values unchanged
+    }
+    if (!checkTable && updates.some((u) => Object.values(u?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
       dateColumnIds = this._dateColumnIds(await this.resolveTable(appId, tableId).catch(() => null));
     }
     const updated = [];
@@ -2703,7 +2783,15 @@ export class AirtableClient {
           failed.push({ rowId: u.rowId, error: 'cellValuesByColumnId is empty — nothing to update' });
           continue;
         }
-        if (dateColumnIds) {
+        if (checkTable) {
+          // every cell is checked before the first is posted: a row with one bad cell writes nothing
+          const checked = prepareCells(entries, checkTable, { mode: 'update' });
+          if (checked.error) {
+            failed.push({ rowId: u.rowId, error: checked.error });
+            continue;
+          }
+          entries = checked.entries;
+        } else if (dateColumnIds) {
           // every cell is converted before the first is posted: a row with one impossible date writes nothing
           try {
             entries = this._normalizeDateEntries(entries, dateColumnIds);
@@ -2713,17 +2801,31 @@ export class AirtableClient {
           }
         }
         const url = `https://airtable.com/v0.3/row/${u.rowId}/updatePrimitiveCell`;
+        const writtenColumnIds = [];
         let rowFailed = null;
+        let failedColumnId = null;
         for (const [columnId, cellValue] of entries) {
-          const res = await g(() => this.auth.postForm(url, this._mutationParams({ columnId, cellValue }, appId), appId));
-          if (!res.ok) {
-            const body = await res.text().catch(() => '');
-            rowFailed = `updatePrimitiveCell ${columnId} failed (${res.status}): ${body}`;
+          try {
+            const res = await g(() => this.auth.postForm(url, this._mutationParams({ columnId, cellValue }, appId), appId));
+            if (!res.ok) {
+              const body = await res.text().catch(() => '');
+              rowFailed = `updatePrimitiveCell ${columnId} failed (${res.status}): ${body}`;
+              failedColumnId = columnId;
+              break;
+            }
+            writtenColumnIds.push(columnId);
+          } catch (err) {
+            rowFailed = String(err?.message || err); // e.g. FIELD_FORBIDDEN thrown by the transport
+            failedColumnId = columnId;
             break;
           }
         }
-        if (rowFailed) failed.push({ rowId: u.rowId, error: rowFailed });
-        else updated.push({ rowId: u.rowId });
+        if (rowFailed) {
+          const notAttemptedColumnIds = entries.map(([id]) => id).slice(writtenColumnIds.length + 1);
+          failed.push({ rowId: u.rowId, error: rowFailed, failedColumnId, writtenColumnIds, notAttemptedColumnIds });
+        } else {
+          updated.push({ rowId: u.rowId });
+        }
       } catch (err) {
         failed.push({ rowId: u.rowId ?? '(unknown)', error: String(err?.message || err) });
       }

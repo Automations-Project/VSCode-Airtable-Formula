@@ -14,7 +14,10 @@
 
 import { existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { coercePass1Cell, partitionLinkValue, linkRecId, coerceMappedValue, ARRAY_CELL_TYPES } from './cells.js';
+import { coercePass1Cell, partitionLinkValue, linkRecId, coerceMappedValue, buildCreateCells, ARRAY_CELL_TYPES } from './cells.js';
+
+// buildCreateCells moved to cells.js (pure, shared with the duplicate_records tool); tests import it from here.
+export { buildCreateCells };
 import { resolvePolicy, validateFieldMappings } from './policy.js';
 import { withRetry, createLimiter } from './ratelimit.js';
 import { remapViewConfig, collectFilterRecordRefs } from './remap.js';
@@ -250,46 +253,6 @@ function arrayCellEquals(a, b) {
     .sort()
     .join('\u0000');
   return key(a) === key(b);
-}
-
-/**
- * Build the per-record cell map for the CREATE path.
- * Includes all writable cells (scalar, select, multiSelect).
- * Pushes RECORD_CELL_SKIPPED warnings for unmappable choices.
- *
- * @param {Array} srcFields   - source table field descriptors
- * @param {object} srcCells   - source record cellValuesByColumnId
- * @param {object} idmap      - id-map (fields + choices)
- * @param {Array}  warnings   - result.warnings array (mutated)
- * @param {string} srcRecId   - source record id (for warning context)
- * @returns {object}          - dest cellValuesByColumnId
- */
-export function buildCreateCells(srcFields, srcCells, idmap, warnings, srcRecId, destComputedFldIds = new Set()) {
-  const cells = {};
-  for (const field of srcFields) {
-    const srcVal = srcCells[field.id];
-    if (srcVal === undefined) continue;
-    const mapping = idmap.fields[field.id];
-    if (!mapping) continue; // field not mapped → skip
-    // A valued source field name-matched to a COMPUTED dest field (formula/lookup/rollup/count/
-    // autoNumber/computed timestamp|user/…) must NOT be written: Airtable rejects a write to a
-    // computed field with 403 INVALID_PERMISSIONS ("Field <id> cannot be updated"), which fails the
-    // ENTIRE row create (→ 0 created). Skip it — the dest value is derived, not synced.
-    if (destComputedFldIds.has(mapping.destFld)) continue;
-    const coerced = coercePass1Cell(field, srcVal, idmap);
-    if (!coerced.write) {
-      // Only warn for select/multiSelect that failed choice mapping (not for structural skip)
-      if (field.type === 'select' || field.type === 'multiSelect' || field.type === 'multipleSelects') {
-        warnings.push({
-          code: 'RECORD_CELL_SKIPPED',
-          message: `Record ${srcRecId}: field ${field.id} (${field.type}) choice could not be mapped to dest — cell skipped`,
-        });
-      }
-      continue;
-    }
-    cells[mapping.destFld] = coerced.value;
-  }
-  return cells;
 }
 
 /**
