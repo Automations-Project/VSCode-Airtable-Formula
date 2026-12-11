@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -39,6 +39,26 @@ import { createHttpDefinition } from '../mcp/registration.js';
 
 // Test scaffolds for EXT-01 (HTTP definition duck-type) and EXT-03 (buildDaemonEnv)
 // Requirements: DAEMON-01, DAEMON-03, DAEMON-07, EXT-01, EXT-03
+
+/**
+ * A pid no fixture uses. `_sweepOrphans`, `_parseProcessList` and `_killTree` skip
+ * `process.pid`, and the tests below feed them made-up pids (1..999999). On a fresh Linux CI
+ * runner real pids are small, so the worker's own pid was 5008 and the fixture row with
+ * pid 5008 was silently dropped ("expected [ 5007 ] to deeply equal [ 5007, 5008 ]").
+ * Call inside a describe that runs that real code on made-up pids; the real pid comes back
+ * afterwards. Do NOT use it for describes that need the real pid (lockfiles, `kill(pid, 0)`).
+ */
+const PINNED_OWN_PID = 2_000_000_001;
+function pinOwnPid(): void {
+  let saved: PropertyDescriptor | undefined;
+  beforeAll(() => {
+    saved = Object.getOwnPropertyDescriptor(process, 'pid');
+    Object.defineProperty(process, 'pid', { ...saved, value: PINNED_OWN_PID });
+  });
+  afterAll(() => {
+    if (saved) Object.defineProperty(process, 'pid', saved);
+  });
+}
 
 describe('DaemonManager.buildDaemonEnv', () => {
   let tmpDir: string;
@@ -374,6 +394,7 @@ describe('DaemonManager.forceStop', () => {
 });
 
 describe('DaemonManager._parseProcessList', () => {
+  pinOwnPid();
   it('extracts unique positive pids + command lines from PowerShell tab-separated output', () => {
     const dm = new DaemonManager('/tmp/x', '/tmp/y');
     const out = '1234\tC:\\a\\index.mjs daemon start\r\n5678\tchrome.exe --x\r\n1234\tdupe\r\n';
@@ -415,6 +436,7 @@ describe('DaemonManager._parseProcessList', () => {
  * kill ONLY on positive attribution to this extension install; report everything else.
  */
 describe('DaemonManager._sweepOrphans — ownership-scoped matching', () => {
+  pinOwnPid();
   const WIN_ROOT = 'C:\\Users\\admin\\.vscode\\extensions\\nskha.airtable-formula-2.1.32';
   const POSIX_ROOT = '/home/u/.vscode/extensions/nskha.airtable-formula-2.1.32';
   /** configDir (`AIRTABLE_USER_MCP_HOME`) — `<configDir>/.chrome-profile` is the owned profile. */
@@ -733,6 +755,7 @@ describe('DaemonManager._sweepOrphans — ownership-scoped matching', () => {
  * and POSIX command-line form.
  */
 describe('DaemonManager._sweepOrphans — criterion (b): Chrome-family image AND exact --user-data-dir', () => {
+  pinOwnPid();
   const WIN_ROOT = 'C:\\Users\\admin\\.vscode\\extensions\\nskha.airtable-formula-2.1.32';
   const POSIX_ROOT = '/home/u/.vscode/extensions/nskha.airtable-formula-2.1.32';
   const WIN_CFG = 'C:\\Users\\admin\\.airtable-user-mcp';
@@ -1171,6 +1194,7 @@ describe('DaemonManager._sweepOrphans — criterion (b): Chrome-family image AND
  * ported from it. Nothing here changes its behaviour; it only pins it.
  */
 describe('process-attribution — the vector shared with mcp-server/process-tree.js', () => {
+  pinOwnPid();
   const FIXTURE_PATH = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     '../../../shared/test-fixtures/process-attribution-cases.json',
@@ -1388,6 +1412,7 @@ describe('process-attribution — the vector shared with mcp-server/process-tree
 });
 
 describe('DaemonManager._listProcesses / _killTree — process primitives', () => {
+  pinOwnPid();
   const ROOT = 'C:\\Users\\admin\\.vscode\\extensions\\pub.name-1.0_x[1]%';
 
   beforeEach(() => {

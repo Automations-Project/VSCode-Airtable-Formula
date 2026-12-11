@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -13,6 +13,27 @@ import {
   splitArgv,
 } from "../src/process-tree.js";
 
+/**
+ * A pid no fixture uses. process-tree.js skips `process.pid` (terminateProcessTree, the descendant
+ * walk, findProfileBrowserPids, evictProfileSquatters) and these tests feed it made-up pids
+ * (101, 1234, 20000 + i, ...). A real pid can equal one of them (on a fresh Linux CI runner they
+ * are small; the extension's daemon-manager test hit exactly that with pid 5008), and the row is
+ * then silently dropped. Call inside a describe that runs that real code on made-up pids; the real
+ * pid is restored afterwards. Tests that need the real pid read `process.pid` at call time and so
+ * see the pinned value consistently.
+ */
+const PINNED_OWN_PID = 2_000_000_001;
+function pinOwnPid() {
+  let saved;
+  before(() => {
+    saved = Object.getOwnPropertyDescriptor(process, "pid");
+    Object.defineProperty(process, "pid", { ...saved, value: PINNED_OWN_PID });
+  });
+  after(() => {
+    if (saved) Object.defineProperty(process, "pid", saved);
+  });
+}
+
 function spyExec() {
   return {
     calls: [],
@@ -26,6 +47,7 @@ function spyExec() {
 }
 
 describe("terminateProcessTree", () => {
+  pinOwnPid();
   it("win32: taskkill /T /F", async () => {
     const s = spyExec();
     await terminateProcessTree(1234, { platform: "win32", exec: (f, a, o) => s.exec(f, a, o) });
@@ -99,6 +121,7 @@ function winRows(table) {
 }
 
 describe("findProfileBrowserPids", () => {
+  pinOwnPid();
   it("win32: uses a canonicalised env marker and the chrome/msedge/chromium name filter", async () => {
     const s = spyExec();
     s.impl = async () => ({ stdout: winRows({ 111: `chrome.exe --user-data-dir=${WIN_PROFILE}` }) });
@@ -309,6 +332,7 @@ async function findPosix(cmdlines, { platform = "linux", profile = PROFILE } = {
 }
 
 describe("findProfileBrowserPids — POSIX must not kill non-browsers (Critical regression)", () => {
+  pinOwnPid();
   const NOT_A_BROWSER = {
     "editor: vim holding a profile file": `vim ${PROFILE}/Default/Preferences`,
     "editor: nano holding a profile file": `nano ${PROFILE}/Default/Preferences`,
@@ -397,6 +421,7 @@ describe("findProfileBrowserPids — POSIX must not kill non-browsers (Critical 
 });
 
 describe("findProfileBrowserPids — POSIX still finds real squatters", () => {
+  pinOwnPid();
   const REAL_SQUATTERS = {
     "linux Chrome (patchright channel:chrome)": `/opt/google/chrome/chrome --user-data-dir=${PROFILE} --headless=new`,
     "linux google-chrome-stable (browser-detect)": `/usr/bin/google-chrome-stable --user-data-dir=${PROFILE}`,
@@ -458,6 +483,7 @@ describe("findProfileBrowserPids — POSIX still finds real squatters", () => {
 });
 
 describe("findProfileBrowserPids — the bare-directory pgrep fallback is gone", () => {
+  pinOwnPid();
   it("issues exactly ONE pgrep, always with the --user-data-dir= marker", async () => {
     const { calls } = await findPosix({ 4901: `/opt/google/chrome/chrome --user-data-dir=${PROFILE}` });
     const pgreps = calls.filter((c) => c.file === "pgrep");
@@ -501,6 +527,7 @@ describe("findProfileBrowserPids — the bare-directory pgrep fallback is gone",
  * round-trip through BOTH win32 PowerShell call sites.
  */
 describe("win32 PowerShell invocation — properties the fixture cannot pin", () => {
+  pinOwnPid();
   const PROLOGUE = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ";
   const ACCENTED = "C:\\Users\\Jos\u00e9\\.airtable-user-mcp\\.chrome-profile";
 
@@ -669,6 +696,7 @@ function expandCase(testCase) {
 }
 
 describe("shared attribution vector — isOwnedBrowserCommandLine", () => {
+  pinOwnPid();
   it("the fixture is well-formed and every placeholder is expanded", () => {
     assert.ok(Array.isArray(FIXTURE.cases) && FIXTURE.cases.length >= 100);
     const ids = new Set();
@@ -878,6 +906,7 @@ describe("NEIGHBOUR ENUMERATION — every value-taking flag x quote style x path
 });
 
 describe("evictProfileSquatters", () => {
+  pinOwnPid();
   it("refuses when a foreign live daemon owns the lock", async () => {
     const dir = mkdtempSync(join(tmpdir(), "at-evict-"));
     try {
@@ -991,6 +1020,7 @@ describe("evictProfileSquatters", () => {
 });
 
 describe("killProfileBrowserTree", () => {
+  pinOwnPid();
   it("never throws and reports pids", async () => {
     const terminated = [];
     const out = await killProfileBrowserTree("/p", {
