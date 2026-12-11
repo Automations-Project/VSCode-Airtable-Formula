@@ -243,7 +243,12 @@ function buildStatus(state, origin, deps) {
       breakerRetryAt: safe(() => auth?.getBreakerRetryAt?.() ?? null, null),
       // Where this process's credentials come from, from facts that cost no OS tool (see
       // credentialsOverview). null in browser mode. Never a value, a path or an account id.
-      credentials: safe(() => credentialsOverview(state, deps), null),
+      credentials: safe(() => {
+        const found = credentialsOverview(state, deps);
+        if (!found) return null;
+        const { storeNotRead, ...shown } = found; // storeNotRead is for stop's warning only
+        return shown;
+      }, null),
     },
     configDir,
   };
@@ -356,7 +361,7 @@ async function doStop(state, params, deps) {
       sentinel: 'daemon.stopped will be written as this process exits, so the extension will not silently respawn it.',
       note: 'The daemon exits immediately after this response is flushed. Any next tool call re-enters through whatever transport your client has configured.',
       ...(creds?.memoryOnly
-        ? { warning: 'This daemon holds the only copy of the credentials, in memory, and no other source is known to hold them. After this stop the next daemon has none until they are delivered again (the editor, or `npx airtable-user-mcp credentials set`).' }
+        ? { warning: `This daemon holds the credentials in memory and no other source is known to hold them${creds.storeNotRead ? ' (the secret store was not read)' : ''}. A stop does not carry them over: unless they are also saved, the next daemon has none until they are delivered again (the editor, or \`npx airtable-user-mcp credentials set\`).` }
         : {}),
     };
   }
@@ -1027,14 +1032,17 @@ function credentialsOverview(state, deps) {
     };
   }
   const code = raw === 'byo' ? 'BYO_CREDENTIALS_MISSING' : 'DIRECT_LOGIN_CREDENTIALS_MISSING';
+  // "memoryOnly" means memory supplies them and no other source is KNOWN to hold them: nothing
+  // reads the secret store while memory supplies the credentials, so say so when it is unread.
+  const storeNotRead = found.store.state === 'not-read';
   const note = memoryOnly
-    ? "Held in this daemon's memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them."
+    ? `Held in this daemon's memory; no other source is known to hold them${storeNotRead ? ' (the secret store was not read)' : ''}. A restart through manage_daemon carries them over; a stop, a crash or a reboot loses them unless they are also saved.`
     : source === 'none'
       ? `No credentials are available to this process: the next tool call will fail with ${code}. Call manage_daemon with action="doctor".`
       : source === 'unknown'
         ? 'Not known until the first login or action="doctor".'
         : null;
-  return { source, memoryOnly, note };
+  return { source, memoryOnly, note, storeNotRead };
 }
 
 /**

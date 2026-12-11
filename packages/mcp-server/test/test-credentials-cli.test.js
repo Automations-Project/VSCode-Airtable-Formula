@@ -284,7 +284,7 @@ describe('credentials set: where it is stored', () => {
     assert.equal(r.store.calls.write.length, 0);
     // What is true now: the daemon holds them in memory only, a restart through manage_daemon
     // carries them over, a stop, a crash or a reboot loses them. No promise about the login limit.
-    assert.match(r.err, /The running daemon holds them in memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them\.\n$/);
+    assert.match(r.err, /The running daemon holds them in memory only: a restart through the manage_daemon tool carries them over; any other restart, a stop, a crash or a reboot loses them\.\n$/);
     assert.doesNotMatch(r.err, /until it restarts/);
     assert.doesNotMatch(r.err, /limit/i);
   });

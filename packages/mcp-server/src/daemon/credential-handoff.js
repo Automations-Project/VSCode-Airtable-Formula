@@ -10,23 +10,28 @@
  *
  * How. `runExitIntent` (server.js) takes a snapshot of the injected slot BEFORE stop() tears
  * anything down, spawns the replacement, and calls handOverCredentials(): wait for a healthy
- * daemon that is not this one, ask its /daemon/health whether it already holds credentials
- * (then do nothing: someone else, usually the editor, delivered, and theirs win), otherwise
- * POST them to the route that already exists, POST /daemon/auth-credentials, with the
+ * daemon that is not this one, read from the SAME poll's health body (`getDaemonStatus` returns
+ * the /daemon/health it probed as `status.health`) whether it already holds credentials (then
+ * do nothing: someone else, usually the editor, delivered, and theirs win), otherwise POST
+ * them to the route that already exists, POST /daemon/auth-credentials, with the
  * replacement's own bearer token from its lockfile record.
  *
  * Rules (the point of the review; break none):
  *   - A credential value goes ONLY into the body of that one POST to 127.0.0.1 on the port the
  *     replacement's lockfile record names. Never argv, never an environment variable, never a
- *     file, never a log line, never an error message, never a tool reply.
+ *     file, never a log line, never an error message, never a tool reply. The request is made
+ *     with `redirect: 'error'`: Node's fetch re-sends the body of a 307/308 to the `Location`
+ *     (only Authorization is dropped), which would hand the password to another origin.
  *   - The bearer token is never logged.
  *   - The body carries `authMode` and the credential fields and NOTHING else: no `persist`
  *     (absent = no secret store is touched, a copy saved by `credentials set` is never
  *     overwritten or deleted), no `userInitiated` (it would clear the login latches, which an
  *     automatic push must never do), no `clear`.
  *   - The snapshot lives in a local variable of the caller and is dropped after the attempt.
- *   - Everything is bounded (WAIT_MS for the replacement, REQUEST_TIMEOUT_MS per request), uses
- *     ref'd timers so the old process stays alive until the attempt is over (a pending promise
+ *   - Everything is bounded. The worst case is the wait for the replacement (up to
+ *     HANDOFF_WAIT_MS, and the last status probe may start just before that deadline and take
+ *     up to its 1.5 s health timeout) plus ONE request of at most REQUEST_TIMEOUT_MS (the
+ *     POST): about 26.5 s with the defaults. It uses ref'd timers so the old process stays alive until the attempt is over (a pending promise
  *     alone does not keep Node running), leaves no handle behind so the process then exits by
  *     itself, and never calls process.exit.
  *   - It never throws: a restart must not fail because the hand-over failed. Exactly one
@@ -40,7 +45,7 @@ import { isUsableCredentialSet } from './cred-store.js';
 export const HANDOFF_WAIT_MS = 20_000;
 /** How often to look. */
 export const HANDOFF_POLL_MS = 250;
-/** Cap per HTTP request. */
+/** Cap for the one HTTP request (the POST). */
 export const HANDOFF_REQUEST_TIMEOUT_MS = 5_000;
 
 const PREFIX = '[airtable-mcp] credential hand-over:';
@@ -121,7 +126,7 @@ export async function handOverCredentials({ snapshot, configDir, ownPid = proces
   // The old process must stay alive until this is over: a pending promise alone does not.
   const keepAlive = setInterval(() => {}, 1_000);
 
-  /** One loopback request, cut off after requestTimeoutMs. Resolves { status, json } or throws. */
+  /** The one loopback request, cut off after requestTimeoutMs. Resolves { ok, status } or throws. */
   const request = async (record, path, init) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs); // ref'd: it IS what bounds the request
@@ -129,11 +134,10 @@ export async function handOverCredentials({ snapshot, configDir, ownPid = proces
       const response = await fetchFn(`http://127.0.0.1:${record.port}${path}`, {
         ...init,
         headers: { Authorization: `Bearer ${record.bearerToken}`, ...(init.headers ?? {}) },
+        redirect: 'error', // never re-send the body to a Location (I-1)
         signal: controller.signal,
       });
-      let json = null;
-      if (response.ok && init.method !== 'POST') json = await response.json().catch(() => null);
-      return { ok: response.ok, status: response.status, json };
+      return { ok: response.ok, status: response.status };
     } finally {
       clearTimeout(timer);
     }
@@ -143,6 +147,7 @@ export async function handOverCredentials({ snapshot, configDir, ownPid = proces
     // 1. Wait for a healthy daemon that is neither this process nor this daemon.
     const deadline = now() + waitMs;
     let record = null;
+    let replacementHealth = null;
     for (;;) {
       try {
         const status = await getStatus({ configDir, healthTimeoutMs: 1_500 });
@@ -150,6 +155,9 @@ export async function handOverCredentials({ snapshot, configDir, ownPid = proces
         if (status?.running && status?.healthy && r && typeof r.port === 'number' && typeof r.bearerToken === 'string'
           && r.pid !== ownPid && !(ownUuid && r.uuid === ownUuid)) {
           record = r;
+          // The health body of THIS poll: when healthy it is the parsed /daemon/health. A fake
+          // or an older reader may give none: "not known", and we go on to the POST.
+          replacementHealth = status.health ?? null;
           break;
         }
       } catch { /* not readable yet: look again */ }
@@ -162,23 +170,15 @@ export async function handOverCredentials({ snapshot, configDir, ownPid = proces
     }
 
     // 2. If it already holds credentials, they win.
-    let health;
-    try {
-      health = await request(record, '/daemon/health', { method: 'GET' });
-    } catch (error) {
-      say(`not handed over: the replacement daemon (pid ${record.pid}) did not answer its health check (${shortCause(error)}).`);
-      return { outcome: 'not-handed-over', pid: record.pid, reason: shortCause(error) };
-    }
-    if (!health.ok) {
-      say(`not handed over: the replacement daemon (pid ${record.pid}) answered its health check with HTTP ${health.status}.`);
-      return { outcome: 'not-handed-over', pid: record.pid, reason: `HTTP ${health.status}` };
-    }
-    if (health.json?.credentialsInjected === true) {
+    if (replacementHealth?.credentialsInjected === true) {
       say(`the replacement daemon (pid ${record.pid}) already has credentials; kept its own.`);
       return { outcome: 'already-had', pid: record.pid };
     }
 
     // 3. The one request that carries a credential.
+    // ponytail: a push that lands between the health read of the poll above and this POST is
+    // overwritten by ours (both normally carry the same credentials: the old daemon got them
+    // from the same editor); a compare-and-set on the route is the upgrade.
     let push;
     try {
       push = await request(record, '/daemon/auth-credentials', {

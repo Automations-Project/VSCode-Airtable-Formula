@@ -73,7 +73,15 @@ describe('status: session.credentials', () => {
     const { creds } = await status({ getInjectedCredentials: () => DIRECT, getStoredCredentialsStatus: () => store('unavailable', { reason: 'secret-tool is not installed' }) });
     assert.equal(creds.source, 'memory');
     assert.equal(creds.memoryOnly, true);
-    assert.equal(creds.note, "Held in this daemon's memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them.");
+    // The slot was read (and found nothing usable): no parenthetical about an unread store.
+    assert.equal(creds.note, "Held in this daemon's memory; no other source is known to hold them. A restart through manage_daemon carries them over; a stop, a crash or a reboot loses them unless they are also saved.");
+  });
+
+  it('memory with the secret-store slot never read: the note says so, and memoryOnly still means "no other source is KNOWN"', async () => {
+    const { creds } = await status({ getInjectedCredentials: () => DIRECT, getStoredCredentialsStatus: () => store('not-read') });
+    assert.equal(creds.source, 'memory');
+    assert.equal(creds.memoryOnly, true);
+    assert.equal(creds.note, "Held in this daemon's memory; no other source is known to hold them (the secret store was not read). A restart through manage_daemon carries them over; a stop, a crash or a reboot loses them unless they are also saved.");
   });
 
   it('memory is first, and not "only" when another source also holds them', async () => {
@@ -222,11 +230,16 @@ describe('stop (this process is the daemon): the memory-only warning', () => {
     const out = await stop({ getInjectedCredentials: () => DIRECT, getStoredCredentialsStatus: () => store('unavailable') });
     assert.equal(out.stopping, true);
     assert.equal(typeof out.warning, 'string');
-    assert.match(out.warning, /only copy/);
-    assert.match(out.warning, /memory/);
+    assert.doesNotMatch(out.warning, /only copy/, 'it must not claim more than is known');
+    assert.match(out.warning, /holds the credentials in memory and no other source is known to hold them\./, 'the store slot was read: no parenthetical');
     assert.match(out.warning, /next daemon has none/);
     assert.match(out.warning, /delivered again/);
     for (const secret of SECRETS) assert.ok(!out.warning.includes(secret));
+  });
+
+  it('the secret-store slot was never read: the warning says so', async () => {
+    const out = await stop({ getInjectedCredentials: () => DIRECT, getStoredCredentialsStatus: () => store('not-read') });
+    assert.match(out.warning, /no other source is known to hold them \(the secret store was not read\)\./);
   });
 
   it('no warning when another source holds them, when nothing is held, or in browser mode', async () => {

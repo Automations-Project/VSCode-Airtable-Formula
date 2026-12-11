@@ -15,7 +15,9 @@
   bearer token, to the loopback port in its lockfile. The body carries only `authMode` and the credential fields:
   no `persist` (no secret store is touched), no `userInitiated` (no login latch is cleared), no `clear`. A
   replacement that already reports `credentialsInjected: true` (the editor got there first) is left alone. The
-  attempt is bounded (20 s for the replacement, 5 s per request), writes one stderr line (`[airtable-mcp]
+  attempt is bounded (the wait for the replacement is up to 20 s plus one 1.5 s status probe, then one 5 s request:
+  about 26.5 s at worst), the request refuses redirects (a 307/308 would re-send the body to its `Location`),
+  it reads the replacement's health from the status poll that found it, writes one stderr line (`[airtable-mcp]
   credential hand-over: …`, never a value or the token) and cannot fail the restart. A stop, a crash or a reboot
   still loses memory-only credentials; a restart done by another process (`restartDaemon` from a client that is
   not the daemon; the editor delivers again by itself) cannot hand anything over, because no route returns credentials. New module
@@ -23,15 +25,15 @@
 - **`manage_daemon action="status"` now says where the credentials come from.** `session.credentials` is `null` in
   browser mode and otherwise `{ source, memoryOnly, note }`: `source` is the first of `memory`, `environment`,
   `secret-store`, `plaintext-file` that holds usable credentials, `none` when nothing does, or `unknown` while the
-  secret-store slot was never read and nothing cheaper holds them; `memoryOnly` is true when the daemon holds the
-  only copy in memory. It is built from facts that cost no OS tool (status never starts `secret-tool`, PowerShell
+  secret-store slot was never read and nothing cheaper holds them; `memoryOnly` is true when memory supplies them and
+  no other source is known to hold them (the note says when the secret store was not read). It is built from facts that cost no OS tool (status never starts `secret-tool`, PowerShell
   or `security`) and carries no value, path or account id. `session.login` stays the login guard's state ("no
   failed logins"), which says nothing about whether credentials exist.
 - **`doctor` and the replies of `stop` and `restart` say what survives.** The `credentials` check names "this
   daemon's memory (delivered by the editor or by "credentials set")" instead of "the editor (in memory)" and, when
   memory is the only source, adds that a restart through `manage_daemon` carries them over while a stop, a crash or
   a reboot loses them (its status is unchanged: memory-only is a normal, chosen state for an editor user). `stop`
-  on the daemon itself adds a `warning` when it holds the only copy; `restart` on the daemon itself says the
+  on the daemon itself adds a `warning` when memory is the only known holder; `restart` on the daemon itself says the
   credentials are handed to the replacement; a restart done from another process adds a `warning` when the previous
   daemon held credentials in memory and the new one has none. The `*_CREDENTIALS_MISSING` messages and the
   `credentials set` message after an unsaved push now say that credentials delivered to a daemon are kept in its

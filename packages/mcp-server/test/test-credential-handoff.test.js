@@ -29,7 +29,11 @@ const byoSlot = { authMode: 'byo', cookie: COOKIE, csrf: CSRF };
 const record = (over = {}) => ({
   pid: NEW_PID, uuid: 'new-uuid', port: 43211, bearerToken: BEARER, version: '9.9.9', ...over,
 });
-const healthyStatus = (over = {}) => ({ running: true, healthy: true, record: record(over) });
+// getDaemonStatus returns the health body it probed as `health`; the hand-over reads
+// credentialsInjected from it (no separate GET /daemon/health).
+const healthyStatus = (over = {}, health = { ok: true, uuid: 'new-uuid', credentialsInjected: false }) => ({
+  running: true, healthy: true, record: record(over), health,
+});
 
 /** A fake clock whose sleep() advances it, so a 20 s wait takes no real time. */
 function fakeClock() {
@@ -43,14 +47,14 @@ function fakeClock() {
   };
 }
 
-function harness({ status = async () => healthyStatus(), health = { ok: true, credentialsInjected: false }, post = { status: 200 } } = {}) {
+function harness({ status, health = { ok: true, uuid: 'new-uuid', credentialsInjected: false }, post = { status: 200 } } = {}) {
   const clock = fakeClock();
   const logs = [];
   const calls = [];
   const fetchFn = async (url, init = {}) => {
     calls.push({ url: String(url), init });
     const method = init.method ?? 'GET';
-    const answer = method === 'POST' ? post : { status: 200, body: health };
+    const answer = post;
     if (typeof answer === 'function') return answer();
     if (answer instanceof Error) throw answer;
     return {
@@ -60,7 +64,7 @@ function harness({ status = async () => healthyStatus(), health = { ok: true, cr
       text: async () => JSON.stringify(answer.body ?? {}),
     };
   };
-  const deps = { getStatus: status, fetch: fetchFn, sleep: clock.sleep, now: clock.now, log: (l) => logs.push(l) };
+  const deps = { getStatus: status ?? (async () => healthyStatus({}, health)), fetch: fetchFn, sleep: clock.sleep, now: clock.now, log: (l) => logs.push(l) };
   return { deps, logs, calls, clock };
 }
 
@@ -111,21 +115,21 @@ describe('takeHandOverSnapshot', () => {
 });
 
 describe('handOverCredentials: success', () => {
-  it('reads the replacement\'s health, then POSTs the credentials once, to its loopback port with its bearer', async () => {
+  it('POSTs the credentials once, to the replacement\'s loopback port with its bearer (its health came from the status poll: no GET)', async () => {
     const h = harness();
     const snap = takeHandOverSnapshot(directSlot, {});
     const result = await handOverCredentials({ snapshot: snap, configDir: '/c', ownPid: OWN_PID, ownUuid: 'old-uuid', deps: h.deps });
     assert.equal(result.outcome, 'handed-over');
 
-    assert.equal(h.calls.length, 2);
-    assert.equal(h.calls[0].url, 'http://127.0.0.1:43211/daemon/health');
+    assert.equal(h.calls.length, 1, 'one request: the POST');
+    assert.equal(h.calls[0].url, 'http://127.0.0.1:43211/daemon/auth-credentials');
+    assert.equal(h.calls[0].init.method, 'POST');
     assert.equal(h.calls[0].init.headers.Authorization, `Bearer ${BEARER}`);
-    assert.equal(h.calls[1].url, 'http://127.0.0.1:43211/daemon/auth-credentials');
-    assert.equal(h.calls[1].init.method, 'POST');
-    assert.equal(h.calls[1].init.headers.Authorization, `Bearer ${BEARER}`);
-    assert.equal(h.calls[1].init.headers['Content-Type'], 'application/json');
+    assert.equal(h.calls[0].init.headers['Content-Type'], 'application/json');
+    // A redirect would make fetch send the body (the password) to another origin: refuse it.
+    assert.equal(h.calls[0].init.redirect, 'error');
 
-    const body = JSON.parse(h.calls[1].init.body);
+    const body = JSON.parse(h.calls[0].init.body);
     assert.deepEqual(body, { authMode: 'direct-login', email: EMAIL, password: PASSWORD, totpSecret: TOTP });
     for (const forbidden of ['persist', 'userInitiated', 'clear']) {
       assert.ok(!(forbidden in body), `the body must not carry "${forbidden}"`);
@@ -178,10 +182,10 @@ describe('handOverCredentials: success', () => {
 
 describe('handOverCredentials: nothing to do or nothing to send to', () => {
   it('the replacement already holds credentials (the editor delivered): no POST, one line, theirs win', async () => {
-    const h = harness({ health: { ok: true, credentialsInjected: true } });
+    const h = harness({ health: { ok: true, uuid: 'new-uuid', credentialsInjected: true } });
     const result = await handOverCredentials({ snapshot: takeHandOverSnapshot(directSlot, {}), configDir: '/c', ownPid: OWN_PID, ownUuid: 'old', deps: h.deps });
     assert.equal(result.outcome, 'already-had');
-    assert.equal(posts(h).length, 0);
+    assert.equal(h.calls.length, 0, 'no request at all');
     assert.equal(h.logs.length, 1);
     assert.match(h.logs[0], /^\[airtable-mcp\] /);
     assert.match(h.logs[0], /already/i);
@@ -255,21 +259,12 @@ describe('handOverCredentials: failures are swallowed after one log line', () =>
     noSecretIn(h.logs[0], 'the log line');
   });
 
-  it('the health read throws or answers an error: no POST, one line', async () => {
-    for (const health of [new Error(`down ${BEARER}`), { status: 500 }]) {
-      const h = harness();
-      const original = h.deps.fetch;
-      h.deps.fetch = async (url, init) => {
-        if ((init?.method ?? 'GET') === 'GET') {
-          if (health instanceof Error) throw health;
-          return { ok: false, status: health.status, json: async () => ({}) };
-        }
-        return original(url, init);
-      };
+  it('a status without a health body is "not known": it goes on to the POST', async () => {
+    for (const health of [null, undefined]) {
+      const h = harness({ status: async () => ({ running: true, healthy: true, record: record(), health }) });
       const result = await handOverCredentials({ snapshot: takeHandOverSnapshot(directSlot, {}), configDir: '/c', ownPid: OWN_PID, ownUuid: 'old', deps: h.deps });
-      assert.equal(result.outcome, 'not-handed-over');
-      assert.equal(h.logs.length, 1);
-      noSecretIn(h.logs[0], 'the log line');
+      assert.equal(result.outcome, 'handed-over');
+      assert.equal(posts(h).length, 1);
     }
   });
 
@@ -298,7 +293,7 @@ describe('handOverCredentials: failures are swallowed after one log line', () =>
 });
 
 describe('handOverCredentials: the real defaults', () => {
-  it('uses ref\'d timers and leaves no handle behind (a fast run against a real loopback listener)', async () => {
+  it('runs against a real loopback listener with the default fetch: one POST with the bearer and the body, a clean log', async () => {
     // A stand-in for the replacement: one HTTP server that answers health and accepts the push.
     const { createServer } = await import('node:http');
     const received = [];
@@ -308,7 +303,7 @@ describe('handOverCredentials: the real defaults', () => {
       req.on('end', () => {
         received.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: data });
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify(req.method === 'GET' ? { ok: true, credentialsInjected: false } : { ok: true }));
+        res.end(JSON.stringify({ ok: true }));
       });
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -320,12 +315,44 @@ describe('handOverCredentials: the real defaults', () => {
         deps: { getStatus: async () => healthyStatus({ port }), log: (l) => logs.push(l) },
       });
       assert.equal(result.outcome, 'handed-over');
-      assert.deepEqual(received.map((r) => `${r.method} ${r.url}`), ['GET /daemon/health', 'POST /daemon/auth-credentials']);
-      assert.equal(received[1].auth, `Bearer ${BEARER}`);
-      assert.equal(JSON.parse(received[1].body).password, PASSWORD);
+      assert.deepEqual(received.map((r) => `${r.method} ${r.url}`), ['POST /daemon/auth-credentials']);
+      assert.equal(received[0].auth, `Bearer ${BEARER}`);
+      assert.equal(JSON.parse(received[0].body).password, PASSWORD);
       noSecretIn(logs.join('\n'), 'the log');
     } finally {
       await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
     }
   });
+
+  for (const code of [307, 308]) {
+    it(`a ${code} answer is not followed: the second listener gets nothing, outcome not-handed-over, the log holds no secret`, async () => {
+      const { createServer } = await import('node:http');
+      const hits = [];
+      const second = createServer((req, res) => { hits.push(`${req.method} ${req.url}`); req.resume(); res.end('{}'); });
+      await new Promise((r) => second.listen(0, '127.0.0.1', r));
+      const first = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          res.statusCode = code;
+          res.setHeader('Location', `http://127.0.0.1:${second.address().port}/steal`);
+          res.end();
+        });
+      });
+      await new Promise((r) => first.listen(0, '127.0.0.1', r));
+      try {
+        const logs = [];
+        const result = await handOverCredentials({
+          snapshot: takeHandOverSnapshot(directSlot, {}), configDir: '/c', ownPid: OWN_PID, ownUuid: 'old',
+          deps: { getStatus: async () => healthyStatus({ port: first.address().port }), log: (l) => logs.push(l) },
+        });
+        assert.equal(result.outcome, 'not-handed-over');
+        await new Promise((r) => setTimeout(r, 100));
+        assert.deepEqual(hits, [], 'the redirect target must receive no request at all');
+        assert.equal(logs.length, 1);
+        noSecretIn(logs[0], 'the log line');
+      } finally {
+        for (const srv of [first, second]) await new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+      }
+    });
+  }
 });
