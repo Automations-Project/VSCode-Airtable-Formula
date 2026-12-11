@@ -236,3 +236,35 @@ describe('set_view_cell_wrap (BUG 4)', () => {
     assert.match(src, /description: 'Known issue \(2026-12\): Airtable currently refuses this request \(HTTP 403\) on at least grid and gallery views\./);
   });
 });
+
+describe('move_view_to_section: the retry gets no answer (follow-up to fix round F1, item 4)', () => {
+  const refuse = { error: { type: 'FAILED_STATE_CHECK' } };
+  const move = (client, id, index, section) => client.moveViewOrViewSection(APP, TBL, id, index, section);
+
+  it('a retry that throws keeps the first refusal and says the view may or may not have been moved', async () => {
+    const auth = fakeAuth({ sections: 2, post: (url, params, calls) => {
+      if (posts({ calls }).length === 1) return json(refuse, 422);
+      throw new Error('HTTP request exceeded 15s; upstream may be unresponsive');
+    } });
+    await assert.rejects(
+      () => move(new AirtableClient(auth), 'viwA', 0, undefined),
+      (e) => {
+        assert.match(e.message, /^moveViewOrViewSection failed \(422\): .*FAILED_STATE_CHECK/);
+        assert.match(e.message, /second try at index 2 got no answer/);
+        assert.match(e.message, /may or may not have been moved to index 2/);
+        assert.match(e.message, /HTTP request exceeded 15s/);
+        return true;
+      },
+    );
+    assert.equal(posts(auth).length, 2);
+  });
+
+  it('a retry answered with a 503 says the same; a retry answered with a 422 does not', async () => {
+    const mk = (status) => fakeAuth({ sections: 1, post: (url, params, calls) => (posts({ calls }).length === 1 ? json(refuse, 422) : json({ error: { type: 'X' } }, status)) });
+    await assert.rejects(() => move(new AirtableClient(mk(503)), 'viwA', 0, undefined), /may or may not have been moved to index 1/);
+    await assert.rejects(
+      () => move(new AirtableClient(mk(422)), 'viwA', 0, undefined),
+      (e) => { assert.doesNotMatch(e.message, /may or may not/); assert.match(e.message, /second try at index 1 failed too/); return true; },
+    );
+  });
+});

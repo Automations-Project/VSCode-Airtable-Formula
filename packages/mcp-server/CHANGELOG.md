@@ -29,13 +29,14 @@ the "Not verified" list at the end of this section names what that leaves open. 
   lists `failedColumnId`, `writtenColumnIds` and `notAttemptedColumnIds`, and the reply `hint` says that some cells
   were written (a row that fails before its first request has only `rowId` and `error`). A failed row of
   `create_records` that Airtable refused still wrote nothing (a row is one request); its description says so.
-- **A request that got no answer is no longer reported as certainly not done.** `create_records` chooses each new
-  row's id itself, so when a create request ends in a timeout or a network error (no answer from Airtable) the row may
+- **A request with no definite answer is no longer reported as certainly not done.** `create_records` chooses each new
+  row's id itself, so when a create request ends in a timeout or a network error (no answer from Airtable), or Airtable
+  answers with a status of 500 or above (a 502 or 504 can come back after the write was carried out), the row may
   exist: that failed entry now carries `rowId` (the id that was sent) and `mayExist: true`, and its `error` says the row
   may or may not have been created and should be looked for before the record is created again. `update_records`
-  does the same for a cell: when the failing request got no answer the failed entry has
-  `failedCellMayHaveBeenWritten: true` and its `error` says that cell may be written. An answered refusal (an HTTP
-  status, `FIELD_FORBIDDEN`) keeps its old entry. The reply `hint` explains both keys. The sync engine reads only
+  does the same for a cell: when the failing request got no definite answer the failed entry has
+  `failedCellMayHaveBeenWritten: true` and its `error` says that cell may be written. An answer below 500 (a 4xx, or
+  `FIELD_FORBIDDEN`, which is a 403) is a definite refusal and keeps its old entry. The reply `hint` explains both keys. The sync engine reads only
   `error`, `sourceKey` and `rowId` of these entries and behaves as before; the text of a warning it writes for such a
   row now ends with the added sentence.
 - **`duplicate_records` works again.** It always failed with `pasteCells failed (422) … Invalid data`. It no longer
@@ -45,8 +46,9 @@ the "Not verified" list at the end of this section names what that leaves open. 
   (a link that could not be added to a duplicated record; it says how many links were added before the failure:
   `linksAdded` of `linksWanted`) and `cellWarnings` when there are any. **The reply changed:** `duplicated` was `true`
   and is now the list of `{ sourceRowId, newRowId }`, and the old `count` and `rowIds` keys are gone, so anything that
-  read the old reply breaks. A create that got no answer is listed in `failed` with `possiblyCreatedRowId` (the row may
-  exist). Limits: only the first 1000 rows of the view, and only rows its filters show, can be duplicated (a source id
+  read the old reply breaks. A create with no definite answer is listed in `failed` with `possiblyCreatedRowId` (the row may
+  exist); a link request with no definite answer is marked `lastLinkMayHaveBeenAdded: true` and its `error` says the
+  link may or may not have been added. Limits: only the first 1000 rows of the view, and only rows its filters show, can be duplicated (a source id
   outside them is reported as failed with that explanation). The new rows are created with the given view as the
   active view, so they may show up in it. Copied linked-record cells are expected to add the new row
   to the inverse link field of the other table; that has not been seen (see "Not verified").
@@ -61,9 +63,10 @@ the "Not verified" list at the end of this section names what that leaves open. 
   something (a field whose only dependent was another field of the same call can then be deleted), and reports each
   field that stays refused with its own `dependents`. The reply carries one `hint` about `force`. The reply stays
   small when many fields are refused: at most 5 dependents per field (`dependentsOmitted` says how many more there
-  were), a `dependents` list for the first 20 refused fields only (the others carry `dependentCount` only), written
+  were), a `dependents` list for the first 20 refused fields only (the others carry `dependentCount` and the one-line
+  `error` `Field has schema dependencies; force=false`), written
   without indentation past 20 failures, and the `hint` says once how many entries were shortened (100 refused fields
-  with 2 dependents each come to about 11 KB; with 8 each, about 15 KB; before this, a reply of that size was not
+  with 2 dependents each come to about 15 KB; with 8 each, about 19 KB; before this, a reply of that size was not
   bounded). With `checkpointFile`, the file is rewritten after each field that is deleted (or fails for another
   reason) one by one, and once when the call ends; fields refused for their dependents, and a table batch deleted in
   one request, are recorded when the call ends; `remaining` lists the fields not yet settled. A batch with one
@@ -89,7 +92,9 @@ the "Not verified" list at the end of this section names what that leaves open. 
   move of a view (any view, not only one leaving a section) that is refused with `FAILED_STATE_CHECK` at an index
   from 0 up to the number of sections minus one is retried once at the number of sections; the reply says
   `requestedTargetIndex`, `targetIndex` and why. The ordering is an inference, not a recorded rule (see "Not
-  verified"); a negative index is not retried.
+  verified"); a negative index is not retried. If the retry request itself gets no definite answer (no answer, or a
+  status of 500 or above), the error keeps the first refusal's text and says the view may or may not have been moved to
+  the retry's index.
 - **`reorder_view_fields` documents its index:** the position counts all columns of the view (visible and hidden), the
   primary field is position 0 and cannot be moved, and 0 is treated as 1.
 - **`validate_formula` says more when Airtable says a formula is invalid.** Airtable answers `FAILED_STATE_CHECK` with

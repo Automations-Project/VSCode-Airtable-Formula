@@ -260,17 +260,22 @@ export const MAYBE_CREATED_HINT =
 export const MAYBE_WRITTEN_HINT =
   'A failed entry with failedCellMayHaveBeenWritten: true is a request that got no answer, so that one cell may be written too: read the record before writing it again.';
 
+/** True for an HTTP status that does not say whether the request was carried out (500 and above). */
+export const isUncertainStatus = (status) => Number.isInteger(status) && status >= 500;
+
 /**
  * True when a thrown error is an ANSWER from Airtable (or a refusal raised before anything was sent), so
  * the request certainly changed nothing: the transport's FIELD_FORBIDDEN (an HTTP 403), an error that
- * carries an HTTP status, and the login / session refusals. Every other throw (a timeout, a reset socket,
- * a network error, a wall-clock budget) is a request that got NO answer: Airtable may have carried it out.
+ * carries an HTTP status below 500, and the login / session refusals. Every other throw (a timeout, a reset
+ * socket, a network error, a wall-clock budget) is a request that got NO answer, and an error with a status
+ * of 500 or above is an answer that does not say whether the request was carried out (a 502 or 504 can come
+ * back after the write): Airtable may have carried either out.
  * @param {unknown} err
  * @returns {boolean}
  */
 export function isDefiniteRefusal(err) {
   if (err?.code === 'FIELD_FORBIDDEN') return true;
-  if (Number.isInteger(err?.status) && err.status > 0) return true;
+  if (Number.isInteger(err?.status) && err.status > 0) return err.status < 500;
   const text = String(err?.message ?? err);
   if (/^(FIELD_FORBIDDEN|LOGIN_|CREDENTIALS_|DIRECT_LOGIN_|BYO_CREDENTIALS_)/.test(text)) return true;
   // The dead-session breaker: its own refusal, or repeated HTTP refusals; not the variants that report a lost connection.

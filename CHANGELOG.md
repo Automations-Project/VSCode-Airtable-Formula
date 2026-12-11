@@ -20,17 +20,19 @@ against a live Airtable account. No tool was added or removed and no tool count 
   `update_records` refuses multiple-select, attachment, linked-record and multiple-collaborator cells before
   sending (it cannot write them; a single collaborator cell is still written) and, when a row fails part-way, lists
   which cells were written (`writtenColumnIds`, `failedColumnId`, `notAttemptedColumnIds`). A request that got no
-  answer (a timeout, a network error) is no longer reported as certainly not done: `create_records` then gives the
-  id it sent with `mayExist: true`, and `update_records` marks the cell with `failedCellMayHaveBeenWritten: true`.
+  answer (a timeout, a network error) or was answered with a status of 500 or above (a 502 or 504 can follow the write)
+  is no longer reported as certainly not done: `create_records` then gives the id it sent with `mayExist: true`, and
+  `update_records` marks the cell with `failedCellMayHaveBeenWritten: true`; an answer below 500 stays a plain failure.
 - **`duplicate_records` works again** (it failed every time). Attachments and collaborators are not copied and are
   named in `skippedColumns`; only the first 1000 rows of the given view can be duplicated. **The reply changed:**
   `duplicated` was `true` and is now a list of `{ sourceRowId, newRowId }`, and `count` and `rowIds` are gone, so
-  anything that read the old reply must be changed. A create that got no answer is listed in `failed` with
-  `possiblyCreatedRowId`, because that row may exist.
+  anything that read the old reply must be changed. A create that got no definite answer is listed in `failed` with
+  `possiblyCreatedRowId`, because that row may exist, and a link request with no definite answer is marked
+  `lastLinkMayHaveBeenAdded`.
 - **`delete_field` gives a short refusal** naming the dependents instead of a 165 KB dependency graph (the graph is
   returned only with `debug`); **`delete_fields`** refuses only the fields that really have dependents, and its
   reply stays small when many fields are refused (at most 5 dependents per field, a list for the first 20 refused
-  fields only; `dependentCount` is always complete).
+  fields only; `dependentCount` is always complete, and every entry keeps a one-line `error`).
 - **`create_field` / `update_field_config` accept `dateFormat` in any case** (`iso` is sent as `ISO`); a `rating`
   field needs no options on create; the `create_field` reply adds `storedType` when Airtable's internal type name
   differs from the one you asked for.

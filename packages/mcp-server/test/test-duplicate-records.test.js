@@ -228,3 +228,32 @@ describe('AirtableClient.duplicateRecords: uncertain results (fix round F1, A1 a
     assert.match(result.linkWarnings[0].error, /0 of 2 links were added before the failure/);
   });
 });
+
+describe('AirtableClient.duplicateRecords: a link request with no definite answer (follow-up to fix round F1, item 3)', () => {
+  it('a link request that threw without a definite answer says the link may or may not have been added', async () => {
+    let n = 0;
+    const auth = fakeAuth({
+      onPost(url) {
+        if (/updateArrayTypeCellByAddingItem$/.test(url) && ++n === 2) throw new Error('HTTP request exceeded 15s; upstream may be unresponsive');
+        return undefined;
+      },
+    });
+    const result = await clientFor(auth).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    const w = result.linkWarnings[0];
+    assert.equal(w.linksAdded, 1);
+    assert.equal(w.lastLinkMayHaveBeenAdded, true);
+    assert.match(w.error, /^HTTP request exceeded 15s/);
+    assert.match(w.error, /the next link may or may not have been added/);
+  });
+
+  it('a 502 answer is uncertain too; a 403 answer is a plain failure', async () => {
+    const answer = (status) => ({ ok: false, status, json: async () => ({}), text: async () => 'x' });
+    const a = fakeAuth({ onPost: (url) => (/updateArrayTypeCellByAddingItem$/.test(url) ? answer(502) : undefined) });
+    const r1 = await clientFor(a).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    assert.equal(r1.linkWarnings[0].lastLinkMayHaveBeenAdded, true);
+    const b = fakeAuth({ onPost: (url) => (/updateArrayTypeCellByAddingItem$/.test(url) ? answer(403) : undefined) });
+    const r2 = await clientFor(b).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    assert.equal('lastLinkMayHaveBeenAdded' in r2.linkWarnings[0], false);
+    assert.doesNotMatch(r2.linkWarnings[0].error, /may or may not/);
+  });
+});

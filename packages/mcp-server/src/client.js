@@ -1,7 +1,7 @@
 import { SchemaCache } from './cache.js';
 import { formulaRefsToIds } from './formula-refs.js';
 import { isColumnVisible } from './column-visibility.js';
-import { needsDateNormalization, normalizeDateCellValue, isDateColumn, prepareCells, planDuplicateColumns, isDefiniteRefusal } from './record-cells.js';
+import { needsDateNormalization, normalizeDateCellValue, isDateColumn, prepareCells, planDuplicateColumns, isDefiniteRefusal, isUncertainStatus } from './record-cells.js';
 import { buildCreateCells, linkRecId } from './sync/cells.js';
 import { randomBytes, createHash } from 'node:crypto';
 
@@ -491,6 +491,7 @@ export function deleteFieldsReplyText(result, total) {
 const MAX_ENTRY_DEPENDENTS = 5;
 /** Only this many refused fields of one delete_fields call carry a dependents list; the others carry dependentCount only. */
 const MAX_REFUSED_WITH_LISTS = 20;
+const SHORT_DEPENDENCY_ERROR = 'Field has schema dependencies; force=false';
 const FORCE_DELETE_HINT_MANY = 'Fields listed with dependents were refused because other objects depend on them; force: true deletes such fields anyway (the dependents are not deleted and may stop working or show errors).';
 const FORCE_DELETE_HINT = 'force: true deletes the field anyway; the dependents are not deleted and may stop working or show errors.';
 const DEPENDENCY_REFUSAL_REASON = 'Airtable refused to delete this field because other objects depend on it (SCHEMA_DEPENDENCIES_VALIDATION_FAILED).';
@@ -1056,7 +1057,7 @@ export class AirtableClient {
         delete f.dependents;
         delete f.dependentsOmitted;
         delete f.edgeCounts;
-        delete f.error; // the hint says why such a field is listed
+        f.error = SHORT_DEPENDENCY_ERROR; // the one-line reason, without the details the entry left out
       } else if (f.dependentsOmitted) {
         shortened++;
       }
@@ -1859,7 +1860,17 @@ export class AirtableClient {
         const sectionCount = payload.targetIndex >= 0 ? await this._countViewSections(appId, tableId) : 0;
         if (sectionCount > payload.targetIndex && payload.targetIndex >= 0) {
           const retry = { ...payload, targetIndex: sectionCount };
-          const res2 = await this.auth.postForm(url, this._mutationParams(retry, appId), appId);
+          let res2;
+          try {
+            res2 = await this.auth.postForm(url, this._mutationParams(retry, appId), appId);
+          } catch (retryErr) {
+            const why = String(retryErr?.message || retryErr);
+            throw new Error(
+              isDefiniteRefusal(retryErr)
+                ? `${failure} (a second try at index ${sectionCount} failed too: ${why})`
+                : `${failure} (a second try at index ${sectionCount} got no answer: ${why}; the view may or may not have been moved to index ${sectionCount}.)`,
+            );
+          }
           if (res2.ok) {
             this.cache.invalidate(appId);
             const data = await res2.json().catch(() => ({}));
@@ -1867,6 +1878,10 @@ export class AirtableClient {
               ...(data && typeof data === 'object' ? data : {}),
               indexAdjusted: { requestedTargetIndex: payload.targetIndex, targetIndex: sectionCount, sectionCount },
             };
+          }
+          if (isUncertainStatus(res2.status)) {
+            const body2 = await res2.text().catch(() => '');
+            throw new Error(`${failure} (a second try at index ${sectionCount} got an answer that does not say whether it was carried out (${res2.status}): ${body2}, so the view may or may not have been moved to index ${sectionCount}.)`);
           }
           throw new Error(
             `${failure} (a second try at index ${sectionCount} failed too.) ` +
@@ -2793,10 +2808,11 @@ export class AirtableClient {
             const partial = Number.isInteger(res2.added)
               ? { linksAdded: res2.added, linksWanted: items.length }
               : {};
-            const error = partial.linksWanted !== undefined
+            let error = partial.linksWanted !== undefined
               ? `${res2.error} (${res2.added} of ${items.length} links were added before the failure.)`
               : res2.error;
-            linkWarnings.push({ sourceRowId, newRowId: c.rowId, fieldId: col.id, fieldName: col.name || col.id, error, ...partial });
+            if (res2.uncertain) error += ' The last link request got no definite answer, so the next link may or may not have been added.';
+            linkWarnings.push({ sourceRowId, newRowId: c.rowId, fieldId: col.id, fieldName: col.name || col.id, error, ...partial, ...(res2.uncertain ? { lastLinkMayHaveBeenAdded: true } : {}) });
           }
         }
       }
@@ -2954,9 +2970,10 @@ export class AirtableClient {
    *   `validate` (the create_records tool sets it; the sync engine does not): read the table schema
    *   and check every cell of a row with `prepareCells` before the row's request. A row that fails a
    *   check is reported failed and nothing is sent for it. All cells of a row travel in ONE request,
-   *   so a failed row wrote nothing. A failed entry for a request that got NO answer (a timeout, a
-   *   network error) also carries `rowId` (the id this call sent) and `mayExist: true`: Airtable may have
-   *   created that row, and `error` says so. A refusal Airtable answered carries neither: nothing was created.
+   *   so a failed row wrote nothing. A failed entry for a request with no definite answer (a timeout, a
+   *   network error, or a status of 500 or above) also carries `rowId` (the id this call sent) and
+   *   `mayExist: true`: Airtable may have created that row, and `error` says so. A refusal Airtable answered
+   *   (a status below 500) carries neither: nothing was created.
    *   With `validate`, a row refused for an unknown column or a select value that is no choice is checked
    *   once more against a fresh schema (one fresh read per call, none when every row passes).
    * @returns {Promise<{created: {rowId:string, sourceKey:any}[], failed: {sourceKey:any, error:string, rowId?:string, mayExist?:true}[]}>}
@@ -3017,7 +3034,18 @@ export class AirtableClient {
         const res = await g(() => this.auth.postForm(url, this._mutationParams(payload, appId), appId));
         if (!res.ok) {
           const body = await res.text().catch(() => '');
-          failed.push({ sourceKey: row.sourceKey ?? null, error: `createRecords row failed (${res.status}): ${body}` });
+          const error = `createRecords row failed (${res.status}): ${body}`;
+          if (isUncertainStatus(res.status)) {
+            // A 5xx answer does not say whether the row was created (a 502 or 504 can follow the write).
+            failed.push({
+              sourceKey: row.sourceKey ?? null,
+              error: `${error}. Airtable answered with an error status that does not say whether the request was carried out, so row ${rowId} may or may not have been created: look for it before creating this record again.`,
+              rowId,
+              mayExist: true,
+            });
+          } else {
+            failed.push({ sourceKey: row.sourceKey ?? null, error });
+          }
           continue;
         }
         created.push({ rowId, sourceKey: row.sourceKey ?? null });
@@ -3047,9 +3075,9 @@ export class AirtableClient {
    * A request that fails mid-row leaves the cells before it written, so a failed entry says which:
    * `{ rowId, error, failedColumnId, writtenColumnIds, notAttemptedColumnIds }`. A row that fails
    * BEFORE its first request (empty, bad date, failed `validate` check) has only `{ rowId, error }`.
-   * When the failing request got NO answer (a timeout, a network error), the entry also has
-   * `failedCellMayHaveBeenWritten: true` and `error` says that cell may be written; a refusal Airtable
-   * answered (an HTTP status, FIELD_FORBIDDEN) does not.
+   * When the failing request got no definite answer (a timeout, a network error, a status of 500 or
+   * above), the entry also has `failedCellMayHaveBeenWritten: true` and `error` says that cell may be written;
+   * a refusal Airtable answered (a status below 500, FIELD_FORBIDDEN) does not.
    *
    * @param {string} appId
    * @param {string} tableId   (kept for symmetry / future routing)
@@ -3116,6 +3144,11 @@ export class AirtableClient {
               const body = await res.text().catch(() => '');
               rowFailed = `updatePrimitiveCell ${columnId} failed (${res.status}): ${body}`;
               failedColumnId = columnId;
+              if (isUncertainStatus(res.status)) {
+                // A 5xx answer does not say whether the cell was written.
+                cellMayHaveBeenWritten = true;
+                rowFailed = `${rowFailed}. Airtable answered with an error status that does not say whether the request was carried out, so ${columnId} may or may not have been written.`;
+              }
               break;
             }
             writtenColumnIds.push(columnId);
@@ -3340,13 +3373,14 @@ export class AirtableClient {
         const res = await g(() => this.auth.postForm(url, this._mutationParams({ columnId, item }, appId), appId));
         if (!res.ok) {
           const body = await res.text().catch(() => '');
-          return { ok: false, added, error: `addLinkItem failed (${res.status}): ${body}` };
+          return { ok: false, added, error: `addLinkItem failed (${res.status}): ${body}`, ...(isUncertainStatus(res.status) ? { uncertain: true } : {}) };
         }
         added++;
       }
       return { ok: true, added };
     } catch (err) {
-      return { ok: false, added, error: String(err?.message || err) };
+      // `uncertain`: the request that threw got no definite answer, so the link in flight may have been added.
+      return { ok: false, added, error: String(err?.message || err), ...(isDefiniteRefusal(err) ? {} : { uncertain: true }) };
     }
   }
 

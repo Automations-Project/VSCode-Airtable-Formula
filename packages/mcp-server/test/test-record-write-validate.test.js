@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AirtableClient } from '../src/client.js';
-import { prepareCells, recordWriteHint, FIELD_FORBIDDEN_HINT } from '../src/record-cells.js';
+import { prepareCells, recordWriteHint, FIELD_FORBIDDEN_HINT, isDefiniteRefusal } from '../src/record-cells.js';
 
 // Fake auth in the style of test-record-write.test.js: records every call, answers 200 unless told otherwise.
 function createMockAuth(responses = {}) {
@@ -480,5 +480,63 @@ describe('cell checking reads the schema fresh once before refusing for a missin
     const r = await client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldNope: 'x' } }], { validate: true });
     assert.equal(r.failed.length, 1);
     assert.match(r.failed[0].error, /fldNope: no such field/);
+  });
+});
+
+describe('a 5xx answer is not a refusal (follow-up to fix round F1, item 1)', () => {
+  const T = { id: 'tblT', views: [{ id: 'viwFIRST' }], columns: [
+    { id: 'fldA', name: 'A', type: 'text' }, { id: 'fldB', name: 'B', type: 'text' },
+  ] };
+  const answer = (status) => () => ({ ok: false, status, json: async () => ({}), text: async () => `body${status}` });
+
+  it('isDefiniteRefusal: a status below 500 is definite, 500 and above is not, FIELD_FORBIDDEN always is', () => {
+    const withStatus = (status) => Object.assign(new Error('x'), { status });
+    assert.equal(isDefiniteRefusal(withStatus(422)), true);
+    assert.equal(isDefiniteRefusal(withStatus(404)), true);
+    assert.equal(isDefiniteRefusal(withStatus(500)), false);
+    assert.equal(isDefiniteRefusal(withStatus(502)), false);
+    assert.equal(isDefiniteRefusal(withStatus(504)), false);
+    assert.equal(isDefiniteRefusal(Object.assign(new Error('FIELD_FORBIDDEN (403)'), { code: 'FIELD_FORBIDDEN' })), true);
+  });
+
+  it('createRecords: a 422 answer is a plain failure, a 503 answer is uncertain with the row id', async () => {
+    const a = clientWithTable(createMockAuth({ postForm: answer(422) }), T);
+    const r1 = await a.client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldA: 'x' }, sourceKey: 'k' }], { viewId: 'viwT' });
+    assert.deepEqual(r1.failed, [{ sourceKey: 'k', error: 'createRecords row failed (422): body422' }]);
+
+    const auth = createMockAuth({ postForm: answer(503) });
+    const b = clientWithTable(auth, T);
+    const r2 = await b.client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldA: 'x' }, sourceKey: 'k' }], { viewId: 'viwT' });
+    const sentId = auth.calls[0].url.match(/row\/(rec[A-Za-z0-9]+)\/create/)[1];
+    assert.equal(r2.created.length, 0);
+    assert.equal(r2.failed[0].mayExist, true);
+    assert.equal(r2.failed[0].rowId, sentId);
+    assert.ok(r2.failed[0].error.startsWith('createRecords row failed (503): body503'));
+    assert.ok(r2.failed[0].error.includes(sentId) && /may or may not have been created/.test(r2.failed[0].error));
+    assert.match(recordWriteHint(r2.failed), /mayExist/);
+  });
+
+  it('createRecords: a thrown error that carries a 5xx status is uncertain too', async () => {
+    const auth = createMockAuth({ postForm: () => { throw Object.assign(new Error('bad gateway'), { status: 502 }); } });
+    const { client } = clientWithTable(auth, T);
+    const r = await client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldA: 'x' }, sourceKey: 'k' }], { viewId: 'viwT' });
+    assert.equal(r.failed[0].mayExist, true);
+  });
+
+  it('updateRecords: a 422 answer is a plain failure, a 503 answer marks the cell as possibly written', async () => {
+    const onB = (status) => createMockAuth({ postForm(url, params) { return JSON.parse(params.stringifiedObjectParams).columnId === 'fldB' ? answer(status)() : undefined; } });
+    const a = clientWithTable(onB(422), T);
+    const r1 = await a.client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldA: '1', fldB: '2' } }], { validate: true });
+    assert.equal('failedCellMayHaveBeenWritten' in r1.failed[0], false);
+    assert.match(r1.failed[0].error, /^updatePrimitiveCell fldB failed \(422\): body422$/);
+
+    const b = clientWithTable(onB(503), T);
+    const r2 = await b.client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldA: '1', fldB: '2' } }], { validate: true });
+    const f = r2.failed[0];
+    assert.equal(f.failedCellMayHaveBeenWritten, true);
+    assert.equal(f.failedColumnId, 'fldB');
+    assert.deepEqual(f.writtenColumnIds, ['fldA']);
+    assert.ok(f.error.startsWith('updatePrimitiveCell fldB failed (503): body503'));
+    assert.match(f.error, /fldB may or may not have been written/);
   });
 });

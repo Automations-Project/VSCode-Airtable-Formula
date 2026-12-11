@@ -372,11 +372,11 @@ describe('delete_fields reply size when many fields are refused (fix round F1, A
   // the text the delete_fields handler returns without debug
   const replyOf = (r, total) => deleteFieldsReplyText(r, total);
 
-  it('100 refused fields, 2 dependents each: the reply stays under 12 KB without debug', async () => {
+  it('100 refused fields, 2 dependents each: the reply stays under 16 KB without debug', async () => {
     const { auth, fields } = manyRefused(100, 2);
     const r = await new AirtableClient(auth).deleteFields('appX', fields);
     assert.equal(r.failed.length, 100);
-    assert.ok(replyOf(r, 100).length < 12 * 1024, `reply is ${replyOf(r, 100).length} bytes`);
+    assert.ok(replyOf(r, 100).length < 16 * 1024, `reply is ${replyOf(r, 100).length} bytes`);
   });
 
   it('at most 5 dependents per refused field, with dependentsOmitted and the complete dependentCount', async () => {
@@ -398,8 +398,8 @@ describe('delete_fields reply size when many fields are refused (fix round F1, A
       assert.equal('dependents' in f, false);
       assert.equal('dependentsOmitted' in f, false);
       assert.equal(f.dependentCount, 2);
-      assert.equal('error' in f, false);
-      assert.deepEqual(Object.keys(f).sort(), ['dependentCount', 'fieldId', 'name']);
+      assert.equal(f.error, 'Field has schema dependencies; force=false', 'every failed entry says why it failed');
+      assert.deepEqual(Object.keys(f).sort(), ['dependentCount', 'error', 'fieldId', 'name']);
     }
     assert.match(r.hint, /force: true/);
     assert.equal(r.hint.match(/10 refused fields/g)?.length, 1, 'says once that 10 entries were shortened');
