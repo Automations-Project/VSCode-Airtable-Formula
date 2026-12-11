@@ -3,6 +3,17 @@ import { before, after } from 'node:test';
 
 export const PINNED_OWN_PID = 2_000_000_001;
 
+/**
+ * A pid no host can have: above Linux's pid_max (4194304) and macOS's (99998), and odd so never a
+ * Windows pid (multiples of 4). Use it for every made-up pid that can reach a real OS call
+ * (`process.kill`, `/proc/<pid>/...`): a real process can own any plausible pid (4242 on CI), and a
+ * test must never be able to signal or read one. n = 0, 1, 2, ... gives distinct pids; none equals
+ * PINNED_OWN_PID.
+ */
+export function impossiblePid(n = 0) {
+  return 2_000_001_001 + 2 * n;
+}
+
 const slot = Symbol.for('airtable-user-mcp.test.realPidDescriptor');
 
 /**

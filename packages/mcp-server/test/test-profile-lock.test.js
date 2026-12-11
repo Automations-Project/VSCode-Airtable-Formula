@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { isProfileLockError, killProfileHolders } from '../src/profile-lock.js';
-import { pinOwnPid } from './own-pid.js';
+import { pinOwnPid, impossiblePid } from './own-pid.js';
 
 /**
  * Chrome persistent-profile lock recovery — pure unit tests.
@@ -130,9 +130,12 @@ describe('killProfileHolders', () => {
 
   it('reports the pids the guarded eviction actually killed', async () => {
     const profileDir = '/home/user/.airtable-user-mcp/.chrome-profile';
+    // killProfileHolders reaches the REAL /proc/<pid>/cmdline and process.kill: the pid must not be
+    // one a real process can own (a real pid 4242 on the CI runner made this fail with `[]`).
+    const squatter = impossiblePid(0);
     const s = spy();
     s.impl = async (file, args) => {
-      if (file === 'pgrep' && args.includes('-f')) return { stdout: '4242\n' };
+      if (file === 'pgrep' && args.includes('-f')) return { stdout: `${squatter}\n` };
       if (file === 'ps') return { stdout: `/opt/google/chrome/chrome --user-data-dir=${profileDir}` };
       return { stdout: '' };
     };
@@ -142,7 +145,7 @@ describe('killProfileHolders', () => {
       exec: (f, a) => s.exec(f, a),
     });
     assert.equal(out.platform, 'linux');
-    assert.deepEqual(out.pids, [4242]);
+    assert.deepEqual(out.pids, [squatter]);
     assert.equal(out.killed, true);
   });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { impossiblePid } from './own-pid.js';
 
 // Real fs throughout; renameSync is wrapped so one test can make a single rename fail.
 vi.mock('fs', async importOriginal => {
@@ -86,7 +87,7 @@ describe('skill installer', () => {
     fs.mkdirSync(path.join(target, 'airtable-formula'), { recursive: true });
     fs.writeFileSync(path.join(target, 'airtable-formula', 'AGENT.md'), 'old');
     fs.mkdirSync(path.join(target, `.airtable-formula.tmp-${process.pid}`), { recursive: true });
-    fs.mkdirSync(path.join(target, '.airtable-formula.tmp-424242'), { recursive: true });   // left by a crashed install (dead pid)
+    fs.mkdirSync(path.join(target, `.airtable-formula.tmp-${impossiblePid(0)}`), { recursive: true });   // left by a crashed install (dead pid)
     const live = `.airtable-formula.tmp-old-${process.ppid}`;   // another window's swap in flight (its pid is alive)
     fs.mkdirSync(path.join(target, live), { recursive: true });
     await installSkill('global', env);
