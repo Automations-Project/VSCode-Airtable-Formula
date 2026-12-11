@@ -5,7 +5,7 @@
 // Nothing here talks to Airtable: the fake auth below answers from tables of canned responses.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { AirtableClient } from '../src/client.js';
+import { AirtableClient, deleteFieldsReplyText } from '../src/client.js';
 
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body, text: async () => JSON.stringify(body) });
 const DEP_TYPE = 'SCHEMA_DEPENDENCIES_VALIDATION_FAILED';
@@ -342,5 +342,73 @@ describe('delete_fields refuses only the fields that have dependents (BUG 6)', (
     assert.deepEqual(log[1].settledFieldIds.sort(), ['fldA', 'fldC']);
     assert.equal(log[1].index, 1);
     assert.equal(log[1].failed, 1);
+  });
+});
+
+describe('delete_fields reply size when many fields are refused (fix round F1, A3)', () => {
+  const batchUrl = (t) => `https://airtable.com/v0.3/table/${t}/destroyMultipleColumns`;
+  const colUrl = (f) => `https://airtable.com/v0.3/column/${f}/destroy`;
+  const idOf = (i) => `fld${String(i).padStart(14, '0')}`;
+
+  // N fields in one table, every one refused with `deps` dependents of its own (the `dependents` list shape).
+  function manyRefused(n, deps) {
+    const columns = Array.from({ length: n }, (_, i) => ({ id: idOf(i), name: `Field ${i}`, type: 'text', typeOptions: {} }));
+    const schema = { data: { tableSchemas: [{ id: 'tbl1', name: 'T', columns, views: [] }] } };
+    const dependentsOf = (i) => Array.from({ length: deps }, (_, d) => ({ kind: 'field', id: idOf(1000 + i * 10 + d), name: `Formula ${i}-${d}` }));
+    const auth = {
+      calls: [],
+      getSecretSocketId: () => 'socTEST',
+      get: () => json(200, schema),
+      postForm(url) {
+        this.calls.push(url);
+        if (url === batchUrl('tbl1')) return json(422, { error: { type: DEP_TYPE, details: { dependents: [] } } });
+        const m = url.match(/column\/(fld\d+)\/destroy$/);
+        if (m) return json(422, { error: { type: DEP_TYPE, details: { dependents: dependentsOf(Number(m[1].slice(3))) } } });
+        throw new Error(`unexpected ${url}`);
+      },
+    };
+    return { auth, fields: columns.map((c) => ({ fieldId: c.id, expectedName: c.name })) };
+  }
+  // the text the delete_fields handler returns without debug
+  const replyOf = (r, total) => deleteFieldsReplyText(r, total);
+
+  it('100 refused fields, 2 dependents each: the reply stays under 12 KB without debug', async () => {
+    const { auth, fields } = manyRefused(100, 2);
+    const r = await new AirtableClient(auth).deleteFields('appX', fields);
+    assert.equal(r.failed.length, 100);
+    assert.ok(replyOf(r, 100).length < 12 * 1024, `reply is ${replyOf(r, 100).length} bytes`);
+  });
+
+  it('at most 5 dependents per refused field, with dependentsOmitted and the complete dependentCount', async () => {
+    const { auth, fields } = manyRefused(3, 8);
+    const r = await new AirtableClient(auth).deleteFields('appX', fields);
+    for (const f of r.failed) {
+      assert.equal(f.dependents.length, 5);
+      assert.equal(f.dependentCount, 8);
+      assert.equal(f.dependentsOmitted, 3);
+    }
+  });
+
+  it('only the first 20 refused fields carry a dependents list; the others carry dependentCount only, and the hint says how many were shortened once', async () => {
+    const { auth, fields } = manyRefused(30, 2);
+    const r = await new AirtableClient(auth).deleteFields('appX', fields);
+    assert.equal(r.failed.length, 30);
+    for (const f of r.failed.slice(0, 20)) assert.equal(f.dependents.length, 2);
+    for (const f of r.failed.slice(20)) {
+      assert.equal('dependents' in f, false);
+      assert.equal('dependentsOmitted' in f, false);
+      assert.equal(f.dependentCount, 2);
+      assert.equal('error' in f, false);
+      assert.deepEqual(Object.keys(f).sort(), ['dependentCount', 'fieldId', 'name']);
+    }
+    assert.match(r.hint, /force: true/);
+    assert.equal(r.hint.match(/10 refused fields/g)?.length, 1, 'says once that 10 entries were shortened');
+  });
+
+  it('a small refusal is not shortened and the hint is the plain one', async () => {
+    const { auth, fields } = manyRefused(3, 2);
+    const r = await new AirtableClient(auth).deleteFields('appX', fields);
+    for (const f of r.failed) assert.equal(f.dependents.length, 2);
+    assert.doesNotMatch(r.hint, /shortened/);
   });
 });

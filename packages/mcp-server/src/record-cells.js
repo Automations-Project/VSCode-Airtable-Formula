@@ -151,7 +151,7 @@ function mapChoice(value, column, choices) {
       return { error: `"${value}" matches more than one choice of ${label} (${hits.map((c) => c.id).join(', ')}). Use a choice id (sel…).` };
     }
   }
-  return { error: `"${String(value)}" is not a choice of ${label}. Use a choice id (sel…) or an exact choice name. Choices: ${choicesText(choices)}.` };
+  return { error: `"${String(value)}" is not a choice of ${label}. Use a choice id (sel…) or an exact choice name. Choices: ${choicesText(choices)}.`, notAChoice: true };
 }
 
 function refuseUpdateOfArray(column) {
@@ -182,16 +182,21 @@ const isArrayKind = (type) =>
  * @param {Array<[string, unknown]>} entries
  * @param {{columns?: object[], fields?: object[]}} table
  * @param {{mode: 'create'|'update'}} opts
- * @returns {{entries: Array<[string, unknown]>}|{error: string}}
+ * An `error` result also carries `schemaMayBeStale: true` when a cell was refused because its column is
+ * unknown or its value is not a choice of the select column: those are the two refusals a schema that was
+ * cached a few seconds ago can cause (a field or a choice added in Airtable's own UI since), so the caller
+ * may read the schema fresh and check the row again.
+ * @returns {{entries: Array<[string, unknown]>}|{error: string, schemaMayBeStale?: true}}
  */
 export function prepareCells(entries, table, { mode }) {
   const columns = table?.columns || table?.fields || [];
   const byId = new Map(columns.map((c) => [c.id, c]));
   const out = [];
   const errors = [];
+  let stale = false;
   for (const [columnId, value] of entries) {
     const column = byId.get(columnId);
-    if (!column) { errors.push(`${columnId}: no such field in this table.`); continue; }
+    if (!column) { errors.push(`${columnId}: no such field in this table.`); stale = true; continue; }
     if (isComputedType(column.type)) { errors.push(`${columnLabel(column)} is a computed field and cannot be written.`); continue; }
 
     if (mode === 'update' && value !== null && (Array.isArray(value) || isArrayKind(column.type))) {
@@ -203,7 +208,7 @@ export function prepareCells(entries, table, { mode }) {
       const choices = choicesOf(column);
       if (!choices) { out.push([columnId, value]); continue; } // nothing to check against: send as is
       const r = mapChoice(value, column, choices);
-      if (r.error) errors.push(r.error); else out.push([columnId, r.value]);
+      if (r.error) { errors.push(r.error); if (r.notAChoice) stale = true; } else out.push([columnId, r.value]);
       continue;
     }
 
@@ -216,12 +221,18 @@ export function prepareCells(entries, table, { mode }) {
       if (!choices) { out.push([columnId, value]); continue; }
       const mapped = [];
       let bad = null;
+      let badIsStale = false;
       for (const item of value) {
         const r = mapChoice(item, column, choices);
-        if (r.error || r.value === null) { bad = r.error || mapChoice(String(item), column, choices).error; break; }
+        if (r.error || r.value === null) {
+          const e = r.error ? r : mapChoice(String(item), column, choices);
+          bad = e.error;
+          badIsStale = !!e.notAChoice;
+          break;
+        }
         mapped.push(r.value);
       }
-      if (bad) errors.push(bad); else out.push([columnId, mapped]);
+      if (bad) { errors.push(bad); if (badIsStale) stale = true; } else out.push([columnId, mapped]);
       continue;
     }
 
@@ -236,23 +247,50 @@ export function prepareCells(entries, table, { mode }) {
 
     out.push([columnId, value]);
   }
-  return errors.length ? { error: errors.join(' ') } : { entries: out };
+  if (!errors.length) return { entries: out };
+  return stale ? { error: errors.join(' '), schemaMayBeStale: true } : { error: errors.join(' ') };
 }
 
 export const PARTIAL_WRITE_HINT =
   'Some cells of a failed row were written before the failure: see writtenColumnIds, failedColumnId and notAttemptedColumnIds on each failed entry.';
 
+export const MAYBE_CREATED_HINT =
+  'A failed entry with mayExist: true is a create request that got no answer: the row with that rowId may exist, so look for it before creating the record again.';
+
+export const MAYBE_WRITTEN_HINT =
+  'A failed entry with failedCellMayHaveBeenWritten: true is a request that got no answer, so that one cell may be written too: read the record before writing it again.';
+
 /**
- * The `hint` of a create/update reply: the FIELD_FORBIDDEN hint and/or the partial-write
- * sentence (a failed entry with a non-empty `writtenColumnIds`), joined by one space; null when
- * neither applies.
+ * True when a thrown error is an ANSWER from Airtable (or a refusal raised before anything was sent), so
+ * the request certainly changed nothing: the transport's FIELD_FORBIDDEN (an HTTP 403), an error that
+ * carries an HTTP status, and the login / session refusals. Every other throw (a timeout, a reset socket,
+ * a network error, a wall-clock budget) is a request that got NO answer: Airtable may have carried it out.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isDefiniteRefusal(err) {
+  if (err?.code === 'FIELD_FORBIDDEN') return true;
+  if (Number.isInteger(err?.status) && err.status > 0) return true;
+  const text = String(err?.message ?? err);
+  if (/^(FIELD_FORBIDDEN|LOGIN_|CREDENTIALS_|DIRECT_LOGIN_|BYO_CREDENTIALS_)/.test(text)) return true;
+  // The dead-session breaker: its own refusal, or repeated HTTP refusals; not the variants that report a lost connection.
+  return /^SESSION_INVALID/.test(text) && !/Transport error|page\.evaluate/.test(text);
+}
+
+/**
+ * The `hint` of a create/update reply: the FIELD_FORBIDDEN hint, the partial-write sentence (a failed
+ * entry with a non-empty `writtenColumnIds`), the sentence for a cell whose request got no answer
+ * (`failedCellMayHaveBeenWritten`) and the one for a create with no answer (`mayExist`), joined by one
+ * space; null when none applies.
  * @param {unknown} failed  the `failed` array of a createRecords / updateRecords result
  * @returns {string|null}
  */
 export function recordWriteHint(failed) {
   if (!Array.isArray(failed)) return null;
   const partial = failed.some((f) => Array.isArray(f?.writtenColumnIds) && f.writtenColumnIds.length > 0);
-  const parts = [forbiddenHint(failed), partial ? PARTIAL_WRITE_HINT : null].filter(Boolean);
+  const maybe = failed.some((f) => f?.failedCellMayHaveBeenWritten === true);
+  const created = failed.some((f) => f?.mayExist === true);
+  const parts = [forbiddenHint(failed), partial ? PARTIAL_WRITE_HINT : null, maybe ? MAYBE_WRITTEN_HINT : null, created ? MAYBE_CREATED_HINT : null].filter(Boolean);
   return parts.length ? parts.join(' ') : null;
 }
 

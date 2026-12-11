@@ -150,6 +150,14 @@ describe('move_view_to_section (BUG 10)', () => {
     assert.equal(posts(auth).length, 1);
   });
 
+  it('a negative index is refused by Airtable as it is and not retried (fix round F1, A5)', async () => {
+    const auth = fakeAuth({ sections: 2, post: () => json(refuse, 422) });
+    const client = new AirtableClient(auth);
+    await assert.rejects(() => move(client, 'viwA', -1, undefined), /failed \(422\)/);
+    assert.equal(posts(auth).length, 1);
+    assert.equal(gets(auth).length, 0, 'the sections are not even counted');
+  });
+
   it('a section move is never retried', async () => {
     const auth = fakeAuth({ sections: 2, post: () => json(refuse, 422) });
     const client = new AirtableClient(auth);

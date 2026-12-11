@@ -155,7 +155,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { AirtableAuth } from './auth.js';
 import { ToolConfigManager, TOOL_CATEGORIES, CATEGORY_LABELS, BUILTIN_PROFILES, ALWAYS_ON_ACTIONS, joinWithAnd } from './tool-config.js';
-import { AirtableClient } from './client.js';
+import { AirtableClient, deleteFieldsReplyText } from './client.js';
 import { ICON_DATA_URI } from './icon.js';
 import { trace, traceToolHandler } from './debug-tracer.js';
 import { getPrompts, renderPrompt } from './prompts.js';
@@ -265,7 +265,12 @@ toolConfig.bindServer(server);
 // ─── Output Helpers ───────────────────────────────────────────
 
 function ok(summary, debugData = null, debug = false) {
-  const parts = [{ type: 'text', text: JSON.stringify(summary, null, 2) }];
+  return okText(JSON.stringify(summary, null, 2), debugData, debug);
+}
+
+// Same as ok(), for a reply whose text was already built (delete_fields writes a large one compactly).
+function okText(text, debugData = null, debug = false) {
+  const parts = [{ type: 'text', text }];
   if (debug && debugData) {
     parts.push({ type: 'text', text: `\n--- DEBUG ---\n${JSON.stringify(debugData, null, 2)}` });
   }
@@ -2352,17 +2357,7 @@ const handlers = {
         : undefined,
     });
 
-    return ok(
-      {
-        succeeded: result.succeeded.length,
-        failed:    result.failed.length,
-        total:     fields.length,
-        ...(result.failed.length > 0 ? { failures: result.failed } : {}),
-        ...(result.hint ? { hint: result.hint } : {}),
-      },
-      result,
-      debug,
-    );
+    return okText(deleteFieldsReplyText(result, fields.length), result, debug);
   },
 
   // ── View Mutations ──

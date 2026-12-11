@@ -171,3 +171,60 @@ describe('AirtableClient.duplicateRecords', () => {
     assert.notEqual(result.duplicated[0].newRowId, result.duplicated[1].newRowId);
   });
 });
+
+describe('AirtableClient.duplicateRecords: uncertain results (fix round F1, A1 and A4)', () => {
+  it('a create that got no answer is failed WITH the id that was sent, and says the row may exist', async () => {
+    const auth = fakeAuth({
+      onPost(url) {
+        if (/\/row\/rec[A-Za-z0-9]+\/create$/.test(url)) throw new Error('HTTP request exceeded 15s; upstream may be unresponsive');
+        return undefined;
+      },
+    });
+    const result = await clientFor(auth).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    const sentId = creates(auth)[0].url.match(/row\/(rec[A-Za-z0-9]+)\/create/)[1];
+    assert.deepEqual(result.duplicated, []);
+    assert.equal(result.failed.length, 1);
+    assert.equal(result.failed[0].sourceRowId, 'recSRC1');
+    assert.equal(result.failed[0].possiblyCreatedRowId, sentId);
+    assert.match(result.failed[0].error, /may or may not have been created/);
+    assert.equal(linkAdds(auth).length, 0);
+  });
+
+  it('a create Airtable answered with a refusal has no possiblyCreatedRowId', async () => {
+    const auth = fakeAuth({
+      onPost(url) {
+        if (/\/row\/rec[A-Za-z0-9]+\/create$/.test(url)) return { ok: false, status: 422, json: async () => ({}), text: async () => 'nope' };
+        return undefined;
+      },
+    });
+    const result = await clientFor(auth).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    assert.equal('possiblyCreatedRowId' in result.failed[0], false);
+  });
+
+  it('a link warning says how many links were added before the failure', async () => {
+    let n = 0;
+    const auth = fakeAuth({
+      onPost(url) {
+        if (/updateArrayTypeCellByAddingItem$/.test(url) && ++n === 2) return { ok: false, status: 500, json: async () => ({}), text: async () => 'boom' };
+        return undefined;
+      },
+    });
+    const result = await clientFor(auth).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    assert.equal(result.linkWarnings.length, 1);
+    assert.equal(result.linkWarnings[0].linksAdded, 1);
+    assert.equal(result.linkWarnings[0].linksWanted, 2);
+    assert.match(result.linkWarnings[0].error, /1 of 2 links were added before the failure/);
+  });
+
+  it('a link warning with nothing added says so', async () => {
+    const auth = fakeAuth({
+      onPost(url) {
+        if (/updateArrayTypeCellByAddingItem$/.test(url)) return { ok: false, status: 403, json: async () => ({}), text: async () => 'denied' };
+        return undefined;
+      },
+    });
+    const result = await clientFor(auth).duplicateRecords('appT', 'tblT', 'viwT', ['recSRC1']);
+    assert.equal(result.linkWarnings[0].linksAdded, 0);
+    assert.match(result.linkWarnings[0].error, /0 of 2 links were added before the failure/);
+  });
+});

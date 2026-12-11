@@ -342,3 +342,143 @@ describe('single collaborator column is a scalar (user id), multiCollaborator is
     assert.deepEqual(cellPosts(auth).map(payloadOf).map((p) => [p.columnId, p.cellValue]), [['fldOne', 'usrAAAAAAAAAAAAAA']]);
   });
 });
+
+describe('a request that got no answer may have been carried out (fix round F1, A1 and A2)', () => {
+  const T = { id: 'tblT', views: [{ id: 'viwFIRST' }], columns: [
+    { id: 'fldA', name: 'A', type: 'text' }, { id: 'fldB', name: 'B', type: 'text' }, { id: 'fldC', name: 'C', type: 'text' },
+  ] };
+  const timeout = () => { throw new Error('HTTP request exceeded 15s; upstream may be unresponsive'); };
+
+  it('createRecords: a create that threw carries the row id it sent and says the row may exist', async () => {
+    const auth = createMockAuth({ postForm: timeout });
+    const { client } = clientWithTable(auth, T);
+    const r = await client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldA: 'x' }, sourceKey: 'k1' }], { viewId: 'viwT' });
+    assert.equal(r.created.length, 0);
+    const sentId = auth.calls[0].url.match(/row\/(rec[A-Za-z0-9]+)\/create/)[1];
+    assert.equal(r.failed[0].sourceKey, 'k1');
+    assert.equal(r.failed[0].mayExist, true);
+    assert.equal(r.failed[0].rowId, sentId);
+    assert.ok(r.failed[0].error.startsWith('HTTP request exceeded 15s'), 'the original text stays first');
+    assert.ok(r.failed[0].error.includes(sentId) && /may or may not/.test(r.failed[0].error));
+  });
+
+  it('createRecords: an answered refusal stays as it is (nothing was created)', async () => {
+    const auth = createMockAuth({ postForm: () => ({ ok: false, status: 422, json: async () => ({}), text: async () => 'nope' }) });
+    const { client } = clientWithTable(auth, T);
+    const r = await client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldA: 'x' }, sourceKey: 'k1' }], { viewId: 'viwT' });
+    assert.deepEqual(r.failed, [{ sourceKey: 'k1', error: 'createRecords row failed (422): nope' }]);
+  });
+
+  it('createRecords: a thrown FIELD_FORBIDDEN is an answer (403), so no mayExist', async () => {
+    const auth = createMockAuth({ postForm: () => { const e = new Error('FIELD_FORBIDDEN (403): x'); e.code = 'FIELD_FORBIDDEN'; throw e; } });
+    const { client } = clientWithTable(auth, T);
+    const r = await client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldA: 'x' }, sourceKey: 'k1' }], { viewId: 'viwT' });
+    assert.deepEqual(r.failed, [{ sourceKey: 'k1', error: 'FIELD_FORBIDDEN (403): x' }]);
+  });
+
+  it('createRecords: a row refused before any request has no mayExist', async () => {
+    const auth = createMockAuth({});
+    const { client } = clientWithTable(auth);
+    const r = await client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldFormula: 1 }, sourceKey: 'bad' }], { viewId: 'viwT', validate: true });
+    assert.equal('mayExist' in r.failed[0], false);
+  });
+
+  it('updateRecords: a cell request that threw without an answer is marked possibly written', async () => {
+    const auth = createMockAuth({ postForm(url, params) { if (JSON.parse(params.stringifiedObjectParams).columnId === 'fldB') timeout(); return undefined; } });
+    const { client } = clientWithTable(auth, T);
+    const r = await client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldA: '1', fldB: '2', fldC: '3' } }], { validate: true });
+    const f = r.failed[0];
+    assert.equal(f.failedColumnId, 'fldB');
+    assert.equal(f.failedCellMayHaveBeenWritten, true);
+    assert.deepEqual(f.writtenColumnIds, ['fldA']);
+    assert.deepEqual(f.notAttemptedColumnIds, ['fldC']);
+    assert.ok(f.error.startsWith('HTTP request exceeded 15s'));
+    assert.match(f.error, /fldB may or may not have been written/);
+    assert.match(recordWriteHint(r.failed), /failedCellMayHaveBeenWritten/);
+  });
+
+  it('updateRecords: a definite refusal (HTTP answer, FIELD_FORBIDDEN) is not marked', async () => {
+    const forbidden = createMockAuth({ postForm(url, params) { if (JSON.parse(params.stringifiedObjectParams).columnId === 'fldB') { const e = new Error('FIELD_FORBIDDEN (403): x'); e.code = 'FIELD_FORBIDDEN'; throw e; } return undefined; } });
+    const a = clientWithTable(forbidden, T);
+    const r1 = await a.client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldA: '1', fldB: '2' } }], { validate: true });
+    assert.equal('failedCellMayHaveBeenWritten' in r1.failed[0], false);
+    const refused = createMockAuth({ postForm: () => ({ ok: false, status: 422, json: async () => ({}), text: async () => 'bad' }) });
+    const b = clientWithTable(refused, T);
+    const r2 = await b.client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldA: '1' } }], { validate: true });
+    assert.equal('failedCellMayHaveBeenWritten' in r2.failed[0], false);
+    assert.equal(recordWriteHint(r2.failed), null);
+  });
+});
+
+describe('cell checking reads the schema fresh once before refusing for a missing field or choice (fix round F1, A6)', () => {
+  const STALE = { id: 'tblT', views: [{ id: 'viwFIRST' }], columns: [
+    { id: 'fldText', name: 'Name', type: 'text' },
+    { id: 'fldSel', name: 'Status', type: 'select', typeOptions: { choices: { [SEL_A]: { id: SEL_A, name: 'A' } } } },
+  ] };
+  const FRESH = { id: 'tblT', views: [{ id: 'viwFIRST' }], columns: [
+    { id: 'fldText', name: 'Name', type: 'text' },
+    { id: 'fldNew', name: 'New', type: 'text' },
+    { id: 'fldSel', name: 'Status', type: 'select', typeOptions: { choices: { [SEL_A]: { id: SEL_A, name: 'A' }, [SEL_B]: { id: SEL_B, name: 'Fresh' } } } },
+  ] };
+  // resolveTable answers the cached (stale) schema until the cache entry is invalidated, then the fresh one.
+  function staleClient(auth) {
+    const client = new AirtableClient(auth);
+    const state = { reads: 0, invalidated: 0, fresh: false };
+    client.cache.invalidate = () => { state.invalidated++; state.fresh = true; };
+    client.resolveTable = async () => { state.reads++; return state.fresh ? FRESH : STALE; };
+    return { client, state };
+  }
+
+  it('update: a choice that only the fresh schema has is accepted and sent', async () => {
+    const auth = createMockAuth({});
+    const { client, state } = staleClient(auth);
+    const r = await client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldSel: 'Fresh' } }], { validate: true });
+    assert.equal(r.failed.length, 0);
+    assert.equal(payloadOf(cellPosts(auth)[0]).cellValue, SEL_B);
+    assert.equal(state.reads, 2);
+    assert.equal(state.invalidated, 1);
+  });
+
+  it('create: a column that only the fresh schema has is accepted and sent', async () => {
+    const auth = createMockAuth({});
+    const { client } = staleClient(auth);
+    const r = await client.createRecords('appT', 'tblT', [{ cellValuesByColumnId: { fldNew: 'v' }, sourceKey: 1 }], { viewId: 'viwT', validate: true });
+    assert.equal(r.failed.length, 0);
+    assert.deepEqual(payloadOf(createPosts(auth)[0]).cellValuesByColumnId, { fldNew: 'v' });
+  });
+
+  it('many failing rows cause ONE fresh read, and a row that still fails is refused', async () => {
+    const auth = createMockAuth({});
+    const { client, state } = staleClient(auth);
+    const rows = [1, 2, 3, 4].map((n) => ({ rowId: `rec${n}`, cellValuesByColumnId: { fldSel: 'Nope' } }));
+    const r = await client.updateRecords('appT', 'tblT', rows, { validate: true });
+    assert.equal(r.failed.length, 4);
+    assert.match(r.failed[0].error, /"Nope" is not a choice of Status/);
+    assert.equal(state.reads, 2, 'one cached read plus one fresh read for the whole call');
+    assert.equal(state.invalidated, 1);
+    assert.equal(cellPosts(auth).length, 0);
+  });
+
+  it('no fresh read when every row passes the first time, or when the failure is not a missing field or choice', async () => {
+    const auth = createMockAuth({});
+    const { client, state } = staleClient(auth);
+    await client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldSel: 'A' } }], { validate: true });
+    assert.equal(state.reads, 1);
+    const other = staleClient(createMockAuth({}));
+    const r = await other.client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldText: ['x'] } }], { validate: true });
+    assert.equal(r.failed.length, 1);
+    assert.equal(other.state.reads, 1);
+    assert.equal(other.state.invalidated, 0);
+  });
+
+  it('a failed fresh read refuses the row on the cached answer', async () => {
+    const auth = createMockAuth({});
+    const client = new AirtableClient(auth);
+    let n = 0;
+    client.cache.invalidate = () => {};
+    client.resolveTable = async () => { if (n++ === 0) return STALE; throw new Error('boom'); };
+    const r = await client.updateRecords('appT', 'tblT', [{ rowId: 'rec1', cellValuesByColumnId: { fldNope: 'x' } }], { validate: true });
+    assert.equal(r.failed.length, 1);
+    assert.match(r.failed[0].error, /fldNope: no such field/);
+  });
+});
