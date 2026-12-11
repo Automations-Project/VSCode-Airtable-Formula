@@ -450,7 +450,7 @@ Fields:
 
   {
     name: 'list_record_templates',
-    description: 'List all record templates of a table, read fresh (a template just created, renamed or deleted shows at once). Returns one entry per template: { id (rtp…), name, description, createdTime, cellObjectsByColumnId, visibleColumnIds } — visibleColumnIds is the template\'s ordered visible fields, or null when Airtable sends none. No user ids are returned. An empty array means the table has no templates. debug adds the raw template map of the table.',
+    description: 'List all record templates of a table, read fresh (a template just created, renamed or deleted shows at once). Returns one entry per template: { id (rtp…), name, description, createdTime, cellObjectsByColumnId, visibleColumnIds } — visibleColumnIds is the template\'s ordered visible fields, or null when Airtable sends none. The id of the user who created the template is not returned; cell contents are returned as stored (a collaborator cell holds its user ids). An empty array means the table has no templates. debug adds the raw template map of the table.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',

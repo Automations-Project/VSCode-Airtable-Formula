@@ -6,6 +6,45 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — tool bugs found by a benchmark of every MCP tool against a live base (2026-12-12)
+
+The bundled MCP server was fixed in these places (details, limits and reply shapes are in
+`packages/mcp-server/CHANGELOG.md`). Everything was built from a tester's report and from recorded traffic and
+tested against fakes; none of it was run against a live Airtable account. No tool was added or removed and no
+tool count changed.
+
+- **`update_records` and `create_records` check cells before sending.** A select cell may be given as a choice id or
+  an exact choice name; a wrong name, an unknown or computed field and a bad date are refused up front with the
+  reason. `update_records` refuses multiple-select, attachment, linked-record and multiple-collaborator cells before
+  sending (it cannot write them) and, when a row fails part-way, lists which cells were written
+  (`writtenColumnIds`, `failedColumnId`, `notAttemptedColumnIds`).
+- **`duplicate_records` works again** (it failed every time). Attachments and collaborators are not copied and are
+  named in `skippedColumns`; only the first 1000 rows of the given view can be duplicated.
+- **`delete_field` gives a short refusal** naming the dependents instead of a 165 KB dependency graph (the graph is
+  returned only with `debug`); **`delete_fields`** refuses only the fields that really have dependents.
+- **`create_field` / `update_field_config` accept `dateFormat` in any case** (`iso` is sent as `ISO`); a `rating`
+  field needs no options on create; the `create_field` reply adds `storedType` when Airtable's internal type name
+  differs from the one you asked for.
+- **`list_record_templates` lists the templates** (it returned an empty list). **`create_view`** documents
+  `timeline` and refuses `gantt`. **`move_view_to_section`** accepts `targetSectionId: null` and retries a refused
+  top-level move once. **`reorder_view_fields`** documents its index.
+- **`validate_formula`** adds `diagnostics`, `unknownFields` and, when Airtable sends one, `details` to an invalid
+  answer. **`apply_record_template`** says that Airtable returns no id for the new record. **`sync_base`** refuses
+  `mode=apply` and `mode=reconcile` with the same base as source and destination (`SAME_BASE`). **`manage_tools`**
+  explains that its counts do not include `manage_tools` itself.
+
+### Known issues (2026-12-12)
+
+- `set_view_cell_wrap` is refused by Airtable (HTTP 403) on at least grid and gallery views, and cannot be fixed
+  until the web app's current request is recorded.
+- Gantt views cannot be created (`create_view` refuses `gantt`; use `timeline`).
+- `update_records` cannot change multiple-select, attachment, linked-record or collaborator cells.
+
+### Not verified against a live Airtable account (2026-12-12)
+
+`duplicate_records` (rebuilt on read, create and link requests), the `US` and `European` date format spellings, and
+the `move_view_to_section` retry have only been tested against fakes.
+
 ### Fixed — `credentials set` on a machine with no secret store, and the editor's credential push refuses redirects (2026-12-11)
 
 - **`npx airtable-user-mcp credentials set` now hands the credentials to a running daemon when the machine has no

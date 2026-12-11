@@ -101,7 +101,7 @@ The official Airtable MCP is a thin wrapper over the public Web API. That API �
 | Validate a formula before apply | ❌ | ✅ |
 | Rename / duplicate fields | Limited | ✅ |
 | Safe delete with dependency preview | ❌ | ✅ `expectedName` + `viewFilters/Sorts/Groupings` summary |
-| Create views (7 types) | ❌ API has no endpoint | ✅ grid / form / kanban / calendar / gallery / gantt / list |
+| Create views (7 types) | ❌ API has no endpoint | ✅ grid / form / kanban / calendar / gallery / timeline / list (Gantt views cannot be created yet) |
 | Set/append view filters (nested AND/OR) | ❌ | ✅ |
 | Set sorts / grouping / row height | ❌ | ✅ |
 | Change column order | ❌ | ✅ |
@@ -552,7 +552,7 @@ deliberate so none of them starts a new daemon; `daemon start` (or `manage_daemo
 
 ## Tools (73 + `manage_tools`)
 
-73 tools are gated by the active [tool profile](#coverage-map) (`read-only` / `safe-write` / `full` / `custom`) and grouped by category below. `manage_tools` — list profiles, switch the active profile, toggle individual tools/categories — is a meta-tool always available regardless of profile, so a connected client's `tools/list` returns 74 tools total under the default `full` profile. In a profile without the `daemon` category, `tools/list` also returns `manage_daemon`, restricted to `action=status` and `action=doctor`; the counts here are counts of category-enabled tools and do not change.
+73 tools are gated by the active [tool profile](#coverage-map) (`read-only` / `safe-write` / `full` / `custom`) and grouped by category below. `manage_tools` — list profiles, switch the active profile, toggle individual tools/categories — is a meta-tool always available regardless of profile, so a connected client's `tools/list` returns 74 tools total under the default `full` profile; its `list_profiles`, `switch_profile` and `get_tool_status` replies carry a `countNote` saying that the counts leave `manage_tools` out. In a profile without the `daemon` category, `tools/list` also returns `manage_daemon`, restricted to `action=status` and `action=doctor`; the counts here are counts of category-enabled tools and do not change.
 
 ### Schema Read (10)
 
@@ -564,10 +564,10 @@ deliberate so none of them starts a new daemon; `daemon start` (or `manage_daemo
 | `list_fields` | All fields in a table with id, name, and type (lightweight); pass `includeOptions: true` for full typeOptions |
 | `list_views` | All views in a table with IDs, names, and types |
 | `get_view` | Read a single view's full state — filters, sorts, grouping, visibility, description |
-| `validate_formula` | Validate a formula expression before applying |
+| `validate_formula` | Validate a formula expression before applying. Returns validity and result type; when Airtable says a formula is invalid it gives no reason, so the reply adds `diagnostics` (offline linter, up to 10), `unknownFields` (`{Field}` references that match no field of the table) and Airtable's own `details` when it sends a small one |
 | `lint_airtable_code` | Offline static check of a formula, Scripting-extension script or automation script — 1-based line/column diagnostics, no base, login or browser needed |
 | `list_view_sections` | List sidebar sections for a table with their view membership |
-| `list_record_templates` | List record templates (saved row scaffolds) for a table |
+| `list_record_templates` | List record templates (saved row scaffolds) for a table, read fresh on every call. Each entry: `id`, `name`, `description`, `createdTime`, `cellObjectsByColumnId`, `visibleColumnIds` |
 
 ### Local File Write (2)
 
@@ -603,9 +603,9 @@ filterByFormula: "FIND('John Smith', {Name Lookup})"   // returns 0 results
 
 | Tool | Description |
 |:-----|:------------|
-| `duplicate_records` | Duplicate one or more existing records within the same table. Pass `sourceRowIds` array; returns the new record IDs. |
-| `create_records` | Create one or more records in a table. Each item supplies `cellValuesByColumnId` (computed fields are read-only and must be omitted). Returns created record IDs; a failing row is reported, not fatal. |
-| `update_records` | Update primitive / single-select cells of existing records via `cellValuesByColumnId`. Array cells (multi-select, links, attachments) are not set here. Per-row isolation. |
+| `duplicate_records` | Duplicate one or more existing records within the same table. Pass `viewId` and a `sourceRowIds` array. Reads the rows through the view (only the first 1000 rows of the view, and only rows its filters show, can be duplicated), creates new rows with the same cells and adds the linked-record cells. Attachments and collaborators are not copied (named in `skippedColumns`); computed fields recompute. Returns `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns }`, plus `linkWarnings` / `cellWarnings` when there are any. |
+| `create_records` | Create one or more records in a table. Each item supplies `cellValuesByColumnId` (computed fields are read-only and must be omitted). Cells are checked against the table before sending (a select takes a choice id or an exact choice name, a multiple-select an array of those). Returns created record IDs; a failing row is reported, not fatal, and wrote nothing. |
+| `update_records` | Update primitive / single-select cells of existing records via `cellValuesByColumnId`. Cells are checked before sending: a select takes a choice id or an exact choice name; unknown or computed fields and bad dates are refused. Multiple-select, attachment, linked-record and collaborator cells cannot be changed here and are refused up front (`create_records` sets multiple-select on a new record; `upload_attachment` adds files). Per-row isolation; when a row fails part-way, the failed entry lists `writtenColumnIds`, `failedColumnId` and `notAttemptedColumnIds`. |
 | `upload_attachment` | Upload attachments into an attachment cell by URL — Airtable's servers fetch each URL directly (bytes are never proxied through this server). The only way to set `multipleAttachments` fields; `update_records` cannot. Appends to the cell (calling twice adds two). |
 
 Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a bare date is written as midnight UTC.
@@ -628,13 +628,13 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 
 | Tool | Description |
 |:-----|:------------|
-| `create_field` | Create a field — auto-maps `url` / `email` / `phone` / `dateTime` aliases, plus formula, rollup, lookup, count |
+| `create_field` | Create a field — auto-maps `url` / `email` / `phone` / `dateTime` aliases, plus formula, rollup, lookup, count. `dateFormat` takes `Local` / `Friendly` / `ISO` / `US` / `European` in any case (`US` and `European` are unverified); a `rating` needs no options. The reply keeps `type` and adds `storedType` (Airtable's internal name) when it differs |
 | `create_formula_field` | Create a formula field (shorthand) |
 | `update_formula_field` | Update the formula text of an existing field |
 | `update_field_config` | Update configuration of any computed field |
 | `rename_field` | Rename a field with pre-validation |
-| `delete_field` | Delete with safety guards and a compact dependency summary |
-| `delete_fields` | Bulk-delete multiple fields in 1–2 API calls. Takes a `fields` array of `{fieldId, expectedName}` pairs; validates names before deleting. Use `force: true` to override dependency blocks. Optional `checkpointFile` writes progress after each batch so interrupted runs can resume. |
+| `delete_field` | Delete with safety guards. When other objects depend on the field nothing is deleted and the reply is a short refusal naming the dependents (`dependents`, `dependentCount`, `hint`); the raw dependency graph is returned only with `debug` |
+| `delete_fields` | Bulk-delete multiple fields in 1–2 API calls. Takes a `fields` array of `{fieldId, expectedName}` pairs; validates names before deleting. Without `force`, only the fields that really have dependents are refused, each with its own `dependents`; `force: true` overrides dependency blocks. Optional `checkpointFile` writes progress after each settled field (and when the call ends) so interrupted runs can resume. |
 | `duplicate_field` | Clone a field, optionally copying cell values |
 | `update_field_description` | Set or update a field's description text |
 
@@ -642,13 +642,13 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 
 | Tool | Description |
 |:-----|:------------|
-| `create_view` | Create grid, form, kanban, calendar, gallery, gantt, or list view |
+| `create_view` | Create grid, form, kanban, calendar, gallery, timeline, or list (`levels`) view. `gantt` is refused: its request has not been recorded |
 | `duplicate_view` | Clone a view with all configuration |
 | `rename_view` | Rename a view |
 | `delete_view` | Delete a view (cannot delete last view) |
 | `update_view_description` | Set or clear a view's description |
 | `update_view_filters` | Set or append filter conditions (AND/OR, nested groups, `isEmpty`/`isNotEmpty` auto-normalized for text/formula(text)/lookup/rollup) |
-| `reorder_view_fields` | Change column order — accepts a partial map and merges with current order |
+| `reorder_view_fields` | Change column order — accepts a partial map and merges with current order. A position counts all columns of the view (visible and hidden); the primary field is 0 and cannot be moved, 1 is the first position after it |
 | `show_or_hide_view_columns` | Toggle visibility for an explicit list of columns |
 | `apply_view_sorts` | Set or clear sort conditions |
 | `update_view_group_levels` | Set or clear grouping. For Kanban views, "stack by" is implemented as a single group level |
@@ -660,7 +660,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 | `update_frozen_column_count` | Set the frozen-column divider position |
 | `set_view_cover` | Set or clear cover-image field and `fit` vs `crop` (Kanban + Gallery) |
 | `set_view_color_config` | Apply a color config (currently `selectColumn` type — cards colored by a single-select field's choice colors) |
-| `set_view_cell_wrap` | Toggle whether long cell values wrap or truncate |
+| `set_view_cell_wrap` | Toggle whether long cell values wrap or truncate. **Known issue:** Airtable currently refuses this request (HTTP 403) on at least grid and gallery views |
 | `set_calendar_date_columns` | Set Calendar `dateColumnRanges` (single-date or range; multiple overlays supported) |
 
 ### Sidebar Sections (4)
@@ -669,7 +669,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 |:-----|:------------|
 | `create_view_section` | Create a new sidebar section in a table |
 | `rename_view_section` | Rename a sidebar section |
-| `move_view_to_section` | Move view INTO a section, OUT to ungrouped, reorder within a section, or reorder sections among each other |
+| `move_view_to_section` | Move view INTO a section, OUT to ungrouped (`targetSectionId` omitted or `null`), reorder within a section, or reorder sections among each other. At the top level sections come first, so the first position for an ungrouped view is the number of sections; a lower refused index is retried there once |
 | `delete_view_section` | Destroy a section. Contained views are auto-promoted to ungrouped at the section's former position |
 
 ### Record Templates (8)
@@ -684,7 +684,7 @@ Saved row scaffolds Airtable surfaces under "+ Add record" and the row-create ex
 | `set_record_template_cell` | Set a cell value — `static` (text/number/select), `linkedRows`, or `linkedTemplates` |
 | `set_record_template_visible_columns` | Choose which columns the template surfaces in its UI |
 | `duplicate_record_template` | Clone an existing template |
-| `apply_record_template` | Apply a template to create a new record using its cell defaults |
+| `apply_record_template` | Apply a template to create a new record using its cell defaults. Airtable does not return the new record's id; find it with `query_records` |
 | `delete_record_template` | Delete a template |
 
 ### Form Metadata (2 — legacy form views only)
@@ -710,7 +710,7 @@ Saved row scaffolds Airtable surfaces under "+ Add record" and the row-create ex
 
 | Tool | Description |
 |:-----|:------------|
-| `sync_base` | Copy a base's schema, views, and records to another base. `mode=plan`/`diff`/`status` are read-only; `mode=apply` mutates the destination and, with `policy=mirror` plus the confirmation flags, can delete tables, fields, views, sections and records; `mode=reconcile` updates local mapping state. `mode=diff` compares two bases and classifies every difference as **drift** (sync enforces), **best-effort** (sync applies, not guaranteed), or **not-synced** (view sections). Returns a token-budgeted digest (verdicts + class counts + driftSample); drill in with `detail="<table>"`. Verdicts: `identical` or `converged`. `mode=plan` snapshots both bases and produces a curatable **changeset** — each action has a stable `changeId` (`<op>\|<table>\|<target>`), a `class`, and an `apply:true` flag. New `direction` param (`to-dest` default \| `to-source`) selects which base is written. `mode=apply` executes a saved plan — creates tables, reconciles the primary field, creates scalar/link/computed fields with source→dest reference remapping and formula validation, applies non-destructive field updates, retypes a matched scalar field whose type diverges from source when `confirmRetypes:true` (non-scalar retypes — computed/link/attachment on either side — stay out of scope, reported as `RETYPE_DEFERRED`), syncs collaborative views (idempotent; personal views skipped; orphan views reported), then launches **background** record sync and returns a `jobId` immediately. Accepts a `skip:[changeId]` list (or `apply:false` entries in the changeset) to exclude specific changes; skipped dependencies degrade to UNRESOLVABLE_REF. Record sync: Pass 1 writes scalar + select cells (computed fields never written) and builds a persisted rec→rec id map; Pass 2 writes linked-record cells (unresolved targets reported); then attachments (download→re-upload, deduped by filename+size); then restores record-referencing view filters. Throttling via per-request 429 backoff; resumable (records journal, per-chunk persist); continue-on-failure. `mode=status` polls the background job by planId (running/done/failed + live count). `mode=reconcile` **prunes** dead record-id-map entries (existence-prune) and grows the map via **natural-key re-match** — matches dest↔source records by the `naturalKeys` key field's value, add-only and ambiguity-safe (never overwrites an existing mapping or claims an already-mapped dest row); does not de-duplicate. Schema orphans (dest-only tables/fields/views/sidebar sections) are deleted after `mode=apply`'s field/view sync, gated separately from record deletion. Drift-guarded and resumable via an on-disk journal. **New params:** `policy` (`mirror`\|`overlay`\|`preserve`, default `overlay`) — reconciliation preset: `mirror` deletes dest-only records/fields/views/sections and lets source win conflicts; `overlay` keeps dest-only data and lets source win (default); `preserve` keeps dest-only data and never overwrites dest edits. `policyOverrides` (`{ [tableName]: preset }`) overrides the global preset per table. `confirmDeletions` (boolean) — safety gate for record and field/view/section deletion under `mirror`: without it, deletions are reported as `DELETION_GATED` and nothing is deleted; set `true` to apply. `confirmTableDeletions` (boolean) — separate gate required to drop a whole dest-only table (`confirmDeletions` alone never does). `confirmRetypes` (boolean) — safety gate to retype a matched scalar field; without it the field is kept and reported as `RETYPE_GATED`. `naturalKeys` (`{ [tableName]: fieldName }`) — match dest↔source records by a stable key field's value instead of only by row-creation identity; use a field that never changes across bases (name, email, an injected ID) — **not** an `autoNumber`, which renumbers per base. `fieldMappings` (`{ [tableName]: { sourceField: destField } }`) — inject a source field's value (including computed sources like `autoNumber`) into a different writable scalar dest field; validated pre-flight with fail-fast abort on error (`FIELD_MAP_INVALID`); `mode=plan`/`mode=diff` run as dry-check and return `fieldMappingErrors`. Example: `{ "Games": { "Code": "InjectID" } }` injects a source autoNumber into a dest text field so a dest formula can reconstruct original identity. |
+| `sync_base` | Copy a base's schema, views, and records to another base. `mode=plan`/`diff`/`status` are read-only; `mode=apply` mutates the destination and, with `policy=mirror` plus the confirmation flags, can delete tables, fields, views, sections and records; `mode=reconcile` updates local mapping state. `mode=apply` and `mode=reconcile` refuse the same base as source and destination (`SAME_BASE`). `mode=diff` compares two bases and classifies every difference as **drift** (sync enforces), **best-effort** (sync applies, not guaranteed), or **not-synced** (view sections). Returns a token-budgeted digest (verdicts + class counts + driftSample); drill in with `detail="<table>"`. Verdicts: `identical` or `converged`. `mode=plan` snapshots both bases and produces a curatable **changeset** — each action has a stable `changeId` (`<op>\|<table>\|<target>`), a `class`, and an `apply:true` flag. New `direction` param (`to-dest` default \| `to-source`) selects which base is written. `mode=apply` executes a saved plan — creates tables, reconciles the primary field, creates scalar/link/computed fields with source→dest reference remapping and formula validation, applies non-destructive field updates, retypes a matched scalar field whose type diverges from source when `confirmRetypes:true` (non-scalar retypes — computed/link/attachment on either side — stay out of scope, reported as `RETYPE_DEFERRED`), syncs collaborative views (idempotent; personal views skipped; orphan views reported), then launches **background** record sync and returns a `jobId` immediately. Accepts a `skip:[changeId]` list (or `apply:false` entries in the changeset) to exclude specific changes; skipped dependencies degrade to UNRESOLVABLE_REF. Record sync: Pass 1 writes scalar + select cells (computed fields never written) and builds a persisted rec→rec id map; Pass 2 writes linked-record cells (unresolved targets reported); then attachments (download→re-upload, deduped by filename+size); then restores record-referencing view filters. Throttling via per-request 429 backoff; resumable (records journal, per-chunk persist); continue-on-failure. `mode=status` polls the background job by planId (running/done/failed + live count). `mode=reconcile` **prunes** dead record-id-map entries (existence-prune) and grows the map via **natural-key re-match** — matches dest↔source records by the `naturalKeys` key field's value, add-only and ambiguity-safe (never overwrites an existing mapping or claims an already-mapped dest row); does not de-duplicate. Schema orphans (dest-only tables/fields/views/sidebar sections) are deleted after `mode=apply`'s field/view sync, gated separately from record deletion. Drift-guarded and resumable via an on-disk journal. **New params:** `policy` (`mirror`\|`overlay`\|`preserve`, default `overlay`) — reconciliation preset: `mirror` deletes dest-only records/fields/views/sections and lets source win conflicts; `overlay` keeps dest-only data and lets source win (default); `preserve` keeps dest-only data and never overwrites dest edits. `policyOverrides` (`{ [tableName]: preset }`) overrides the global preset per table. `confirmDeletions` (boolean) — safety gate for record and field/view/section deletion under `mirror`: without it, deletions are reported as `DELETION_GATED` and nothing is deleted; set `true` to apply. `confirmTableDeletions` (boolean) — separate gate required to drop a whole dest-only table (`confirmDeletions` alone never does). `confirmRetypes` (boolean) — safety gate to retype a matched scalar field; without it the field is kept and reported as `RETYPE_GATED`. `naturalKeys` (`{ [tableName]: fieldName }`) — match dest↔source records by a stable key field's value instead of only by row-creation identity; use a field that never changes across bases (name, email, an injected ID) — **not** an `autoNumber`, which renumbers per base. `fieldMappings` (`{ [tableName]: { sourceField: destField } }`) — inject a source field's value (including computed sources like `autoNumber`) into a different writable scalar dest field; validated pre-flight with fail-fast abort on error (`FIELD_MAP_INVALID`); `mode=plan`/`mode=diff` run as dry-check and return `fieldMappingErrors`. Example: `{ "Games": { "Code": "InjectID" } }` injects a source autoNumber into a dest text field so a dest formula can reconstruct original identity. |
 
 **Typical diff → curate → apply workflow:**
 1. `mode=diff` — compare bases, review the digest. Verdict `converged` means no drift; `identical` means nothing to do.
@@ -785,8 +785,8 @@ Args: {
 
 - **Destructive operations** (`delete_table`, `delete_field`, `delete_fields`, `delete_view`, `remove_extension`) include built-in safety guards
 - `delete_table`, `delete_field`, and each entry in `delete_fields` all require an `expectedName` that must match the current field name exactly — prevents accidentally deleting the wrong object after a rename
-- `delete_field` checks for downstream dependencies and returns a compact summary (`viewGroupings`, `viewSorts`, `viewFilters`, `fields`) before committing; set `force: true` to delete anyway
-- `delete_fields` is the preferred tool for bulk deletion (dozens to hundreds of fields). It uses Airtable's native batch endpoint, so N fields from the same table cost 1–2 API calls instead of N×3. Set `force: true` to delete even fields with downstream dependencies.
+- `delete_field` checks for downstream dependencies first; when there are any it deletes nothing and returns a short refusal (`reason`, `dependents`, `dependentCount`, `hint`; `edgeCounts` when Airtable names no dependents); set `force: true` to delete anyway
+- `delete_fields` is the preferred tool for bulk deletion (dozens to hundreds of fields). It uses Airtable's native batch endpoint, so N fields from the same table cost 1–2 API calls instead of N×3. Without `force` a field with downstream dependencies is refused on its own (the others in the call are still deleted); set `force: true` to delete even those.
 - Formula validation is available and recommended before creating/updating formulas
 - All tools accept `debug: true` for raw response inspection
 
