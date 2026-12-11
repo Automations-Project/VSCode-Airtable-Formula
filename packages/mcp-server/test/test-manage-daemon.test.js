@@ -17,6 +17,7 @@ import { startDaemonServer } from '../src/daemon/server.js';
 import { getLockfilePath, replace as replaceLock } from '../src/daemon/lockfile.js';
 import { ensureToken, getTokenPath } from '../src/daemon/token.js';
 import { adminRequest } from '../src/daemon/launcher.js';
+import { impossiblePid } from './own-pid.js';
 import {
   requestDaemonExit, takeDaemonExit, peekDaemonExit, clearDaemonExit,
   discardDaemonExit, withDaemonExitOwner,
@@ -181,7 +182,7 @@ describe('manage_daemon status', () => {
 
   it('never reclaims a stale lockfile — a read must not mutate', async () => {
     const lockPath = getLockfilePath(dir);
-    writeDeadLockfile(dir, { pid: 999_999 }); // dead pid → getDaemonStatus would DELETE this with reclaimStale
+    writeDeadLockfile(dir, { pid: impossiblePid(0) }); // dead pid → getDaemonStatus would DELETE this with reclaimStale
     const before = readFileSync(lockPath, 'utf8');
     const mtimeBefore = statSync(lockPath).mtimeMs;
 
@@ -357,7 +358,7 @@ describe('manage_daemon idempotency', () => {
   });
 
   it('reports stop as a no-op when the lockfile is stale rather than pretending', async () => {
-    writeDeadLockfile(dir, { pid: 999_999 });
+    writeDeadLockfile(dir, { pid: impossiblePid(0) });
     const out = await manageDaemon({ action: 'stop' }, { configDir: dir, auth: fakeAuth() });
     assert.equal(out.stopped, false);
     assert.equal(out.noop, true);
