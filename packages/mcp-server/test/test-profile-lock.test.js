@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { isProfileLockError, killProfileHolders } from '../src/profile-lock.js';
+import { pinOwnPid } from './own-pid.js';
 
 /**
  * Chrome persistent-profile lock recovery — pure unit tests.
@@ -76,6 +77,7 @@ describe('isProfileLockError', () => {
  * The tests below assert its ABSENCE and pin the guarded behaviour that replaced it.
  */
 describe('killProfileHolders', () => {
+  pinOwnPid();
   function spy() {
     return {
       calls: [],

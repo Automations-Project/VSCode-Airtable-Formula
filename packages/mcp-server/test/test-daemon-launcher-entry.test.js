@@ -15,6 +15,12 @@ import {
 import { acquire, getLockfilePath } from '../src/daemon/lockfile.js';
 import { withoutAirtableEnv } from './scrub-env.js';
 import { keepEventLoopAlive } from './keep-alive.js';
+import { useRealPid } from './own-pid.js';
+
+// Real-pid liveness: lockfiles and health records carry process.pid and are checked for liveness.
+// No made-up pid reaches code that compares against process.pid, so this file opts out of the
+// suite-wide pin (test/pin-own-pid.mjs).
+useRealPid();
 
 keepEventLoopAlive();
 

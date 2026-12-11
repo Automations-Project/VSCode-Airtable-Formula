@@ -63,7 +63,7 @@
   "scripts": {
     "start": "node src/index.js",
     "login": "node src/login.js",
-    "test": "node --test \"test/**/*.test.js\""
+    "test": "node --import ./test/pin-own-pid.mjs --test \"test/**/*.test.js\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

@@ -1,4 +1,4 @@
-import { describe, it, before, after } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -12,27 +12,7 @@ import {
   isOwnedBrowserCommandLine,
   splitArgv,
 } from "../src/process-tree.js";
-
-/**
- * A pid no fixture uses. process-tree.js skips `process.pid` (terminateProcessTree, the descendant
- * walk, findProfileBrowserPids, evictProfileSquatters) and these tests feed it made-up pids
- * (101, 1234, 20000 + i, ...). A real pid can equal one of them (on a fresh Linux CI runner they
- * are small; the extension's daemon-manager test hit exactly that with pid 5008), and the row is
- * then silently dropped. Call inside a describe that runs that real code on made-up pids; the real
- * pid is restored afterwards. Tests that need the real pid read `process.pid` at call time and so
- * see the pinned value consistently.
- */
-const PINNED_OWN_PID = 2_000_000_001;
-function pinOwnPid() {
-  let saved;
-  before(() => {
-    saved = Object.getOwnPropertyDescriptor(process, "pid");
-    Object.defineProperty(process, "pid", { ...saved, value: PINNED_OWN_PID });
-  });
-  after(() => {
-    if (saved) Object.defineProperty(process, "pid", saved);
-  });
-}
+import { pinOwnPid } from "./own-pid.js";
 
 function spyExec() {
   return {

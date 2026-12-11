@@ -10,6 +10,12 @@ import { savePlan, saveIdmap } from '../../src/sync/idmap.js';
 import { writeRecordsJobStatus } from '../../src/sync/records.js';
 import { snapshotBase } from '../../src/sync/snapshot.js';
 import { MockClient } from './helpers/mock-client.js';
+import { useRealPid } from '../own-pid.js';
+
+// Real-pid liveness: job files carry the writing pid and are checked for liveness.
+// No made-up pid reaches code that compares against process.pid, so this file opts out of the
+// suite-wide pin (test/pin-own-pid.mjs).
+useRealPid();
 
 const SRC = 'appSJ00000000000', DEST = 'appDJ00000000000';
 
