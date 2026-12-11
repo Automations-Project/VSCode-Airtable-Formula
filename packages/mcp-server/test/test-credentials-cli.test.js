@@ -65,7 +65,9 @@ async function run(argv, over = {}) {
   const store = over.store ?? fakeStore();
   const answers = { ...(over.answers ?? {}) };
   const prompts = [];
+  let outAtFirstPrompt = null;
   const asked = (kind) => async (prompt) => {
+    if (outAtFirstPrompt === null) outAtFirstPrompt = out.join('');
     prompts.push({ kind, prompt });
     const key = Object.keys(answers).find((k) => prompt.startsWith(k));
     if (key === undefined) throw new Error(`unexpected prompt: ${prompt}`);
@@ -103,7 +105,7 @@ async function run(argv, over = {}) {
       assert.equal(text.includes(form), false, 'a credential value (or its base64) reached the output');
     }
   }
-  return { ...result, out: out.join(''), err: err.join(''), text, store, requests, prompts };
+  return { ...result, out: out.join(''), err: err.join(''), text, store, requests, prompts, outAtFirstPrompt };
 }
 
 const jsonStdin = (value) => Readable.from([typeof value === 'string' ? value : JSON.stringify(value)]);
@@ -378,6 +380,229 @@ describe('credentials set: where it is stored', () => {
     assert.equal(r.exitCode, 1);
     assert.match(r.err, /\[redacted\]/);
   });
+});
+
+describe('credentials set: a machine with no secret store', () => {
+  const NO_STORE_REASON = 'secret-tool is not installed';
+  const noStore = () => fakeStore({
+    describe: { backend: 'secret-service', available: false, reason: NO_STORE_REASON },
+    // The daemon is the only place these may go: a write here would be a second copy nobody asked for.
+    writeError: storeError('SECURE_STORE_UNAVAILABLE', 'write must not be called'),
+  });
+  const directStdin = () => ({ stdin: jsonStdin({ email: EMAIL, password: PASSWORD, totpSecret: TOTP }), isTTY: false });
+  const byoStdin = () => ({ stdin: jsonStdin({ cookie: COOKIE, csrf: CSRF }), isTTY: false });
+  const LOCAL_PART = 'zedquux.person';
+  const IN_MEMORY_LINE = 'Delivered to the running daemon, which holds them in memory only: a restart through the manage_daemon tool carries them over; any other restart, a stop, a crash or a reboot loses them.';
+  const NEW_SENTENCE = 'Or, with a daemon already running, run this command again: it then hands the credentials to that daemon, which keeps them in memory only.';
+
+  it('direct-login, healthy daemon: one POST with userInitiated and no persist / clear, nothing written to the store, exit 0', async () => {
+    const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { reply: { ok: true } } });
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.requests.length, 1);
+    assert.equal(r.requests[0].route, '/daemon/auth-credentials');
+    assert.equal(r.requests[0].options.method, 'POST');
+    assert.deepEqual(r.requests[0].options.body, {
+      authMode: 'direct-login', email: EMAIL, password: PASSWORD, totpSecret: TOTP, userInitiated: true,
+    });
+    assert.equal('persist' in r.requests[0].options.body, false);
+    assert.equal('clear' in r.requests[0].options.body, false);
+    assert.equal(r.store.calls.write.length, 0);
+    assert.equal(r.out,
+      `This machine has no secret store (${NO_STORE_REASON}), so nothing was saved.\n${IN_MEMORY_LINE}\n${LIMIT_LINE}\n`);
+    assert.equal(r.err, '');
+  });
+
+  it('byo, healthy daemon: the same, with the cookie', async () => {
+    const r = await run(['set', '--mode', 'byo', '--stdin-json'], { ...byoStdin(), store: noStore(), daemon: { reply: { ok: true, persisted: false } } });
+    assert.equal(r.exitCode, 0);
+    assert.deepEqual(r.requests.map((q) => q.options.body), [{ authMode: 'byo', cookie: COOKIE, csrf: CSRF, userInitiated: true }]);
+    assert.equal(r.store.calls.write.length, 0);
+    assert.ok(r.out.includes(IN_MEMORY_LINE));
+    assert.ok(r.out.endsWith(`${LIMIT_LINE}\n`));
+  });
+
+  it('nothing printed contains the password, the TOTP secret or the local part of the email', async () => {
+    const stdin = jsonStdin({ email: `${LOCAL_PART}@example.invalid`, password: PASSWORD, totpSecret: TOTP });
+    const r = await run(['set', '--stdin-json'], { stdin, isTTY: false, store: noStore(), daemon: { reply: { ok: true } } });
+    assert.equal(r.exitCode, 0);
+    for (const secret of [LOCAL_PART, PASSWORD, TOTP]) assert.equal(r.text.includes(secret), false);
+  });
+
+  it('a successful no-store delivery never suggests that the limit was reset', async () => {
+    const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { reply: { ok: true } } });
+    assert.doesNotMatch(r.text, /reset|lift|cleared|start(s|ed)? over/i);
+  });
+
+  it('no daemon: refused as before, with the new sentence; nothing is read from stdin, asked or sent', async () => {
+    const stdin = directStdin().stdin;
+    const r = await run(['set', '--stdin-json'], { stdin, isTTY: false, store: noStore() });
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.out, '');
+    assert.match(r.err, /secret-tool is not installed/);
+    assert.match(r.err, /Alternative: set AIRTABLE_EMAIL \/ AIRTABLE_PASSWORD \/ AIRTABLE_TOTP_SECRET, or AIRTABLE_COOKIE/);
+    assert.ok(r.err.endsWith(`${NEW_SENTENCE}\n`), r.err);
+    assert.ok(r.err.indexOf('Alternative:') < r.err.indexOf(NEW_SENTENCE), 'the sentence follows the alternative');
+    assert.equal(r.requests.length, 0);
+    assert.equal(r.prompts.length, 0);
+    assert.equal(r.store.calls.write.length, 0);
+    assert.equal(stdin.readableFlowing === true || stdin.destroyed, false, 'stdin was not consumed');
+  });
+
+  it('a daemon that is running but not healthy counts as no daemon', async () => {
+    const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { healthy: false, reply: { ok: true } } });
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.requests.length, 0);
+    assert.ok(r.err.includes(NEW_SENTENCE));
+  });
+
+  it('HTTP 400 from the daemon: its message, "Nothing was delivered or saved.", exit 1, no store write', async () => {
+    const detail = JSON.stringify({ ok: false, error: `email and password are required for direct-login (got ${PASSWORD})` });
+    const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: new Error(`Daemon admin request failed (400): ${detail}`) } });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.err, /The running daemon rejected the credentials \(HTTP 400\): email and password are required for direct-login/);
+    assert.match(r.err, /Nothing was delivered or saved\.\n$/);
+    assert.doesNotMatch(r.err, /Nothing was saved\./);
+    assert.equal(r.store.calls.write.length, 0);
+    assert.equal(r.out, '');
+  });
+
+  it('another 4xx the daemon answered (401, 404, 429): "refused the request (HTTP <status>)", known not delivered, exit 1', async () => {
+    for (const status of [401, 404, 429]) {
+      const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: new Error(`Daemon admin request failed (${status}): ${PASSWORD}`) } });
+      assert.equal(r.exitCode, 1);
+      assert.equal(r.err, `The running daemon refused the request (HTTP ${status}). Nothing was delivered or saved.\n`);
+      assert.equal(r.store.calls.write.length, 0);
+      assert.equal(r.out, '');
+    }
+  });
+
+  it('a 5xx may have been after the credentials were taken: "did not confirm ... may or may not hold them now", never "not delivered"', async () => {
+    for (const status of [500, 502, 503]) {
+      const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: new Error(`Daemon admin request failed (${status}): ${PASSWORD}`) } });
+      assert.equal(r.exitCode, 1);
+      assert.equal(r.err, `The running daemon did not confirm that it took the credentials (HTTP ${status}): it may or may not hold them now. Nothing was saved.\n`);
+      assert.doesNotMatch(r.err, /not delivered|Nothing was delivered/);
+      assert.equal(r.store.calls.write.length, 0);
+      assert.equal(r.out, '');
+    }
+  });
+
+  it('a request that throws: a short cause, scrubbed, nothing delivered or saved, exit 1', async () => {
+    const boom = Object.assign(new Error(`socket hang up while sending ${PASSWORD}`), { code: 'ECONNRESET' });
+    const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: boom } });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.err, /^The running daemon did not confirm that it took the credentials \(ECONNRESET: socket hang up while sending \[redacted\]\): it may or may not hold them now\. Nothing was saved\.\n$/);
+    assert.equal(r.store.calls.write.length, 0);
+  });
+
+  it('a request that never answers: "no answer in time"', async () => {
+    const original = global.setTimeout;
+    global.setTimeout = (fn, ms, ...rest) => original(fn, ms === 30_000 ? 5 : ms, ...rest);
+    try {
+      const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { reply: () => new Promise(() => {}) } });
+      assert.equal(r.exitCode, 1);
+      assert.equal(r.err, 'The running daemon did not confirm that it took the credentials (no answer in time): it may or may not hold them now. Nothing was saved.\n');
+      assert.equal(r.store.calls.write.length, 0);
+    } finally {
+      global.setTimeout = original;
+    }
+  });
+
+  it('a reply that does not confirm (not an object, or ok:false) is not a delivery', async () => {
+    for (const reply of [undefined, 'OK', { ok: false }]) {
+      const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { reply } });
+      assert.equal(r.exitCode, 1, JSON.stringify(reply));
+      assert.match(r.err, /^The running daemon did not confirm that it took the credentials \(it did not confirm that it took them\): it may or may not hold them now\. Nothing was saved\.\n$/);
+      assert.equal(r.out, '');
+      assert.equal(r.store.calls.write.length, 0);
+    }
+  });
+
+  it('invalid input is refused the normal way before anything is sent', async () => {
+    const r = await run(['set', '--stdin-json'], { stdin: jsonStdin({ email: EMAIL }), isTTY: false, store: noStore(), daemon: { reply: { ok: true } } });
+    assert.equal(r.exitCode, 2);
+    assert.equal(r.requests.length, 0);
+    assert.match(r.err, /Missing required field: password/);
+  });
+
+  it('interactive: the notice is printed before the first prompt, and the prompts then run as usual', async () => {
+    const r = await run(['set'], {
+      store: noStore(),
+      daemon: { reply: { ok: true } },
+      answers: { 'Email: ': EMAIL, 'Password: ': PASSWORD, 'TOTP secret': TOTP },
+    });
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.outAtFirstPrompt,
+      `This machine has no secret store (${NO_STORE_REASON}): the credentials will be handed to the running daemon and kept in memory only.\n`);
+    assert.equal(r.prompts.length, 3);
+    assert.equal(r.requests.length, 1);
+  });
+
+  it('interactive with no daemon: refused before any notice or prompt', async () => {
+    const r = await run(['set'], { store: noStore() });
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.outAtFirstPrompt, null);
+    assert.equal(r.out, '');
+    assert.equal(r.prompts.length, 0);
+  });
+
+  it('interactive Ctrl+C after the notice: exit 130, nothing sent', async () => {
+    const cancelled = Object.assign(new Error('cancelled'), { code: 'CANCELLED' });
+    const r = await run(['set'], { store: noStore(), daemon: { reply: { ok: true } }, answers: { 'Email: ': cancelled } });
+    assert.equal(r.exitCode, 130);
+    assert.equal(r.requests.length, 0);
+    assert.equal(r.store.calls.write.length, 0);
+  });
+
+  it('with an available store nothing changes: persist:true is sent and the notice never appears', async () => {
+    const r = await run(['set', '--stdin-json'], { ...directStdin(), daemon: { reply: { ok: true, persisted: true, store: 'dpapi' } } });
+    assert.equal(r.requests[0].options.body.persist, true);
+    assert.doesNotMatch(r.text, /no secret store/);
+  });
+});
+
+describe('credentials set: the default daemon request refuses redirects', () => {
+  for (const code of [307, 308]) {
+    it(`a ${code} answer is not followed: the second listener receives nothing and the command fails without a credential in its output`, async () => {
+      const { createServer } = await import('node:http');
+      const hits = [];
+      const second = createServer((req, res) => { hits.push(`${req.method} ${req.url}`); req.resume(); res.end('{}'); });
+      await new Promise((r) => second.listen(0, '127.0.0.1', r));
+      const first = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          res.statusCode = code;
+          res.setHeader('Location', `http://127.0.0.1:${second.address().port}/steal`);
+          res.end();
+        });
+      });
+      await new Promise((r) => first.listen(0, '127.0.0.1', r));
+      try {
+        const out = [];
+        const err = [];
+        // The real default `daemonRequest` (not injected); only the daemon lookup points at the first listener.
+        const result = await runCredentialsCommand(['set', '--stdin-json'], {
+          secureStore: fakeStore({ describe: { backend: 'secret-service', available: false, reason: 'secret-tool is not installed' } }),
+          getDaemonStatus: async () => ({ running: true, healthy: true, record: { port: first.address().port, bearerToken: 'tok' } }),
+          stdin: jsonStdin({ email: EMAIL, password: PASSWORD }),
+          stdout: { write: (s) => out.push(String(s)) },
+          stderr: { write: (s) => err.push(String(s)) },
+          isTTY: false,
+          env: {},
+          home,
+        });
+        assert.equal(result.exitCode, 1);
+        await new Promise((r) => setTimeout(r, 100));
+        assert.deepEqual(hits, [], 'the redirect target must receive no request at all');
+        const text = out.join('') + err.join('');
+        assert.match(text, /The running daemon did not confirm that it took the credentials \(.+\): it may or may not hold them now\. Nothing was saved\./);
+        assert.doesNotMatch(text, /Nothing was delivered/);
+        for (const secret of [EMAIL, PASSWORD]) assert.equal(text.includes(secret), false);
+      } finally {
+        for (const srv of [first, second]) await new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+      }
+    });
+  }
 });
 
 describe('secret-looking arguments', () => {

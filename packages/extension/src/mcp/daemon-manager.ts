@@ -1555,6 +1555,8 @@ export class DaemonManager implements vscode.Disposable {
           },
           body: JSON.stringify(body),
           signal: controller.signal,
+          // fetch re-sends the body of a 307/308 to the `Location`; this body holds the credentials.
+          redirect: 'error',
         });
         if (!resp.ok) {
           console.warn(`[DaemonManager] pushAuthCredentials: daemon returned HTTP ${resp.status}`);

@@ -44,6 +44,14 @@ const LIMIT_NOTE =
 const ALTERNATIVE =
   'Alternative: set AIRTABLE_EMAIL / AIRTABLE_PASSWORD / AIRTABLE_TOTP_SECRET, or AIRTABLE_COOKIE, in the environment of the process that runs the server.';
 
+// Said only when there is no secret store AND no healthy daemon to hand the credentials to.
+const NO_STORE_DAEMON_HINT =
+  'Or, with a daemon already running, run this command again: it then hands the credentials to that daemon, which keeps them in memory only.';
+
+// What a daemon holds when nothing was saved: the same facts the persistError path states.
+const MEMORY_ONLY_NOTE =
+  'Delivered to the running daemon, which holds them in memory only: a restart through the manage_daemon tool carries them over; any other restart, a stop, a crash or a reboot loses them.';
+
 export const CREDENTIALS_USAGE = `Usage:
   npx airtable-user-mcp credentials set [--mode direct-login|byo] [--stdin-json]
   npx airtable-user-mcp credentials status [--json]
@@ -388,7 +396,7 @@ async function collectFromStdin(d, mode) {
 }
 
 function storeUnavailableMessage(reason) {
-  return `The operating system's secret store is not available here: ${reason || 'no reason was given'}.\n${ALTERNATIVE}\n`;
+  return `The operating system's secret store is not available here: ${reason || 'no reason was given'}.\n${ALTERNATIVE}\n${NO_STORE_DAEMON_HINT}\n`;
 }
 
 async function runSet(args, d) {
@@ -401,11 +409,19 @@ async function runSet(args, d) {
     return { exitCode: 2 };
   }
 
-  // Before asking anybody to type a password: is there anywhere to keep it?
+  // Before asking anybody to type a password: is there anywhere to keep it? With no secret store the
+  // only place is a running daemon's memory (the channel the editor uses); with none, refuse.
   const store = await describeStore(d);
+  let memoryOnlyDaemon = null;
   if (!store.available) {
-    writeErr(d, storeUnavailableMessage(store.reason));
-    return { exitCode: 1 };
+    memoryOnlyDaemon = await healthyDaemon(d);
+    if (!memoryOnlyDaemon) {
+      writeErr(d, storeUnavailableMessage(store.reason));
+      return { exitCode: 1 };
+    }
+    if (!stdinJson) {
+      writeOut(d, `This machine has no secret store (${firstLine(store.reason) || 'no reason was given'}): the credentials will be handed to the running daemon and kept in memory only.\n`);
+    }
   }
 
   let collected;
@@ -431,6 +447,45 @@ async function runSet(args, d) {
   const { fields } = collected;
   const scrub = makeScrubber(Object.values(fields));
   const payload = { authMode: mode, ...fields };
+
+  if (memoryOnlyDaemon) {
+    // No `persist` key (absent: no store is touched; `persist: true` would only make the daemon fail the
+    // way describeStore did) and no `clear`. The store is never written on this path.
+    let reply = null;
+    let cause = null;
+    try {
+      reply = await withTimeout(
+        d.daemonRequest(memoryOnlyDaemon.record, '/daemon/auth-credentials', {
+          method: 'POST',
+          body: { ...payload, userInitiated: true },
+        }),
+        DAEMON_TIMEOUT_MS,
+      );
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (status === '400') {
+        writeErr(d, `The running daemon rejected the credentials (HTTP 400): ${scrub(daemonErrorMessage(error) || 'no reason given')}\nNothing was delivered or saved.\n`);
+        return { exitCode: 1 };
+      }
+      if (status && !status.startsWith('5')) {
+        // The daemon answered and said no: only here is "not delivered" known to be true.
+        writeErr(d, `The running daemon refused the request (HTTP ${status}). Nothing was delivered or saved.\n`);
+        return { exitCode: 1 };
+      }
+      cause = status ? `HTTP ${status}`
+        : error?.code === 'TIMEOUT' ? 'no answer in time'
+        : describeError(error, scrub) || 'no reason given';
+    }
+    if (cause === null && !(reply && typeof reply === 'object' && reply.ok !== false)) cause = 'it did not confirm that it took them';
+    if (cause !== null) {
+      // A 5xx, a timeout, a failure after the request was sent or a reply that does not confirm: the daemon
+      // may have taken the credentials. Something that may have happened is never reported as not having happened.
+      writeErr(d, `The running daemon did not confirm that it took the credentials (${cause}): it may or may not hold them now. Nothing was saved.\n`);
+      return { exitCode: 1 };
+    }
+    writeOut(d, `This machine has no secret store (${scrub(firstLine(store.reason)) || 'no reason was given'}), so nothing was saved.\n${MEMORY_ONLY_NOTE}\n${LIMIT_NOTE}\n`);
+    return { exitCode: 0 };
+  }
 
   // A running daemon: change its memory and the store together, in one call.
   let daemonNote = '';
