@@ -1,6 +1,7 @@
 import { SchemaCache } from './cache.js';
 import { formulaRefsToIds } from './formula-refs.js';
 import { isColumnVisible } from './column-visibility.js';
+import { needsDateNormalization, normalizeDateCellValue, isDateColumn } from './record-cells.js';
 import { randomBytes, createHash } from 'node:crypto';
 
 /**
@@ -2573,6 +2574,34 @@ export class AirtableClient {
   }
 
   /**
+   * Ids of the date columns of `table` (see record-cells.js), or null when the table is unknown.
+   * @param {object|null} table
+   * @returns {Set<string>|null}
+   */
+  _dateColumnIds(table) {
+    if (!table) return null;
+    const columns = table.columns || table.fields || [];
+    return new Set(columns.filter(isDateColumn).map((c) => c.id));
+  }
+
+  /**
+   * [columnId, value] entries with date values converted to the canonical timestamp. Only values
+   * of date columns are touched; everything else (and a column id missing from the schema) passes
+   * through. Returns NEW entries, never mutates the caller's. Throws `<fieldId>: <message>` for an
+   * impossible date.
+   */
+  _normalizeDateEntries(entries, dateColumnIds) {
+    return entries.map(([columnId, value]) => {
+      if (!dateColumnIds.has(columnId) || !needsDateNormalization(value)) return [columnId, value];
+      try {
+        return [columnId, normalizeDateCellValue(value)];
+      } catch (err) {
+        throw new Error(`${columnId}: ${err.message}`);
+      }
+    });
+  }
+
+  /**
    * Create records (one row per item). The client generates each rowId locally
    * (Airtable accepts a client-supplied rec ID in the URL), so the returned
    * rowId is final — no response parsing needed for the ID map.
@@ -2596,16 +2625,35 @@ export class AirtableClient {
     // also serves interactive tool calls. Defaults to pass-through.
     const g = gate || ((fn) => fn());
     let activeViewId = viewId;
+    let table = null;
     if (!activeViewId) {
-      const table = await this.resolveTable(appId, tableId);
+      table = await this.resolveTable(appId, tableId);
       activeViewId = (table.views || [])[0]?.id || null;
+    }
+
+    // Date values (record-cells.js): the schema is read only when a value needs converting, so a
+    // caller that already sends canonical values (the sync engine) pays no extra request. The table
+    // fetched for the view above is reused; if the lookup itself fails the values go out unchanged.
+    let dateColumnIds = null;
+    if (rows.some((r) => Object.values(r?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
+      if (!table) table = await this.resolveTable(appId, tableId).catch(() => null);
+      dateColumnIds = this._dateColumnIds(table);
     }
 
     const created = [];
     const failed = [];
     for (const row of rows) {
       const rowId = 'rec' + this._genRandomId();
-      const payload = { tableId, cellValuesByColumnId: row.cellValuesByColumnId || {} };
+      let cells = row.cellValuesByColumnId || {};
+      if (dateColumnIds) {
+        try {
+          cells = Object.fromEntries(this._normalizeDateEntries(Object.entries(cells), dateColumnIds));
+        } catch (err) {
+          failed.push({ sourceKey: row.sourceKey ?? null, error: String(err?.message || err) });
+          continue;
+        }
+      }
+      const payload = { tableId, cellValuesByColumnId: cells };
       if (activeViewId) payload.activeViewId = activeViewId;
       const url = `https://airtable.com/v0.3/row/${rowId}/create`;
       try {
@@ -2640,15 +2688,29 @@ export class AirtableClient {
       throw new Error('updates must be a non-empty array');
     }
     const g = gate || ((fn) => fn()); // see createRecords: paces inner per-cell POSTs when supplied
+    // Date values: same rule as createRecords — one schema read, only when a value needs converting.
+    let dateColumnIds = null;
+    if (updates.some((u) => Object.values(u?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
+      dateColumnIds = this._dateColumnIds(await this.resolveTable(appId, tableId).catch(() => null));
+    }
     const updated = [];
     const failed = [];
     for (const u of updates) {
       try {
         assertAirtableId(u.rowId, 'rowId');
-        const entries = Object.entries(u.cellValuesByColumnId || {});
+        let entries = Object.entries(u.cellValuesByColumnId || {});
         if (entries.length === 0) {
           failed.push({ rowId: u.rowId, error: 'cellValuesByColumnId is empty — nothing to update' });
           continue;
+        }
+        if (dateColumnIds) {
+          // every cell is converted before the first is posted: a row with one impossible date writes nothing
+          try {
+            entries = this._normalizeDateEntries(entries, dateColumnIds);
+          } catch (err) {
+            failed.push({ rowId: u.rowId, error: String(err?.message || err) });
+            continue;
+          }
         }
         const url = `https://airtable.com/v0.3/row/${u.rowId}/updatePrimitiveCell`;
         let rowFailed = null;

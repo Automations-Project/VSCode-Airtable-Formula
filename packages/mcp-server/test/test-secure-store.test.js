@@ -1830,6 +1830,8 @@ describe('secure-store: the real backend of this machine', () => {
     // A failed delete must never be swallowed: it would leave a real item on a CI machine.
     let failure;
     try { await deleteSecureCredentials({ configDir }); } catch (e) { failure = e; }
+    // An unavailable store (e.g. no secret-tool on Linux CI) cannot hold an item, so there is nothing to clean up.
+    if (failure?.code === 'SECURE_STORE_UNAVAILABLE') failure = undefined;
     rmSync(configDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     if (failure) {
       throw new Error(`real-store cleanup FAILED: an item may be left behind for account ${key()} (${failure.code}: ${failure.message})`);
