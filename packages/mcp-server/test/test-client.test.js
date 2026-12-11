@@ -554,7 +554,8 @@ describe('AirtableClient', () => {
       const decoded = JSON.parse(postCall.params.stringifiedObjectParams);
       assert.equal(decoded.config.type, 'date');
       assert.equal(decoded.config.typeOptions.isDateTime, true);
-      assert.equal(decoded.config.typeOptions.dateFormat, 'iso');
+      // Airtable accepts only its own spellings: "iso" is a 422, "ISO" works
+      assert.equal(decoded.config.typeOptions.dateFormat, 'ISO');
       assert.equal(decoded.config.typeOptions.timeFormat, '24hour');
       assert.equal(decoded.config.typeOptions.timeZone, 'UTC');
     });
@@ -569,8 +570,89 @@ describe('AirtableClient', () => {
 
       const postCall = mockAuth.calls.find(c => c.url.includes('/create'));
       const decoded = JSON.parse(postCall.params.stringifiedObjectParams);
-      assert.equal(decoded.config.typeOptions.dateFormat, 'iso');
+      assert.equal(decoded.config.typeOptions.dateFormat, 'ISO');
       assert.equal(decoded.config.typeOptions.timeFormat, '24hour');
+    });
+
+    // BUG 7a: dateFormat is matched case-insensitively and sent in Airtable's spelling, by both tools.
+    const DATE_SPELLINGS = [['local', 'Local'], ['FRIENDLY', 'Friendly'], ['iso', 'ISO'], ['Us', 'US'], ['european', 'European']];
+    const createdOptions = () => JSON.parse(mockAuth.calls.find(c => c.url.includes('/create')).params.stringifiedObjectParams).config.typeOptions;
+    const updatedOptions = () => JSON.parse(mockAuth.calls.find(c => c.url.includes('/updateConfig')).params.stringifiedObjectParams).typeOptions;
+
+    for (const [typed, stored] of DATE_SPELLINGS) {
+      it(`dateFormat "${typed}" is sent as "${stored}" by create_field (date and dateTime) and update_field_config`, async () => {
+        trackingPostForm(successRes);
+        await client.createField('appXXX', 'tblAAA', { name: 'D', type: 'date', typeOptions: { dateFormat: typed } });
+        assert.equal(createdOptions().dateFormat, stored);
+        assert.equal(createdOptions().timeFormat, undefined, 'a plain date gets no time options it was not given');
+
+        mockAuth.calls.length = 0;
+        await client.createField('appXXX', 'tblAAA', { name: 'DT', type: 'dateTime', typeOptions: { dateFormat: typed } });
+        assert.equal(createdOptions().dateFormat, stored);
+
+        mockAuth.calls.length = 0;
+        await client.createField('appXXX', 'tblAAA', { name: 'D2', type: 'date', typeOptions: { isDateTime: true, dateFormat: typed } });
+        assert.equal(createdOptions().dateFormat, stored);
+
+        mockAuth.calls.length = 0;
+        await client.updateFieldConfig('appXXX', 'fld333', { type: 'date', typeOptions: { dateFormat: typed } });
+        assert.equal(updatedOptions().dateFormat, stored);
+
+        mockAuth.calls.length = 0;
+        await client.updateFieldConfig('appXXX', 'fld333', { type: 'dateTime', typeOptions: { dateFormat: { name: typed } } });
+        assert.equal(updatedOptions().dateFormat, stored);
+      });
+    }
+
+    it('a dateFormat that is none of the five is sent as typed; timeFormat and timeZone are untouched', async () => {
+      trackingPostForm(successRes);
+      await client.createField('appXXX', 'tblAAA', {
+        name: 'D', type: 'dateTime', typeOptions: { dateFormat: 'Weird', timeFormat: '12hour', timeZone: 'client' },
+      });
+      const o = createdOptions();
+      assert.equal(o.dateFormat, 'Weird');
+      assert.equal(o.timeFormat, '12hour');
+      assert.equal(o.timeZone, 'client');
+    });
+
+    // BUG 7b: rating with no options was a 422; the working call is { max: 5, icon: 'star', color: 'yellow' }.
+    it('createField rating with no typeOptions sends the working defaults', async () => {
+      trackingPostForm(successRes);
+      await client.createField('appXXX', 'tblAAA', { name: 'R', type: 'rating' });
+      assert.deepEqual(createdOptions(), { max: 5, icon: 'star', color: 'yellow' });
+      mockAuth.calls.length = 0;
+      await client.createField('appXXX', 'tblAAA', { name: 'R', type: 'rating', typeOptions: {} });
+      assert.deepEqual(createdOptions(), { max: 5, icon: 'star', color: 'yellow' });
+    });
+
+    it('createField rating: the keys the caller gave win over the defaults', async () => {
+      trackingPostForm(successRes);
+      await client.createField('appXXX', 'tblAAA', { name: 'R', type: 'rating', typeOptions: { max: 10, color: 'red' } });
+      assert.deepEqual(createdOptions(), { max: 10, icon: 'star', color: 'red' });
+    });
+
+    it('updateFieldConfig does not invent rating options the caller did not send', async () => {
+      trackingPostForm(successRes);
+      await client.updateFieldConfig('appXXX', 'fld333', { type: 'rating', typeOptions: { max: 7 } });
+      assert.deepEqual(updatedOptions(), { max: 7 });
+    });
+
+    // Cosmetic: the reply echoed the alias the caller passed.
+    it('createField returns the stored type, and the alias only when it differs', async () => {
+      trackingPostForm(successRes);
+      const dt = await client.createField('appXXX', 'tblAAA', { name: 'T', type: 'dateTime' });
+      assert.equal(dt.fieldType, 'date');
+      assert.equal(dt.requestedFieldType, 'dateTime');
+      const url = await client.createField('appXXX', 'tblAAA', { name: 'U', type: 'url' });
+      assert.equal(url.fieldType, 'text');
+      assert.equal(url.requestedFieldType, 'url');
+      const email = await client.createField('appXXX', 'tblAAA', { name: 'E', type: 'email' });
+      assert.equal(email.fieldType, 'text');
+      assert.equal(email.requestedFieldType, 'email');
+      const plain = await client.createField('appXXX', 'tblAAA', { name: 'N', type: 'number', typeOptions: { format: 'integer' } });
+      assert.equal(plain.fieldType, 'number');
+      assert.equal('requestedFieldType' in plain, false);
+      assert.match(plain.columnId, /^fld/);
     });
 
     it('updateFieldConfig also normalizes dateTime', async () => {

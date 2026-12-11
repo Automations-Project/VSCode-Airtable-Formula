@@ -311,7 +311,7 @@ function normalizeFieldType(type, typeOptions = {}) {
       type: 'date',
       typeOptions: {
         isDateTime: true,
-        dateFormat: flattenFormatOption(opts.dateFormat, 'Local'),
+        dateFormat: normalizeDateFormat(opts.dateFormat, 'Local'),
         timeFormat: flattenFormatOption(opts.timeFormat, '24hour'),
         timeZone: opts.timeZone || 'UTC',
         shouldDisplayTimeZone: opts.shouldDisplayTimeZone !== undefined ? opts.shouldDisplayTimeZone : true,
@@ -324,10 +324,14 @@ function normalizeFieldType(type, typeOptions = {}) {
       type: 'date',
       typeOptions: {
         ...opts,
-        dateFormat: flattenFormatOption(opts.dateFormat, 'Local'),
+        dateFormat: normalizeDateFormat(opts.dateFormat, 'Local'),
         timeFormat: flattenFormatOption(opts.timeFormat, '24hour'),
       },
     };
+  }
+  // plain date (no time): only the format the caller gave is touched, nothing is added
+  if (type === 'date' && opts.dateFormat !== undefined) {
+    return { type: 'date', typeOptions: { ...opts, dateFormat: normalizeDateFormat(opts.dateFormat, opts.dateFormat) } };
   }
   // "multipleSelects" is the public/REST API name; internal API uses "multiSelect" (no "s").
   // Internal API requires: choices as keyed object with id inside each value, choiceOrder array,
@@ -400,6 +404,22 @@ function slimDependent(entry) {
   }
   return Object.keys(out).length > 0 ? out : null;
 }
+
+/**
+ * Airtable accepts only its own spellings of a date format ("ISO" works, "iso" is a 422
+ * "The options are not valid"). Match case-insensitively and send the stored spelling.
+ * "Local", "ISO" and "Friendly" are seen in recorded data; "US" and "European" are NOT
+ * recorded anywhere: they follow the same pattern and are unverified. Anything else is sent as typed.
+ */
+const DATE_FORMAT_SPELLINGS = { local: 'Local', friendly: 'Friendly', iso: 'ISO', us: 'US', european: 'European' };
+function normalizeDateFormat(value, fallback) {
+  const flat = flattenFormatOption(value, fallback);
+  if (typeof flat !== 'string') return flat;
+  return Object.hasOwn(DATE_FORMAT_SPELLINGS, flat.toLowerCase()) ? DATE_FORMAT_SPELLINGS[flat.toLowerCase()] : flat;
+}
+
+/** The options Airtable accepts for a rating field created with none (the working call: max 5, star, yellow). */
+const RATING_DEFAULTS = { max: 5, icon: 'star', color: 'yellow' };
 
 /**
  * Summarize the refusal details of a failed column destroy (SCHEMA_DEPENDENCIES_VALIDATION_FAILED).
@@ -671,6 +691,10 @@ export class AirtableClient {
 
     const config = { type: normalized.type };
     if (normalized.default !== undefined) config.default = normalized.default;
+    // A rating with no options is rejected (422); the keys the caller gave win over the defaults.
+    if (normalized.type === 'rating') {
+      normalized.typeOptions = { ...RATING_DEFAULTS, ...normalized.typeOptions };
+    }
     if (normalized.typeOptions && Object.keys(normalized.typeOptions).length > 0) {
       config.typeOptions = normalized.typeOptions;
     }
@@ -697,7 +721,13 @@ export class AirtableClient {
 
     this.cache.invalidate(appId);
     const data = await res.json().catch(() => ({}));
-    return { columnId, ...data };
+    // fieldType is the type as stored; requestedFieldType (only when it differs) is the alias the caller used.
+    return {
+      columnId,
+      ...data,
+      fieldType: normalized.type,
+      ...(normalized.type !== fieldConfig.type ? { requestedFieldType: fieldConfig.type } : {}),
+    };
   }
 
   /**

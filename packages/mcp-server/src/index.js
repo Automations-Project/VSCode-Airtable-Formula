@@ -628,10 +628,14 @@ TYPE OPTIONS by fieldType:
   number (integer):       { format: "integer", negative: false }
   number (currency):      { format: "currency", symbol: "$", precision: 2, negative: false }
   number (percent):       { format: "percentV2", precision: 2, negative: false }
-  date / dateTime:        { dateFormat: "Local"|"us"|"european"|"iso"|"friendly", timeFormat: "12hour"|"24hour", timeZone: "UTC"|"client"|<IANA-tz>, shouldDisplayTimeZone: true|false, isDateTime: true (auto for dateTime) }
+  date / dateTime:        { dateFormat: "Local"|"Friendly"|"ISO"|"US"|"European" (case is not significant: "iso" is sent as "ISO"), timeFormat: "12hour"|"24hour", timeZone: "UTC"|"client"|<IANA-tz>, shouldDisplayTimeZone: true|false, isDateTime: true (auto for dateTime) }
+                          (Local, Friendly and ISO are seen in recorded data; US and European are unverified.)
+  rating:                 { max: 5, icon: "star", color: "yellow" } — needs no options: when you pass none (or only some keys) these defaults fill the missing ones, your keys win.
   singleSelect:           { choices: [{ name: "Option A", color: "blue" }], default: "selXXX" }
   multipleSelects:        { choices: [{ name: "PC", color: "blue" }, { name: "Xbox", color: "cyan" }], default: ["selXXX"] }
-  text / multilineText / checkbox / rating: omit typeOptions entirely — passing {} causes a 422
+  text / multilineText / checkbox: omit typeOptions entirely — passing {} causes a 422
+
+The reply is { created, fieldId, name, fieldType, requestedFieldType? }: fieldType is the type as stored ("date" for "dateTime", "text" for "url" / "email"); requestedFieldType is the alias you passed and appears only when it differs.
 
 SELECT CHOICES:
   - Pass choices as an array [{ name, color? }] or as an object { selXXX: { name, color? } }.
@@ -765,6 +769,7 @@ COMMON typeOptions by fieldType:
   singleSelect:    { choices: [{ name: "Option A", color: "blue" }], default: "selXXX" }
   multipleSelects: { choices: [{ name: "PC", color: "blue" }, { name: "Xbox", color: "cyan" }], default: ["selXXX"] }
   number:          { format: "integer"|"decimal"|"currency"|"percentV2", precision: 2, symbol: "$", negative: false }
+  date / dateTime: { dateFormat: "Local"|"Friendly"|"ISO"|"US"|"European" (case is not significant: "iso" is sent as "ISO"; US and European are unverified), timeFormat: "12hour"|"24hour", timeZone: "UTC"|"client"|<IANA-tz> }
   text / multilineText / checkbox: omit typeOptions entirely — passing {} causes a 422
 
 SELECT CHOICES:
@@ -2078,7 +2083,13 @@ const handlers = {
       insertAfterFieldId,
     });
     return ok(
-      { created: true, fieldId: result.columnId, name, type: fieldType },
+      {
+        created: true,
+        fieldId: result.columnId,
+        name,
+        fieldType: result.fieldType,
+        ...(result.requestedFieldType ? { requestedFieldType: result.requestedFieldType } : {}),
+      },
       result,
       debug,
     );
