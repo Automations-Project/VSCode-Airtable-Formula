@@ -12,7 +12,8 @@
 //
 // What it walks through, in order, against ONE stdio process (the "client"):
 //   cold start (no lockfile) -> the server starts a daemon -> attach (tools/list)
-//   -> manage_daemon status -> restart (new pid, same client keeps working)
+//   -> manage_daemon status -> restart (new pid, same client keeps working, and the
+//   credentials the old daemon held in memory are in the new one)
 //   -> stop (daemon gone, daemon.stopped left, client does NOT undo it)
 //   -> explicit start (daemon back, daemon.stopped cleared, same client works).
 //
@@ -38,6 +39,7 @@ const START_CALL_TIMEOUT_MS = 45_000; // a start may spawn a daemon (the server 
 const LOCK_WAIT_MS = 5_000;
 const EXIT_WAIT_MS = 5_000;
 const RESTART_WAIT_MS = 30_000;
+const CREDENTIAL_HANDOVER_WAIT_MS = 30_000; // the old daemon hands its credentials over once the replacement is healthy
 const STOP_WAIT_MS = 15_000;
 const START_WAIT_MS = 30_000;
 const NO_RESPAWN_WATCH_MS = 3_000;
@@ -269,6 +271,27 @@ async function run() {
     }
   }
 
+  // 1c. Credentials delivered at runtime live in the daemon's memory only. Push FAKE ones
+  // (no `persist`: no secret store is touched; this daemon runs in browser mode and nothing
+  // here makes a call that logs in, so they are never used) so the restart below can prove
+  // the replacement receives them. A restart that loses them is the reported bug: the next
+  // tool call then fails with *_CREDENTIALS_MISSING while status looks healthy.
+  {
+    let res;
+    try {
+      res = await fetch(`http://127.0.0.1:${lock.port}/daemon/auth-credentials`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ authMode: 'direct-login', email: 'smoke@example.invalid', password: 'fake-smoke-password-not-real' }),
+      });
+    } catch (e) {
+      fail(`POST /daemon/auth-credentials failed (${e.message}): the daemon cannot be given credentials at runtime`);
+    }
+    if (res.status !== 200) fail(`POST /daemon/auth-credentials returned HTTP ${res.status}, expected 200: the daemon refuses a credential push`);
+    const h = await (await fetch(`http://127.0.0.1:${lock.port}/daemon/health`, { headers: authHeaders })).json();
+    if (h.credentialsInjected !== true) fail('/daemon/health does not report credentialsInjected:true after a credential push: the daemon did not keep them');
+  }
+
   // 2. Restart: a new daemon, and the SAME client keeps working.
   {
     const { payload, text } = await manageDaemon({ action: 'restart' }, CALL_TIMEOUT_MS,
@@ -289,6 +312,25 @@ async function run() {
     }
     lock = trackLock(next);
     await listTools('a daemon restart is visible to an attached client: the same stdio process no longer reaches the new daemon');
+
+    // The old daemon hands what it held in memory to its replacement a moment after the
+    // replacement is healthy, so this is polled, not read once.
+    const carried = await waitFor(async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${lock.port}/daemon/health`, { headers: { Authorization: `Bearer ${lock.bearerToken}` } });
+        const body = res.status === 200 ? await res.json() : null;
+        return body?.credentialsInjected === true ? body : null;
+      } catch {
+        return null;
+      }
+    }, CREDENTIAL_HANDOVER_WAIT_MS);
+    if (!carried) {
+      fail(
+        `the new daemon (pid ${lock.pid}) does not report credentialsInjected:true ${secs(CREDENTIAL_HANDOVER_WAIT_MS)} after the restart: `
+        + 'a restart loses the credentials the old daemon held in memory, so the next tool call fails with *_CREDENTIALS_MISSING while status looks healthy'
+        + exitNote(),
+      );
+    }
   }
 
   // 3. Stop: the daemon goes, and says so on disk.

@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Fixed — a daemon restart no longer loses credentials held in memory (2026-12-11)
+
+- **`manage_daemon action="restart"` now hands the credentials held in the daemon's memory to its replacement.**
+  Credentials delivered at runtime (the editor's push, or `credentials set` with a daemon running) live in the
+  daemon's memory only, and the replacement a restart spawns is a new process: it inherited the environment and
+  re-read the secret store, but nothing carried the memory over. On a machine with no secret store (headless Linux
+  without a Secret Service) whose credentials were not in the environment, the next tool call then failed with
+  `DIRECT_LOGIN_CREDENTIALS_MISSING` while `status` showed a healthy daemon. Before it stops, the restarting daemon
+  now takes a copy of what it holds (only if it is usable for its mode), and once the replacement is healthy it
+  sends it over the route the credentials arrived by, `POST /daemon/auth-credentials`, with the replacement's own
+  bearer token, to the loopback port in its lockfile. The body carries only `authMode` and the credential fields:
+  no `persist` (no secret store is touched), no `userInitiated` (no login latch is cleared), no `clear`. A
+  replacement that already reports `credentialsInjected: true` (the editor got there first) is left alone. The
+  attempt is bounded (the wait for the replacement is up to 20 s plus one 1.5 s status probe, then one 5 s request:
+  about 26.5 s at worst), the request refuses redirects (a 307/308 would re-send the body to its `Location`),
+  it reads the replacement's health from the status poll that found it, writes one stderr line (`[airtable-mcp]
+  credential hand-over: …`, never a value or the token) and cannot fail the restart. A stop, a crash or a reboot
+  still loses memory-only credentials; a restart done by another process (`restartDaemon` from a client that is
+  not the daemon; the editor delivers again by itself) cannot hand anything over, because no route returns credentials. New module
+  `src/daemon/credential-handoff.js`.
+- **`manage_daemon action="status"` now says where the credentials come from.** `session.credentials` is `null` in
+  browser mode and otherwise `{ source, memoryOnly, note }`: `source` is the first of `memory`, `environment`,
+  `secret-store`, `plaintext-file` that holds usable credentials, `none` when nothing does, or `unknown` while the
+  secret-store slot was never read and nothing cheaper holds them; `memoryOnly` is true when memory supplies them and
+  no other source is known to hold them (the note says when the secret store was not read). It is built from facts that cost no OS tool (status never starts `secret-tool`, PowerShell
+  or `security`) and carries no value, path or account id. `session.login` stays the login guard's state ("no
+  failed logins"), which says nothing about whether credentials exist.
+- **`doctor` and the replies of `stop` and `restart` say what survives.** The `credentials` check names "this
+  daemon's memory (delivered by the editor or by "credentials set")" instead of "the editor (in memory)" and, when
+  memory is the only source, adds that a restart through `manage_daemon` carries them over while a stop, a crash or
+  a reboot loses them (its status is unchanged: memory-only is a normal, chosen state for an editor user). `stop`
+  on the daemon itself adds a `warning` when memory is the only known holder; `restart` on the daemon itself says the
+  credentials are handed to the replacement; a restart done from another process adds a `warning` when the previous
+  daemon held credentials in memory and the new one has none. The `*_CREDENTIALS_MISSING` messages and the
+  `credentials set` message after an unsaved push now say that credentials delivered to a daemon are kept in its
+  memory unless they were saved in the secret store (the old "uses them until it restarts" was wrong for a restart
+  through `manage_daemon`). README: new section "Where credentials live and what survives", with the headless
+  Linux advice (start the daemon from a shell that has the `AIRTABLE_*` variables).
+
 ### Fixed — dates written to date fields (2026-12-11)
 
 - **`create_records` and `update_records` now accept `YYYY-MM-DD` and any ISO 8601 timestamp with a zone for date

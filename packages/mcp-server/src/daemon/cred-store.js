@@ -10,6 +10,12 @@
  *   - NEVER written to disk (no file, no lockfile, no settings).
  *   - NEVER logged (not by the debug-tracer, not to stdout/stderr).
  *   - Gone when the process exits, or when clearInjectedCredentials() is called.
+ *     The ONE exception is a `manage_daemon restart`: the daemon that was asked to
+ *     restart hands them to its replacement over the same bearer-authenticated local
+ *     route they arrived by (POST /daemon/auth-credentials, credential-handoff.js),
+ *     because the replacement is a new process and would otherwise start with nothing.
+ *     A stop, a crash or a reboot still loses them; whoever delivered them must deliver
+ *     them again.
  *
  * The daemon deliberately does NOT receive credentials in its environment (env
  * is inheritable/inspectable), so this in-memory channel is how it gets them.
@@ -67,6 +73,25 @@ export function setInjectedCredentials(creds) {
  */
 export function getInjectedCredentials() {
   return injected ? { ...injected } : null;
+}
+
+const filled = (v) => typeof v === 'string' && v.trim() !== '';
+
+/**
+ * True when `creds` could log in: `direct-login` needs a non-blank email and password, `byo` a
+ * non-blank cookie. Without a `mode` either shape counts. The one test the daemon's health
+ * (`credentialsInjected`), `manage_daemon` (doctor, status) and the restart hand-over all use.
+ *
+ * @param {InjectedCredentials | null | undefined} creds
+ * @param {'byo'|'direct-login'} [mode]
+ */
+export function isUsableCredentialSet(creds, mode) {
+  if (!creds || typeof creds !== 'object') return false;
+  const direct = filled(creds.email) && filled(creds.password);
+  const cookie = filled(creds.cookie);
+  if (mode === 'direct-login') return direct;
+  if (mode === 'byo') return cookie;
+  return direct || cookie;
 }
 
 /** Drop the injected credentials from memory. */

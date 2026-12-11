@@ -680,7 +680,8 @@ describe('directLogin — CSRF token across the 2FA step (Sentry Seer PR #19 fin
 describe('resolveCredentialsWithGrace — fresh daemon waits for the editor push', () => {
   const ENV = ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET', 'AIRTABLE_USER_MCP_HOME'];
   const SENTENCE =
-    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").' +
+    ' Credentials delivered to a daemon are kept in its memory unless they were saved in the secret store, so a daemon that was stopped or crashed, or a machine that rebooted, no longer has them.';
   let saved, tmpHome;
   beforeEach(() => {
     saved = {};
@@ -739,7 +740,8 @@ describe('resolveCredentialsWithGrace — fresh daemon waits for the editor push
 describe('direct-login credentials — the secure-store slot', () => {
   const ENV = ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET', 'AIRTABLE_USER_MCP_HOME', 'AIRTABLE_AUTH_MODE'];
   const HINT =
-    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").';
+    ' If your credentials are saved in the Airtable Formula editor extension, they are delivered only to the shared daemon while the editor is running: open the editor, then call manage_daemon with action="status" (or, with the "daemon" tool category, action="start").' +
+    ' Credentials delivered to a daemon are kept in its memory unless they were saved in the secret store, so a daemon that was stopped or crashed, or a machine that rebooted, no longer has them.';
   const MISSING =
     'DIRECT_LOGIN_CREDENTIALS_MISSING: AIRTABLE_AUTH_MODE=direct-login needs an email + password, and none was found. ' +
     'Save them once with `npx airtable-user-mcp credentials set` (kept in the operating system\'s secret store), ' +
