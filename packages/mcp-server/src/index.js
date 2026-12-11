@@ -204,6 +204,7 @@ import { formulaRefsToNames, buildFieldNameMap } from './formula-refs.js';
 import { uploadAttachmentsByUrl } from './attachments.js';
 import { recordWriteHint } from './record-cells.js';
 import { lintAirtableCode, MAX_TEXT_LENGTH as LINT_MAX_TEXT_LENGTH } from './lint.js';
+import { validateFormulaWithReasons } from './formula-validate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -577,7 +578,7 @@ To clear a field, omit the cellObject or pass null value.`,
   },
   {
     name: 'apply_record_template',
-    description: 'Apply (instantiate) a record template to create a new record pre-filled with the template\'s field values. Returns the new record data.',
+    description: 'Apply (instantiate) a record template to create a new record pre-filled with the template\'s field values. Airtable does not return the id of the new record, so the reply is only { applied, templateId, note }; find the new record afterwards with query_records.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -690,7 +691,7 @@ SELECT CHOICES:
   },
   {
     name: 'validate_formula',
-    description: 'Validate a formula expression before creating or updating a formula field. Returns whether the formula is valid and what result type it produces (text, number, etc). Use this before create/update to catch errors early.',
+    description: 'Validate a formula expression before creating or updating a formula field. Returns whether the formula is valid and what result type it produces (text, number, etc). Use this before create/update to catch errors early. When Airtable says a formula is invalid it gives no reason (error FAILED_STATE_CHECK, message "Formula validation failed"), so the reply adds what can be found locally: `diagnostics` (findings of the offline formula linter, the same as lint_airtable_code; at most 10) and `unknownFields` (the {Field} references that match no field of the table; at most 20), each only when there is something to report, and `details` when Airtable sent a small one. A formula can be invalid for a reason none of these shows.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1768,7 +1769,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
       type: 'object',
       properties: {
         mode: { type: 'string', enum: ['plan', 'apply', 'reconcile', 'status', 'diff'], description: '"plan" (BACKGROUND job: computes a plan and returns a jobId immediately — poll mode="status" for the digest), "apply" (BACKGROUND job: runs the schema phase then the record sync, returns a jobId immediately — poll mode="status"), "status" (poll a plan OR apply job by planId for its phase + result), "reconcile" (SYNCHRONOUS: rebuild/repair the record map — existence-prune dead entries, optional natural-key re-match), or "diff" (SYNCHRONOUS: schema digest comparing source and destination without saving a plan; optionally drill into a section with detail=<section>).' },
-        sourceAppId: { type: 'string', description: 'Source base/application ID to copy schema FROM' },
+        sourceAppId: { type: 'string', description: 'Source base/application ID to copy schema FROM. mode="apply" and mode="reconcile" are refused (SAME_BASE) when it equals destAppId; plan and diff accept it.' },
         destAppId: { type: 'string', description: 'Destination base/application ID to copy schema TO' },
         planId: { type: 'string', description: 'Required for mode="apply" (the planId from a prior mode="plan" run) and mode="status" (the jobId returned by mode="plan" OR mode="apply" — jobId === planId).' },
         naturalKeys: { type: 'object', description: 'Map of tableName → fieldName to use as a natural key for record identity matching (e.g. { "Projects": "Name" }). Applies to mode="reconcile" (repairs the record map via natural-key re-match after manual edits) AND mode="apply" (auto pre-pass before Pass 1: matches existing dest records by key so they are updated rather than duplicated; also protects real-but-unmapped dest records from mirror-policy deletion). Omit for existence-prune only (reconcile) or pure ID-based sync (apply). The key field MUST be stable across bases: autoNumber renumbers on creation (bad key); name/email/injected InjectID are good keys.', additionalProperties: { type: 'string' } },
@@ -1911,6 +1912,12 @@ function buildManageToolsDef(tc) {
       : `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${tc.activeProfile}" — all tools enabled.`,
   };
 }
+
+// The totals manage_tools reports are the tools a profile can switch (TOOL_CATEGORIES). The server
+// lists one more, manage_tools itself, which is always available and in no category. Counts are
+// pinned elsewhere (check-tool-sync, the extension mirror), so this note is what explains the gap.
+const MANAGE_TOOLS_COUNT_NOTE =
+  `The counts cover the ${Object.keys(TOOL_CATEGORIES).length} tools that profiles can turn on and off; manage_tools itself is always available and is not counted.`;
 
 // ─── Tool Router ──────────────────────────────────────────────
 
@@ -2065,7 +2072,7 @@ const handlers = {
 
   async apply_record_template({ appId, templateId, debug }) {
     const result = await client.applyRowTemplate(appId, templateId);
-    return ok({ applied: true, templateId }, result, debug);
+    return ok({ applied: true, templateId, note: 'Airtable does not return the new record\'s id; find the record with query_records.' }, result, debug);
   },
 
   async delete_record_template({ appId, templateId, debug }) {
@@ -2125,7 +2132,7 @@ const handlers = {
 
   async validate_formula({ appId, tableId, formulaText, debug }) {
     const clean = stripHeader(formulaText, 'formula').text;
-    const result = await client.validateFormula(appId, tableId, clean);
+    const result = await validateFormulaWithReasons(client, appId, tableId, clean);
     return ok(result, result, debug);
   },
 
@@ -2727,6 +2734,9 @@ const handlers = {
         return err(`${label} must contain only letters, digits, "-" and "_" (got ${JSON.stringify(String(value))})`);
       }
     }
+    if ((mode === 'apply' || mode === 'reconcile') && sourceAppId && sourceAppId === destAppId) {
+      return err('SAME_BASE: ' + sync.SAME_BASE_MESSAGE); // diff and plan only read: they stay allowed
+    }
     if (mode === 'plan') {
       // Plan snapshots BOTH bases (a getView/readData per view — minutes on a view-heavy base),
       // which blows past the MCP response window (Connection closed) even though the plan is
@@ -2869,13 +2879,14 @@ const handlers = {
           activeProfile: toolConfig.activeProfile,
           profiles: toolConfig.listProfiles(),
           categories: CATEGORY_LABELS,
+          countNote: MANAGE_TOOLS_COUNT_NOTE,
         });
 
       case 'switch_profile': {
         if (!profile) return err('Missing "profile" parameter');
         const result = await toolConfig.switchProfile(profile);
         const enabledCount = toolConfig.enabledToolNames().size;
-        return ok({ ...result, enabledTools: enabledCount, totalTools: Object.keys(TOOL_CATEGORIES).length });
+        return ok({ ...result, enabledTools: enabledCount, totalTools: Object.keys(TOOL_CATEGORIES).length, countNote: MANAGE_TOOLS_COUNT_NOTE });
       }
 
       case 'get_tool_status': {
@@ -2891,6 +2902,7 @@ const handlers = {
             total: Object.keys(TOOL_CATEGORIES).length,
             enabled: toolConfig.enabledToolNames().size,
             disabledByCategory,
+            countNote: MANAGE_TOOLS_COUNT_NOTE,
           },
           // A tool with always-on actions (manage_daemon: status, doctor) is listed, so it
           // is not "hidden": say what is missing from it instead.

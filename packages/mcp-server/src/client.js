@@ -1128,11 +1128,15 @@ export class AirtableClient {
     const data = await res.json().catch(() => null);
 
     if (!res.ok) {
-      return {
+      const out = {
         valid: false,
         error: data?.error?.type || `HTTP ${res.status}`,
         message: data?.error?.message || 'Formula validation failed',
       };
+      // Whatever reason the server did give, when it is small enough to read.
+      const details = data?.error?.details;
+      if (details != null && JSON.stringify(details).length < 2048) out.details = details;
+      return out;
     }
 
     return {
