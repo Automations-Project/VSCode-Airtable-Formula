@@ -2347,20 +2347,28 @@ export class AirtableClient {
   // Endpoints captured 2026-05-01. Template IDs are rtp-prefixed and generated
   // client-side (same pattern as view sections).
 
+  /**
+   * List a table's record templates. They are NOT in the scaffolding data (which only names the
+   * tables): each table of the application read (`application/{appId}/read`, the call behind
+   * resolveTable) carries them under `rowTemplatesById`, an object keyed by template id.
+   * The schema cache lives 15 s and the template mutations do not invalidate it, so this read is
+   * always fresh: a list right after a create, rename or delete must not be stale.
+   */
   async listRowTemplates(appId, tableId) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
-    const raw = await this.getScaffoldingData(appId);
-    // Scaffolding response is unwrapped (tableById at top level), but tolerate a
-    // `.data` wrapper too in case getApplicationData-shaped data is ever passed.
-    const d = raw?.data ?? raw;
-    const tableData = d?.tableById?.[tableId]
-      || d?.tableDatas?.[tableId]
-      || d?.tableSchemas?.find(t => t.id === tableId);
-    const templates = tableData?.rowTemplates
-      || d?.rowTemplatesByTableId?.[tableId]
-      || [];
-    return { tableId, templates, _raw: raw };
+    this.cache.invalidate(appId);
+    const table = await this.resolveTable(appId, tableId);
+    const byId = table?.rowTemplatesById && typeof table.rowTemplatesById === 'object' ? table.rowTemplatesById : {};
+    const templates = Object.values(byId).map((t) => ({
+      id: t.id,
+      name: t.name,
+      description: t.description ?? null,
+      createdTime: t.createdTime,
+      cellObjectsByColumnId: t.cellObjectsByColumnId ?? {},
+      visibleColumnIds: t.metadata?.visibleColumnIdsByTableId?.[tableId]?.orderedVisibleColumnIds ?? null,
+    }));
+    return { tableId, templates, _raw: byId };
   }
 
   async createRowTemplate(appId, tableId, name) {

@@ -449,7 +449,7 @@ Fields:
 
   {
     name: 'list_record_templates',
-    description: 'List all record templates for a table. Templates are embedded in the base scaffolding data. If the templates array is empty, pass debug:true and inspect the raw response to locate the templates key — the API path may vary by base.',
+    description: 'List all record templates of a table, read fresh (a template just created, renamed or deleted shows at once). Returns one entry per template: { id (rtp…), name, description, createdTime, cellObjectsByColumnId, visibleColumnIds } — visibleColumnIds is the template\'s ordered visible fields, or null when Airtable sends none. No user ids are returned. An empty array means the table has no templates. debug adds the raw template map of the table.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
