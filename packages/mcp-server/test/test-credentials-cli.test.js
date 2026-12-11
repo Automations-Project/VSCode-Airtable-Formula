@@ -466,19 +466,32 @@ describe('credentials set: a machine with no secret store', () => {
     assert.equal(r.out, '');
   });
 
-  it('another HTTP status: could not be told (HTTP <status>), nothing delivered or saved, exit 1', async () => {
-    const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: new Error(`Daemon admin request failed (401): ${PASSWORD}`) } });
-    assert.equal(r.exitCode, 1);
-    assert.equal(r.err, 'The running daemon could not be told (HTTP 401). Nothing was delivered or saved.\n');
-    assert.equal(r.store.calls.write.length, 0);
-    assert.equal(r.out, '');
+  it('another 4xx the daemon answered (401, 404, 429): "refused the request (HTTP <status>)", known not delivered, exit 1', async () => {
+    for (const status of [401, 404, 429]) {
+      const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: new Error(`Daemon admin request failed (${status}): ${PASSWORD}`) } });
+      assert.equal(r.exitCode, 1);
+      assert.equal(r.err, `The running daemon refused the request (HTTP ${status}). Nothing was delivered or saved.\n`);
+      assert.equal(r.store.calls.write.length, 0);
+      assert.equal(r.out, '');
+    }
+  });
+
+  it('a 5xx may have been after the credentials were taken: "did not confirm ... may or may not hold them now", never "not delivered"', async () => {
+    for (const status of [500, 502, 503]) {
+      const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: new Error(`Daemon admin request failed (${status}): ${PASSWORD}`) } });
+      assert.equal(r.exitCode, 1);
+      assert.equal(r.err, `The running daemon did not confirm that it took the credentials (HTTP ${status}): it may or may not hold them now. Nothing was saved.\n`);
+      assert.doesNotMatch(r.err, /not delivered|Nothing was delivered/);
+      assert.equal(r.store.calls.write.length, 0);
+      assert.equal(r.out, '');
+    }
   });
 
   it('a request that throws: a short cause, scrubbed, nothing delivered or saved, exit 1', async () => {
     const boom = Object.assign(new Error(`socket hang up while sending ${PASSWORD}`), { code: 'ECONNRESET' });
     const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { error: boom } });
     assert.equal(r.exitCode, 1);
-    assert.match(r.err, /^The running daemon could not be told \(ECONNRESET: socket hang up while sending \[redacted\]\)\. Nothing was delivered or saved\.\n$/);
+    assert.match(r.err, /^The running daemon did not confirm that it took the credentials \(ECONNRESET: socket hang up while sending \[redacted\]\): it may or may not hold them now\. Nothing was saved\.\n$/);
     assert.equal(r.store.calls.write.length, 0);
   });
 
@@ -488,7 +501,7 @@ describe('credentials set: a machine with no secret store', () => {
     try {
       const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { reply: () => new Promise(() => {}) } });
       assert.equal(r.exitCode, 1);
-      assert.equal(r.err, 'The running daemon could not be told (no answer in time). Nothing was delivered or saved.\n');
+      assert.equal(r.err, 'The running daemon did not confirm that it took the credentials (no answer in time): it may or may not hold them now. Nothing was saved.\n');
       assert.equal(r.store.calls.write.length, 0);
     } finally {
       global.setTimeout = original;
@@ -499,7 +512,7 @@ describe('credentials set: a machine with no secret store', () => {
     for (const reply of [undefined, 'OK', { ok: false }]) {
       const r = await run(['set', '--stdin-json'], { ...directStdin(), store: noStore(), daemon: { reply } });
       assert.equal(r.exitCode, 1, JSON.stringify(reply));
-      assert.match(r.err, /^The running daemon could not be told \(.+\)\. Nothing was delivered or saved\.\n$/);
+      assert.match(r.err, /^The running daemon did not confirm that it took the credentials \(it did not confirm that it took them\): it may or may not hold them now\. Nothing was saved\.\n$/);
       assert.equal(r.out, '');
       assert.equal(r.store.calls.write.length, 0);
     }
@@ -582,7 +595,8 @@ describe('credentials set: the default daemon request refuses redirects', () => 
         await new Promise((r) => setTimeout(r, 100));
         assert.deepEqual(hits, [], 'the redirect target must receive no request at all');
         const text = out.join('') + err.join('');
-        assert.match(text, /The running daemon could not be told/);
+        assert.match(text, /The running daemon did not confirm that it took the credentials \(.+\): it may or may not hold them now\. Nothing was saved\./);
+        assert.doesNotMatch(text, /Nothing was delivered/);
         for (const secret of [EMAIL, PASSWORD]) assert.equal(text.includes(secret), false);
       } finally {
         for (const srv of [first, second]) await new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });

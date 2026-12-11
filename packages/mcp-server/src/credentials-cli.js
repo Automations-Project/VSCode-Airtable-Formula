@@ -467,13 +467,20 @@ async function runSet(args, d) {
         writeErr(d, `The running daemon rejected the credentials (HTTP 400): ${scrub(daemonErrorMessage(error) || 'no reason given')}\nNothing was delivered or saved.\n`);
         return { exitCode: 1 };
       }
+      if (status && !status.startsWith('5')) {
+        // The daemon answered and said no: only here is "not delivered" known to be true.
+        writeErr(d, `The running daemon refused the request (HTTP ${status}). Nothing was delivered or saved.\n`);
+        return { exitCode: 1 };
+      }
       cause = status ? `HTTP ${status}`
         : error?.code === 'TIMEOUT' ? 'no answer in time'
         : describeError(error, scrub) || 'no reason given';
     }
     if (cause === null && !(reply && typeof reply === 'object' && reply.ok !== false)) cause = 'it did not confirm that it took them';
     if (cause !== null) {
-      writeErr(d, `The running daemon could not be told (${cause}). Nothing was delivered or saved.\n`);
+      // A 5xx, a timeout, a failure after the request was sent or a reply that does not confirm: the daemon
+      // may have taken the credentials. Something that may have happened is never reported as not having happened.
+      writeErr(d, `The running daemon did not confirm that it took the credentials (${cause}): it may or may not hold them now. Nothing was saved.\n`);
       return { exitCode: 1 };
     }
     writeOut(d, `This machine has no secret store (${scrub(firstLine(store.reason)) || 'no reason was given'}), so nothing was saved.\n${MEMORY_ONLY_NOTE}\n${LIMIT_NOTE}\n`);

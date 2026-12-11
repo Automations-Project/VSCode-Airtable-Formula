@@ -14,9 +14,12 @@
   credentials; a healthy daemon gets them through `POST /daemon/auth-credentials` with `userInitiated: true` and
   no `persist` and no `clear` key, the store is never written, and the command prints that nothing was saved, that
   the daemon holds them in memory only (a restart through `manage_daemon` carries them over; a stop, a crash or a
-  reboot loses them) and the usual note about the login limit, exit 0. A daemon that answers HTTP 400, answers
-  anything else, does not confirm or does not answer within 30 s gives "Nothing was delivered or saved." and exit
-  1. In an interactive session one line before the first prompt says where the credentials will go. The path with
+  reboot loses them) and the usual note about the login limit, exit 0. A daemon that answers HTTP 400 gives
+  its reason and "Nothing was delivered or saved."; any other 4xx gives "The running daemon refused the request
+  (HTTP <status>). Nothing was delivered or saved."; a 5xx, no answer within 30 s, a failure after the request was
+  sent (a network error, a refused redirect) or a reply that does not confirm gives "The running daemon did not
+  confirm that it took the credentials (<cause>): it may or may not hold them now. Nothing was saved.", because
+  there the daemon may have taken them. Exit 1 in every failure. In an interactive session one line before the first prompt says where the credentials will go. The path with
   an available store is unchanged.
 - **The default daemon request of the CLI (`adminRequest`) and the editor's credential push no longer follow
   redirects.** Node's `fetch` re-sends the body of a 307/308 to its `Location`, and these two requests carry the
