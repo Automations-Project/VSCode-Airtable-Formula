@@ -6,6 +6,20 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — a daemon restart no longer loses credentials held in memory (2026-12-11)
+
+- **`manage_daemon action="restart"` on the daemon now hands the credentials it holds in memory to the replacement**
+  (the editor's push, or `credentials set` with a daemon running). The replacement was a new process that inherited
+  the environment and re-read the secret store but nothing else, so on a machine with no secret store (headless
+  Linux) the next tool call failed with `DIRECT_LOGIN_CREDENTIALS_MISSING` while `status` looked healthy. The
+  hand-over uses the route the credentials arrived by, with the replacement's own token, never touches the secret
+  store or the login limit, and cannot fail the restart. A stop, a crash or a reboot still loses memory-only
+  credentials.
+- **`manage_daemon action="status"` reports where the credentials come from** (`session.credentials`: `source`,
+  `memoryOnly`, `note`; no value, path or account id), `doctor` names "this daemon's memory" and says when it is the
+  only source, and `stop` / `restart` warn or say what happens to credentials held in memory. See
+  `packages/mcp-server/CHANGELOG.md` and the new README section "Where credentials live and what survives".
+
 ### Fixed — dates written to date fields (2026-12-11)
 
 - **`create_records` and `update_records` now accept `YYYY-MM-DD` and any ISO 8601 timestamp with a zone for date
