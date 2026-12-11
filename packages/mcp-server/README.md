@@ -244,7 +244,13 @@ The JSON object is `{ "email": "…", "password": "…", "totpSecret": "…" }` 
 
 `manage_daemon` with `action="status"` reports which of these supplies the credentials (`session.credentials.source`, never a value) and whether the daemon holds the only copy in memory. A restart done by another process than the daemon (a client that stops it and starts it again, or the editor's Restart button) cannot carry anything over, because no route hands credentials back out. When the previous daemon reported credentials in memory and the new daemon reports none when it first answers, the `manage_daemon` reply carries a `warning`; the editor, if it is running, delivers them again a moment later.
 
-**A headless Linux machine** usually has no Secret Service, so there is no secret store to fall back on, and many MCP clients give the servers they launch only a small fixed set of variables (`PATH`, `HOME`, and a few more), not their whole environment. Start the daemon from a shell that has `AIRTABLE_EMAIL`, `AIRTABLE_PASSWORD` and `AIRTABLE_TOTP_SECRET` set (`npx airtable-user-mcp@latest daemon start`); clients then attach to that daemon. After a reboot it has to be started again the same way.
+**A headless Linux machine** usually has no Secret Service, so there is no secret store to fall back on, and many MCP clients give the servers they launch only a small fixed set of variables (`PATH`, `HOME`, and a few more), not their whole environment. Start the daemon yourself from a shell that has `AIRTABLE_AUTH_MODE=direct-login`, `AIRTABLE_EMAIL`, `AIRTABLE_PASSWORD` and (for 2FA accounts) `AIRTABLE_TOTP_SECRET` set. A daemon runs under the environment of the process that started it, so the auth mode has to be set there too, not only in the client's configuration. `daemon start` stays in the foreground for as long as the daemon runs, so put it in the background:
+
+```bash
+nohup npx -y airtable-user-mcp@latest daemon start >/dev/null 2>&1 &
+```
+
+Clients then attach to that daemon. If a daemon is already running without the credentials, stop it first with `npx -y airtable-user-mcp@latest daemon stop`. After a reboot the daemon has to be started again the same way.
 
 ### Limits on login attempts
 
