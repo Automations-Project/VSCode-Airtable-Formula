@@ -2320,6 +2320,41 @@ describe('DaemonManager.pushAuthCredentials: keeping the credentials in the OS s
     });
   });
 
+  describe('a redirect is never followed (fetch would re-send the body, which holds the credentials)', () => {
+    useRealPid(); // the lockfile names process.pid
+
+    it.each([307, 308])('a %i answer: the second listener receives nothing, nothing is delivered, the warning holds no secret', async (code) => {
+      const { createServer } = await import('node:http');
+      const hits: string[] = [];
+      const second = createServer((req, res) => { hits.push(`${req.method} ${req.url}`); req.resume(); res.end('{}'); });
+      await new Promise<void>(r => second.listen(0, '127.0.0.1', () => r()));
+      const first = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          if (req.method === 'GET') { res.setHeader('Content-Type', 'application/json'); res.end('{"ok":true}'); return; }
+          res.statusCode = code;
+          res.setHeader('Location', `http://127.0.0.1:${(second.address() as { port: number }).port}/steal`);
+          res.end();
+        });
+      });
+      await new Promise<void>(r => first.listen(0, '127.0.0.1', () => r()));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        fs.writeFileSync(path.join(tmpDir, 'daemon.lock'), JSON.stringify({
+          pid: process.pid, uuid: 'uuid-1', port: (first.address() as { port: number }).port, port_lsp: null,
+          bearerToken: 'test-token', version: '0.0.0', startedAt: new Date().toISOString(), tunnelUrl: null,
+        }));
+        expect(await dm.pushAuthCredentialsDetailed({ ...cookie, persist: true })).toEqual({ delivered: false });
+        await new Promise(r => setTimeout(r, 100));
+        expect(hits).toEqual([]);
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/COOKIE-VALUE/);
+      } finally {
+        warn.mockRestore();
+        for (const srv of [first, second]) await new Promise<void>(r => { srv.closeAllConnections?.(); srv.close(() => r()); });
+      }
+    });
+  });
+
   describe('how long a push may take', () => {
     // A push that asks the daemon to use the OS secret store can legitimately take longer (an OS tool
     // start, a keyring unlock: the daemon allows itself 15 s); giving up at 5 s reported "the running

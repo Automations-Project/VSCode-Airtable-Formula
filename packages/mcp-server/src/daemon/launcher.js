@@ -80,6 +80,9 @@ export async function adminRequest(record, path, options) {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+    // No daemon route redirects. Node's fetch would re-send the body of a 307/308 (a credential push
+    // carries the password) to the `Location`, so a redirect is an error, never followed.
+    redirect: 'error',
   });
 
   if (!response.ok) {
