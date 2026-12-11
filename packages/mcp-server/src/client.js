@@ -1,7 +1,8 @@
 import { SchemaCache } from './cache.js';
 import { formulaRefsToIds } from './formula-refs.js';
 import { isColumnVisible } from './column-visibility.js';
-import { needsDateNormalization, normalizeDateCellValue, isDateColumn } from './record-cells.js';
+import { needsDateNormalization, normalizeDateCellValue, isDateColumn, prepareCells, planDuplicateColumns, isDefiniteRefusal, isUncertainStatus } from './record-cells.js';
+import { buildCreateCells, linkRecId } from './sync/cells.js';
 import { randomBytes, createHash } from 'node:crypto';
 
 /**
@@ -310,7 +311,7 @@ function normalizeFieldType(type, typeOptions = {}) {
       type: 'date',
       typeOptions: {
         isDateTime: true,
-        dateFormat: flattenFormatOption(opts.dateFormat, 'Local'),
+        dateFormat: normalizeDateFormat(opts.dateFormat, 'Local'),
         timeFormat: flattenFormatOption(opts.timeFormat, '24hour'),
         timeZone: opts.timeZone || 'UTC',
         shouldDisplayTimeZone: opts.shouldDisplayTimeZone !== undefined ? opts.shouldDisplayTimeZone : true,
@@ -323,10 +324,14 @@ function normalizeFieldType(type, typeOptions = {}) {
       type: 'date',
       typeOptions: {
         ...opts,
-        dateFormat: flattenFormatOption(opts.dateFormat, 'Local'),
+        dateFormat: normalizeDateFormat(opts.dateFormat, 'Local'),
         timeFormat: flattenFormatOption(opts.timeFormat, '24hour'),
       },
     };
+  }
+  // plain date (no time): only the format the caller gave is touched, nothing is added
+  if (type === 'date' && opts.dateFormat !== undefined) {
+    return { type: 'date', typeOptions: { ...opts, dateFormat: normalizeDateFormat(opts.dateFormat, opts.dateFormat) } };
   }
   // "multipleSelects" is the public/REST API name; internal API uses "multiSelect" (no "s").
   // Internal API requires: choices as keyed object with id inside each value, choiceOrder array,
@@ -386,46 +391,110 @@ function flattenFormatOption(value, fallback) {
   return fallback;
 }
 
-/**
- * Summarize the dependency graph returned by a failed delete_field check.
- * Airtable returns `applicationDependencyGraphEdgesBySourceObjectId` which can
- * be hundreds of KB. Compress it to a usable list per consumer type.
- */
-function summarizeFieldDependencies(details, fieldId) {
-  const edges = details?.applicationDependencyGraphEdgesBySourceObjectId?.[fieldId];
-  if (!Array.isArray(edges)) {
-    // Unknown shape — return a compact stub so callers can still act
-    return { edgeCount: 0, viewGroupings: [], viewSorts: [], viewFilters: [], fields: [], other: [] };
+// set_view_cell_wrap sends the request recorded from the web app in April 2026 (which got 200), yet
+// Airtable answers 403 today on grid and gallery views; the cause is unknown, so the request is unchanged.
+const CELL_WRAP_403_NOTE = 'Airtable refused this request although it matches the one recorded from its web app in April 2026; the web app\'s request has probably changed since. This tool is currently not working on at least grid and gallery views.';
+
+const GANTT_REFUSAL = 'Gantt views cannot be created by this tool yet: Airtable does not accept "gantt" as a view type in this request, and the request its web app sends for a Gantt view has not been recorded. Use type "timeline" for a timeline view.';
+
+/** Most dependents listed in one refusal; the rest are counted (`dependentsOmitted`). */
+const MAX_DEPENDENTS = 50;
+
+/** Keep the small scalar keys of one entry of the server's `dependents` list; never a nested graph. */
+function slimDependent(entry) {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(entry)) {
+    if (typeof v === 'string') out[k] = v.length > 200 ? `${v.slice(0, 200)}...` : v;
+    else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v;
   }
-  const viewGroupings = [];
-  const viewSorts = [];
-  const viewFilters = [];
-  const fields = [];
-  const other = [];
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Airtable accepts only its own spellings of a date format ("ISO" works, "iso" is a 422
+ * "The options are not valid"). Match case-insensitively and send the stored spelling.
+ * "Local", "ISO" and "Friendly" are seen in recorded data; "US" and "European" are NOT
+ * recorded anywhere: they follow the same pattern and are unverified. Anything else is sent as typed.
+ */
+const DATE_FORMAT_SPELLINGS = { local: 'Local', friendly: 'Friendly', iso: 'ISO', us: 'US', european: 'European' };
+function normalizeDateFormat(value, fallback) {
+  const flat = flattenFormatOption(value, fallback);
+  if (typeof flat !== 'string') return flat;
+  return Object.hasOwn(DATE_FORMAT_SPELLINGS, flat.toLowerCase()) ? DATE_FORMAT_SPELLINGS[flat.toLowerCase()] : flat;
+}
+
+/** The options Airtable accepts for a rating field created with none (the working call: max 5, star, yellow). */
+const RATING_DEFAULTS = { max: 5, icon: 'star', color: 'yellow' };
+
+/**
+ * Summarize the refusal details of a failed column destroy (SCHEMA_DEPENDENCIES_VALIDATION_FAILED).
+ * The details hold the server's whole dependency graph (hundreds of edges across the base), so the
+ * result is only what a caller can act on: { dependents, dependentCount, dependentsOmitted?, edgeCounts? }.
+ *
+ *  - When the details carry a `dependents` array (found by key at the top level, never by position) the
+ *    entries come from it, reduced to their small scalar keys, at most `max` of them.
+ *  - Otherwise the edges of this field are read in the shape recorded from a real refusal
+ *    ({ source: { modelId, modelClassName }, destination: { modelId, modelClassName }, edgeType }):
+ *    the column destinations become dependents ({ kind: 'field', id, edgeType }) and every edge is
+ *    counted per edgeType in `edgeCounts`. Edges to views (viewVisibleColumn and the like) exist for
+ *    nearly every field, so they are only counted, never listed.
+ */
+function summarizeFieldDependencies(details, fieldId, max = MAX_DEPENDENTS) {
+  const given = Array.isArray(details?.dependents) ? details.dependents : [];
+  if (given.length > 0) {
+    const slim = given.map(slimDependent).filter(Boolean);
+    const out = { dependents: slim.slice(0, max), dependentCount: slim.length };
+    if (slim.length > max) out.dependentsOmitted = slim.length - max;
+    return out;
+  }
+  const edges = details?.applicationDependencyGraphEdgesBySourceObjectId?.[fieldId];
+  if (!Array.isArray(edges) || edges.length === 0) return { dependents: [], dependentCount: 0 };
+  const edgeCounts = {};
+  const seen = new Map();
   for (const edge of edges) {
-    const kind = edge?.dependencyType || edge?.edgeType || edge?.type || 'unknown';
-    const target = edge?.targetObjectId || edge?.objectId || null;
-    const entry = { targetObjectId: target, dependencyType: kind };
-    if (target && target.startsWith('viw')) {
-      if (/group/i.test(kind)) viewGroupings.push(entry);
-      else if (/sort/i.test(kind)) viewSorts.push(entry);
-      else if (/filter/i.test(kind)) viewFilters.push(entry);
-      else other.push(entry);
-    } else if (target && target.startsWith('fld')) {
-      fields.push(entry);
-    } else {
-      other.push(entry);
+    const edgeType = typeof edge?.edgeType === 'string' ? edge.edgeType : 'unknown';
+    edgeCounts[edgeType] = (edgeCounts[edgeType] || 0) + 1;
+    const id = edge?.destination?.modelId;
+    const cls = String(edge?.destination?.modelClassName || '').toLowerCase();
+    if (typeof id === 'string' && id !== fieldId && !seen.has(id) && (cls === 'column' || id.startsWith('fld'))) {
+      seen.set(id, { kind: 'field', id, edgeType });
     }
   }
-  return {
-    edgeCount: edges.length,
-    viewGroupings,
-    viewSorts,
-    viewFilters,
-    fields,
-    other,
-  };
+  const all = [...seen.values()];
+  const out = { dependents: all.slice(0, max), dependentCount: all.length, edgeCounts };
+  if (all.length > max) out.dependentsOmitted = all.length - max;
+  return out;
 }
+
+/**
+ * The text of a delete_fields reply without `debug`: counts, the failed entries, the hint. One entry per
+ * refused field is still big when 100 fields are refused, so past MAX_REFUSED_WITH_LISTS failures the JSON is
+ * written without indentation (about a third smaller).
+ * @param {{succeeded: object[], failed: object[], hint?: string}} result  what `deleteFields` returned
+ * @param {number} total  how many fields the call named
+ * @returns {string}
+ */
+export function deleteFieldsReplyText(result, total) {
+  const summary = {
+    succeeded: result.succeeded.length,
+    failed: result.failed.length,
+    total,
+    ...(result.failed.length > 0 ? { failures: result.failed } : {}),
+    ...(result.hint ? { hint: result.hint } : {}),
+  };
+  return JSON.stringify(summary, null, result.failed.length > MAX_REFUSED_WITH_LISTS ? undefined : 2);
+}
+
+/** What force: true does, in one plain sentence (the same promise the tool descriptions make, no more). */
+/** Dependents listed per field when several fields are refused in one delete_fields call. */
+const MAX_ENTRY_DEPENDENTS = 5;
+/** Only this many refused fields of one delete_fields call carry a dependents list; the others carry dependentCount only. */
+const MAX_REFUSED_WITH_LISTS = 20;
+const SHORT_DEPENDENCY_ERROR = 'Field has schema dependencies; force=false';
+const FORCE_DELETE_HINT_MANY = 'Fields listed with dependents were refused because other objects depend on them; force: true deletes such fields anyway (the dependents are not deleted and may stop working or show errors).';
+const FORCE_DELETE_HINT = 'force: true deletes the field anyway; the dependents are not deleted and may stop working or show errors.';
+const DEPENDENCY_REFUSAL_REASON = 'Airtable refused to delete this field because other objects depend on it (SCHEMA_DEPENDENCIES_VALIDATION_FAILED).';
 
 /**
  * Airtable Internal API Client.
@@ -449,6 +518,9 @@ function assertAirtableId(id, label = 'id') {
     throw new Error(`Invalid ${label}: "${id}". Expected an Airtable-style ID (e.g., appXXX, tblXXX, fldXXX).`);
   }
 }
+
+/** queryRecords never reads more than this many rows of a view (its own clamp). */
+const DUPLICATE_READ_LIMIT = 1000;
 
 export class AirtableClient {
   constructor(auth) {
@@ -647,6 +719,10 @@ export class AirtableClient {
 
     const config = { type: normalized.type };
     if (normalized.default !== undefined) config.default = normalized.default;
+    // A rating with no options is rejected (422); the keys the caller gave win over the defaults.
+    if (normalized.type === 'rating') {
+      normalized.typeOptions = { ...RATING_DEFAULTS, ...normalized.typeOptions };
+    }
     if (normalized.typeOptions && Object.keys(normalized.typeOptions).length > 0) {
       config.typeOptions = normalized.typeOptions;
     }
@@ -673,7 +749,12 @@ export class AirtableClient {
 
     this.cache.invalidate(appId);
     const data = await res.json().catch(() => ({}));
-    return { columnId, ...data };
+    // storedType (only when it differs from the type the caller asked for) is Airtable's internal name.
+    return {
+      columnId,
+      ...data,
+      ...(normalized.type !== fieldConfig.type ? { storedType: normalized.type } : {}),
+    };
   }
 
   /**
@@ -744,7 +825,7 @@ export class AirtableClient {
    *
    * Requires expectedName as safety guard.
    */
-  async deleteField(appId, fieldId, expectedName, { force = false } = {}) {
+  async deleteField(appId, fieldId, expectedName, { force = false, debug = false } = {}) {
     const { field } = await this.resolveField(appId, fieldId);
 
     if (field.name !== expectedName) {
@@ -779,18 +860,17 @@ export class AirtableClient {
     }
 
     if (!force) {
-      // Return a summarized dep list so callers can read the response without
-      // wading through hundreds of KB of graph JSON. Full graph still available
-      // via the MCP tool's debug mode.
+      // A short refusal: the dependents, never the server's whole-base graph. The raw details
+      // are returned only when the caller asked for debug (the handler moves them out of the reply).
       const summary = summarizeFieldDependencies(checkBody.error.details, fieldId);
       return {
         deleted: false,
         fieldId,
         name: expectedName,
-        hasDependencies: true,
-        dependencies: summary,
-        rawDependencyGraph: checkBody.error.details,
-        message: 'Field has downstream dependencies. Set force=true to delete anyway.',
+        reason: DEPENDENCY_REFUSAL_REASON,
+        ...summary,
+        hint: FORCE_DELETE_HINT,
+        ...(debug ? { rawDependencyGraph: checkBody.error.details } : {}),
       };
     }
 
@@ -871,6 +951,17 @@ export class AirtableClient {
       }
     }
 
+    const total = fields.length;
+    // Progress after each field the fallback settles one by one, and once at the end. `settledFieldIds`
+    // lists the fields that are final (deleted, or failed for good), so a checkpoint can name what is left.
+    const settle = async () => {
+      if (!onProgress) return;
+      const settledFieldIds = [...succeeded.map((x) => x.fieldId), ...failed.map((x) => x.fieldId)];
+      try {
+        await onProgress({ index: settledFieldIds.length - 1, total, succeeded: succeeded.length, failed: failed.length, settledFieldIds });
+      } catch { /* a checkpoint that cannot be written must not undo a deletion */ }
+    };
+
     // Step 2: Batch-delete each table's fields via destroyMultipleColumns (1-2 calls per table).
     for (const [tableId, tableFields] of byTable) {
       const columnIds = tableFields.map(f => f.fieldId);
@@ -905,12 +996,22 @@ export class AirtableClient {
       const checkBody = await checkRes.json().catch(() => null);
       const isDependencyError = checkBody?.error?.type === 'SCHEMA_DEPENDENCIES_VALIDATION_FAILED';
 
-      if (!isDependencyError || !force) {
-        const errMsg = isDependencyError
-          ? 'Fields have schema dependencies and force=false'
-          : `destroyMultipleColumns failed (${checkRes.status})`;
+      if (!isDependencyError) {
         for (const f of tableFields) {
-          failed.push({ fieldId: f.fieldId, name: f.expectedName, error: errMsg });
+          failed.push({ fieldId: f.fieldId, name: f.expectedName, error: `destroyMultipleColumns failed (${checkRes.status})` });
+        }
+        continue;
+      }
+
+      if (!force) {
+        // The server refuses the batch as a whole, which says nothing about WHICH field has
+        // dependents. A group of one needs no further question; a larger group is asked field by
+        // field so only the fields that really have dependents are reported.
+        if (tableFields.length === 1) {
+          const [f] = tableFields;
+          failed.push(this._refusedFieldEntry(f, summarizeFieldDependencies(checkBody?.error?.details, f.fieldId, MAX_ENTRY_DEPENDENTS)));
+        } else {
+          await this._deleteFieldsOneByOne(appId, tableFields, { succeeded, failed, settle });
         }
         continue;
       }
@@ -946,10 +1047,99 @@ export class AirtableClient {
       }
     }
 
-    if (fields.length > 0) {
-      onProgress?.({ index: fields.length - 1, total: fields.length, succeeded: succeeded.length, failed: failed.length });
+    if (fields.length > 0) await settle();
+    // The reply to a model stays small: past the first MAX_REFUSED_WITH_LISTS refused fields only the count stays.
+    const refusedEntries = failed.filter((f) => f.dependentCount !== undefined);
+    let shortened = 0;
+    refusedEntries.forEach((f, i) => {
+      if (i >= MAX_REFUSED_WITH_LISTS) {
+        if (f.dependentCount > 0) shortened++;
+        delete f.dependents;
+        delete f.dependentsOmitted;
+        delete f.edgeCounts;
+        f.error = SHORT_DEPENDENCY_ERROR; // the one-line reason, without the details the entry left out
+      } else if (f.dependentsOmitted) {
+        shortened++;
+      }
+    });
+    const shortenedNote = shortened > 0
+      ? ` ${shortened} refused field${shortened === 1 ? ' is' : 's are'} listed shortened (at most ${MAX_ENTRY_DEPENDENTS} dependents each, and only the first ${MAX_REFUSED_WITH_LISTS} refused fields list any); dependentCount is always the full count.`
+      : '';
+    return { succeeded, failed, ...(refusedEntries.length > 0 ? { hint: FORCE_DELETE_HINT_MANY + shortenedNote } : {}) };
+  }
+
+  /** A failed entry for a field the server refused to delete because of its dependents. */
+  _refusedFieldEntry({ fieldId, expectedName }, summary) {
+    return {
+      fieldId,
+      name: expectedName,
+      error: 'Field has schema dependencies (dependents listed); force=false',
+      ...summary,
+    };
+  }
+
+  /**
+   * One checked delete (the request delete_field sends first). Returns
+   *   { kind: 'deleted' } | { kind: 'refused', details } | { kind: 'failed', error }.
+   * A request that throws is checked against a fresh schema: the field may be gone although the
+   * answer was lost, and it must not be reported as not deleted when it may have been.
+   */
+  async _destroyColumnChecked(appId, { fieldId, expectedName }) {
+    let res;
+    try {
+      res = await this.auth.postForm(
+        `https://airtable.com/v0.3/column/${fieldId}/destroy`,
+        this._mutationParams({ checkSchemaDependencies: true }, appId),
+        appId,
+      );
+    } catch (err) {
+      try {
+        const verified = await this._verifyFieldsDeletion(appId, [{ fieldId, expectedName }]);
+        if (verified.succeeded.length > 0) return { kind: 'deleted' };
+        return { kind: 'failed', error: `column destroy failed: ${err.message}; the field still exists` };
+      } catch (ve) {
+        return { kind: 'failed', error: `column destroy failed: ${err.message}; checking afterwards also failed (${ve.message}), so the field may or may not be deleted` };
+      }
     }
-    return { succeeded, failed };
+    if (res.ok) {
+      this.cache.invalidate(appId);
+      return { kind: 'deleted' };
+    }
+    const body = await res.json().catch(() => null);
+    if (body?.error?.type === 'SCHEMA_DEPENDENCIES_VALIDATION_FAILED') return { kind: 'refused', details: body.error.details };
+    return { kind: 'failed', error: `column destroy failed (${res.status}): ${JSON.stringify(body)?.slice(0, 300)}` };
+  }
+
+  /**
+   * delete_fields without force, after the server refused the batch of one table: ask for each field
+   * on its own. Refused fields are asked again in further passes for as long as a pass deletes at
+   * least one field (a field whose only dependent was another field of this batch can then go); what
+   * is still refused at the end is reported per field with its own dependents.
+   */
+  async _deleteFieldsOneByOne(appId, tableFields, { succeeded, failed, settle }) {
+    let pending = tableFields.map((f) => ({ ...f, details: undefined }));
+    while (pending.length > 0) {
+      const stillRefused = [];
+      let deletedInPass = 0;
+      for (const f of pending) {
+        const r = await this._destroyColumnChecked(appId, f);
+        if (r.kind === 'deleted') {
+          succeeded.push({ fieldId: f.fieldId, name: f.expectedName, deleted: true, forced: false });
+          deletedInPass++;
+          await settle();
+        } else if (r.kind === 'refused') {
+          stillRefused.push({ ...f, details: r.details });
+        } else {
+          failed.push({ fieldId: f.fieldId, name: f.expectedName, error: r.error });
+          await settle();
+        }
+      }
+      if (deletedInPass === 0) {
+        for (const f of stillRefused) failed.push(this._refusedFieldEntry(f, summarizeFieldDependencies(f.details, f.fieldId, MAX_ENTRY_DEPENDENTS)));
+        return;
+      }
+      pending = stillRefused;
+    }
   }
 
   // ─── Formula Validation ───────────────────────────────────────
@@ -976,11 +1166,15 @@ export class AirtableClient {
     const data = await res.json().catch(() => null);
 
     if (!res.ok) {
-      return {
+      const out = {
         valid: false,
         error: data?.error?.type || `HTTP ${res.status}`,
         message: data?.error?.message || 'Formula validation failed',
       };
+      // Whatever reason the server did give, when it is small enough to read.
+      const details = data?.error?.details;
+      if (details != null && JSON.stringify(details).length < 2048) out.details = details;
+      return out;
     }
 
     return {
@@ -1176,11 +1370,17 @@ export class AirtableClient {
   /**
    * Create a new view in a table.
    * Verified payload: { tableId, name, type, copyFromViewId?, copyMode?, personalForUserId?, lock? }
-   * View types: "grid", "form", "kanban", "calendar", "gallery", "gantt", "levels" (list)
+   * View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list).
+   * "gantt" is refused before any request: Airtable answers it with 422 "Invalid data", the request its
+   * web app sends for a Gantt view has not been recorded, and mapping it to "timeline" would silently
+   * create a different kind of view.
    */
   async createView(appId, tableId, viewConfig) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
+    if (typeof viewConfig?.type === 'string' && viewConfig.type.trim().toLowerCase() === 'gantt') {
+      throw new Error(GANTT_REFUSAL);
+    }
     // Airtable requires copyFromViewId — resolve first view if not provided
     let copyFromViewId = viewConfig.copyFromViewId || null;
     if (!copyFromViewId) {
@@ -1650,10 +1850,63 @@ export class AirtableClient {
     const res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`moveViewOrViewSection failed (${res.status}): ${errBody}`);
+      const failure = `moveViewOrViewSection failed (${res.status}): ${errBody}`;
+      // A VIEW moved to the top level (no target section) at an index below the number of sections:
+      // the recorded top-level order lists every section first and the ungrouped views after them, so
+      // that index would put the view in front of a section. This is an inference from recorded read
+      // responses, not a recorded failure, so what was asked is sent first and only a refusal with
+      // FAILED_STATE_CHECK is retried, ONCE, at the first slot after the sections.
+      if (!targetViewSectionId && String(viewIdOrViewSectionId).startsWith('viw') && /FAILED_STATE_CHECK/.test(errBody)) {
+        const sectionCount = payload.targetIndex >= 0 ? await this._countViewSections(appId, tableId) : 0;
+        if (sectionCount > payload.targetIndex && payload.targetIndex >= 0) {
+          const retry = { ...payload, targetIndex: sectionCount };
+          let res2;
+          try {
+            res2 = await this.auth.postForm(url, this._mutationParams(retry, appId), appId);
+          } catch (retryErr) {
+            const why = String(retryErr?.message || retryErr);
+            throw new Error(
+              isDefiniteRefusal(retryErr)
+                ? `${failure} (a second try at index ${sectionCount} failed too: ${why})`
+                : `${failure} (a second try at index ${sectionCount} got no answer: ${why}; the view may or may not have been moved to index ${sectionCount}.)`,
+            );
+          }
+          if (res2.ok) {
+            this.cache.invalidate(appId);
+            const data = await res2.json().catch(() => ({}));
+            return {
+              ...(data && typeof data === 'object' ? data : {}),
+              indexAdjusted: { requestedTargetIndex: payload.targetIndex, targetIndex: sectionCount, sectionCount },
+            };
+          }
+          if (isUncertainStatus(res2.status)) {
+            const body2 = await res2.text().catch(() => '');
+            throw new Error(`${failure} (a second try at index ${sectionCount} got an answer that does not say whether it was carried out (${res2.status}): ${body2}, so the view may or may not have been moved to index ${sectionCount}.)`);
+          }
+          throw new Error(
+            `${failure} (a second try at index ${sectionCount} failed too.) ` +
+            `At the top level of a table the sections are listed first and the ungrouped views after them, so the first position for an ungrouped view is the number of sections (${sectionCount}).`,
+          );
+        }
+      }
+      throw new Error(failure);
     }
     this.cache.invalidate(appId);
     return res.json();
+  }
+
+  /** How many sidebar sections a table has (read fresh; used only after a refused move). 0 when it cannot be read. */
+  async _countViewSections(appId, tableId) {
+    try {
+      this.cache.invalidate(appId);
+      const table = await this.resolveTable(appId, tableId);
+      const byId = table.viewSectionsById || table.viewSections || {};
+      const n = Object.keys(byId).length;
+      if (n > 0) return n;
+      return (Array.isArray(table.viewOrder) ? table.viewOrder : []).filter((id) => typeof id === 'string' && id.startsWith('vsc')).length;
+    } catch {
+      return 0;
+    }
   }
 
   // ─── View Columns (visibility, ordering, freezing) ────────────
@@ -1870,10 +2123,21 @@ export class AirtableClient {
     assertAirtableId(viewId, 'viewId');
     const url = `https://airtable.com/v0.3/view/${viewId}/updateShouldWrapCellValues`;
     const payload = { shouldWrapCellValues: !!shouldWrapCellValues };
-    const res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
+    let res;
+    try {
+      res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
+    } catch (err) {
+      // The transport throws a permanent 403 as FIELD_FORBIDDEN; the explanation belongs on it as well.
+      if (err?.code === 'FIELD_FORBIDDEN' || /\(403\)/.test(String(err?.message))) {
+        const wrapped = new Error(`${err.message} ${CELL_WRAP_403_NOTE}`, { cause: err });
+        if (err.code) wrapped.code = err.code;
+        throw wrapped;
+      }
+      throw err;
+    }
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`updateShouldWrapCellValues failed (${res.status}): ${errBody}`);
+      throw new Error(`updateShouldWrapCellValues failed (${res.status}): ${errBody}${res.status === 403 ? ` ${CELL_WRAP_403_NOTE}` : ''}`);
     }
     return res.json();
   }
@@ -2200,20 +2464,28 @@ export class AirtableClient {
   // Endpoints captured 2026-05-01. Template IDs are rtp-prefixed and generated
   // client-side (same pattern as view sections).
 
+  /**
+   * List a table's record templates. They are NOT in the scaffolding data (which only names the
+   * tables): each table of the application read (`application/{appId}/read`, the call behind
+   * resolveTable) carries them under `rowTemplatesById`, an object keyed by template id.
+   * The schema cache lives 15 s and the template mutations do not invalidate it, so this read is
+   * always fresh: a list right after a create, rename or delete must not be stale.
+   */
   async listRowTemplates(appId, tableId) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
-    const raw = await this.getScaffoldingData(appId);
-    // Scaffolding response is unwrapped (tableById at top level), but tolerate a
-    // `.data` wrapper too in case getApplicationData-shaped data is ever passed.
-    const d = raw?.data ?? raw;
-    const tableData = d?.tableById?.[tableId]
-      || d?.tableDatas?.[tableId]
-      || d?.tableSchemas?.find(t => t.id === tableId);
-    const templates = tableData?.rowTemplates
-      || d?.rowTemplatesByTableId?.[tableId]
-      || [];
-    return { tableId, templates, _raw: raw };
+    this.cache.invalidate(appId);
+    const table = await this.resolveTable(appId, tableId);
+    const byId = table?.rowTemplatesById && typeof table.rowTemplatesById === 'object' ? table.rowTemplatesById : {};
+    const templates = Object.values(byId).map((t) => ({
+      id: t.id,
+      name: t.name,
+      description: t.description ?? null,
+      createdTime: t.createdTime,
+      cellObjectsByColumnId: t.cellObjectsByColumnId ?? {},
+      visibleColumnIds: t.metadata?.visibleColumnIdsByTableId?.[tableId]?.orderedVisibleColumnIds ?? null,
+    }));
+    return { tableId, templates, _raw: byId };
   }
 
   async createRowTemplate(appId, tableId, name) {
@@ -2440,13 +2712,21 @@ export class AirtableClient {
   // ─── Record Write ─────────────────────────────────────────────
 
   /**
-   * Duplicate records via the pasteCells endpoint.
-   * Creates exact copies of the specified sourceRowIds within the same table.
+   * Duplicate records in the same table: read the source rows through `viewId`, create new rows
+   * with the same writable cells (createRecords), then add each row's linked-record cells
+   * (addLinkItems). The web app's own "Duplicate record" request was never recorded, so this only
+   * uses requests the client already sends (readQueries, row/create, updateArrayTypeCellByAddingItem).
+   *
+   * The per-type rules are the sync engine's (sync/cells.js `buildCreateCells`) with an identity
+   * map: same table, so every choice id maps to itself. Computed columns are left out (they
+   * recompute); attachment and collaborator columns are left out and returned in `skippedColumns`.
+   * A source row whose create fails is `failed`; a link failure never undoes the row (`linkWarnings`).
    *
    * @param {string} appId
    * @param {string} tableId
-   * @param {string} viewId
+   * @param {string} viewId  the view the source rows are read through (and the new rows placed in)
    * @param {string[]} sourceRowIds
+   * @returns {Promise<{duplicated: {sourceRowId:string, newRowId:string}[], failed: {sourceRowId:string, error:string, possiblyCreatedRowId?:string}[], skippedColumns: {id:string, name:string, reason:string}[], linkWarnings?: object[], cellWarnings?: object[]}>}
    */
   async duplicateRecords(appId, tableId, viewId, sourceRowIds) {
     assertAirtableId(appId, 'appId');
@@ -2458,37 +2738,90 @@ export class AirtableClient {
     }
 
     const table = await this.resolveTable(appId, tableId);
-    const sourceColumnConfigs = (table.columns || table.fields || []).map(f => ({
-      id: f.id,
-      name: f.name,
-      type: f.type,
-      typeOptions: f.typeOptions || null,
-    }));
+    const plan = planDuplicateColumns(table.columns || table.fields || []);
+    const readIds = [...plan.copy, ...plan.links].map((c) => c.id);
+    const { summary } = await this.queryRecords(appId, tableId, viewId, {
+      columnIds: readIds.length ? readIds : undefined,
+      limit: DUPLICATE_READ_LIMIT,
+    });
+    const sourceById = new Map(summary.rows.map((r) => [r.id, r]));
 
-    const payload = {
-      viewId,
-      sourceApplicationId: appId,
-      sourceTableId: tableId,
-      sourceColumnConfigs,
-      isCut: false,
-      sourceRowIds,
-    };
-
-    const url = `https://airtable.com/v0.3/table/${tableId}/pasteCells`;
-    const res = await this.auth.postForm(url, this._mutationParams(payload, appId), appId);
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`pasteCells failed (${res.status}): ${errText}`);
+    // Identity id map for the sync engine's cell rules: every choice id (and field id) maps to itself.
+    const idmap = { fields: {}, records: {} };
+    for (const c of plan.copy) {
+      const choices = {};
+      for (const [key, ch] of Object.entries(c.typeOptions?.choices || {})) { const id = ch?.id ?? key; choices[id] = id; }
+      idmap.fields[c.id] = { destFld: c.id, choices };
     }
 
-    const data = await res.json().catch(() => ({}));
-    const result = data?.data || {};
-    return {
-      duplicated: true,
-      count: result.pastedRowIds?.length ?? 0,
-      rowIds: result.pastedRowIds || [],
-    };
+    const failed = [];
+    const cellWarnings = [];
+    const toCreate = [];
+    sourceRowIds.forEach((sourceRowId, index) => {
+      const source = sourceById.get(sourceRowId);
+      if (!source) {
+        failed.push({
+          sourceRowId,
+          error: `Source row not found in view ${viewId}: reads see only the first ${DUPLICATE_READ_LIMIT} rows of a view, and only the rows its filters show. Pass a view that shows this row.`,
+        });
+        return;
+      }
+      const warnings = [];
+      const cells = buildCreateCells(plan.copy, source.fields, idmap, warnings, sourceRowId);
+      for (const w of warnings) cellWarnings.push({ sourceRowId, message: w.message });
+      toCreate.push({ cellValuesByColumnId: cells, sourceKey: index, source });
+    });
+
+    const duplicated = [];
+    const linkWarnings = [];
+    if (toCreate.length > 0) {
+      const res = await this.createRecords(
+        appId, tableId,
+        toCreate.map(({ cellValuesByColumnId, sourceKey }) => ({ cellValuesByColumnId, sourceKey })),
+        { viewId },
+      );
+      for (const f of res.failed) {
+        // A create that got no answer may have made the row: hand the caller its id (the error text says so).
+        failed.push({ sourceRowId: sourceRowIds[f.sourceKey], error: f.error, ...(f.mayExist ? { possiblyCreatedRowId: f.rowId } : {}) });
+      }
+      for (const c of res.created) {
+        const sourceRowId = sourceRowIds[c.sourceKey];
+        duplicated.push({ sourceRowId, newRowId: c.rowId });
+        const source = toCreate.find((t) => t.sourceKey === c.sourceKey).source;
+        for (const col of plan.links) {
+          const items = (Array.isArray(source.fields[col.id]) ? source.fields[col.id] : [])
+            .map((elem) => {
+              const foreignRowId = linkRecId(elem);
+              if (!foreignRowId) return null;
+              const name = elem && typeof elem === 'object' ? elem.foreignRowDisplayName : null;
+              return { foreignRowId, foreignRowDisplayName: typeof name === 'string' ? name : '' };
+            })
+            .filter(Boolean);
+          if (items.length === 0) continue;
+          let res2;
+          try {
+            res2 = await this.addLinkItems(appId, c.rowId, col.id, items);
+          } catch (err) {
+            res2 = { ok: false, error: String(err?.message || err) };
+          }
+          if (!res2.ok) {
+            const partial = Number.isInteger(res2.added)
+              ? { linksAdded: res2.added, linksWanted: items.length }
+              : {};
+            let error = partial.linksWanted !== undefined
+              ? `${res2.error} (${res2.added} of ${items.length} links were added before the failure.)`
+              : res2.error;
+            if (res2.uncertain) error += ' The last link request got no definite answer, so the next link may or may not have been added.';
+            linkWarnings.push({ sourceRowId, newRowId: c.rowId, fieldId: col.id, fieldName: col.name || col.id, error, ...partial, ...(res2.uncertain ? { lastLinkMayHaveBeenAdded: true } : {}) });
+          }
+        }
+      }
+    }
+
+    const result = { duplicated, failed, skippedColumns: plan.skipped };
+    if (linkWarnings.length > 0) result.linkWarnings = linkWarnings;
+    if (cellWarnings.length > 0) result.cellWarnings = cellWarnings;
+    return result;
   }
 
   /**
@@ -2574,6 +2907,29 @@ export class AirtableClient {
   }
 
   /**
+   * `prepareCells` for one row, with ONE fresh schema read per tool call. The schema comes from a cache
+   * of up to 15 s, so a field or a select choice added in Airtable's own UI a moment ago is refused as "no
+   * such field" / "is not a choice". Before such a refusal stands, the cache entry is dropped and the table
+   * is read again (once per call, whatever the number of rows); the row is then checked against the fresh
+   * schema, and every later row of the call too. `ctx = { table, refreshed }` is the call's state. Nothing
+   * is read when the row passes the first time, or fails for another reason. A failed fresh read leaves the
+   * cached answer standing.
+   */
+  async _prepareRow(entries, ctx, appId, tableId, mode) {
+    let checked = prepareCells(entries, ctx.table, { mode });
+    if (checked.error && checked.schemaMayBeStale && !ctx.refreshed) {
+      ctx.refreshed = true;
+      this.cache.invalidate(appId);
+      const fresh = await this.resolveTable(appId, tableId).catch(() => null);
+      if (fresh) {
+        ctx.table = fresh;
+        checked = prepareCells(entries, ctx.table, { mode });
+      }
+    }
+    return checked;
+  }
+
+  /**
    * Ids of the date columns of `table` (see record-cells.js), or null when the table is unknown.
    * @param {object|null} table
    * @returns {Set<string>|null}
@@ -2610,10 +2966,19 @@ export class AirtableClient {
    * @param {string} appId
    * @param {string} tableId
    * @param {{cellValuesByColumnId: object, sourceKey?: string}[]} rows
-   * @param {{viewId?: string}} [opts]
-   * @returns {Promise<{created: {rowId:string, sourceKey:any}[], failed: {sourceKey:any, error:string}[]}>}
+   * @param {{viewId?: string, gate?: Function, validate?: boolean}} [opts]
+   *   `validate` (the create_records tool sets it; the sync engine does not): read the table schema
+   *   and check every cell of a row with `prepareCells` before the row's request. A row that fails a
+   *   check is reported failed and nothing is sent for it. All cells of a row travel in ONE request,
+   *   so a failed row wrote nothing. A failed entry for a request with no definite answer (a timeout, a
+   *   network error, or a status of 500 or above) also carries `rowId` (the id this call sent) and
+   *   `mayExist: true`: Airtable may have created that row, and `error` says so. A refusal Airtable answered
+   *   (a status below 500) carries neither: nothing was created.
+   *   With `validate`, a row refused for an unknown column or a select value that is no choice is checked
+   *   once more against a fresh schema (one fresh read per call, none when every row passes).
+   * @returns {Promise<{created: {rowId:string, sourceKey:any}[], failed: {sourceKey:any, error:string, rowId?:string, mayExist?:true}[]}>}
    */
-  async createRecords(appId, tableId, rows, { viewId, gate } = {}) {
+  async createRecords(appId, tableId, rows, { viewId, gate, validate = false } = {}) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -2635,7 +3000,9 @@ export class AirtableClient {
     // caller that already sends canonical values (the sync engine) pays no extra request. The table
     // fetched for the view above is reused; if the lookup itself fails the values go out unchanged.
     let dateColumnIds = null;
-    if (rows.some((r) => Object.values(r?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
+    if (validate && !table) table = await this.resolveTable(appId, tableId).catch(() => null);
+    const checkCtx = validate && table ? { table, refreshed: false } : null; // a failed lookup sends the values unchanged
+    if (!checkCtx && rows.some((r) => Object.values(r?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
       if (!table) table = await this.resolveTable(appId, tableId).catch(() => null);
       dateColumnIds = this._dateColumnIds(table);
     }
@@ -2645,7 +3012,14 @@ export class AirtableClient {
     for (const row of rows) {
       const rowId = 'rec' + this._genRandomId();
       let cells = row.cellValuesByColumnId || {};
-      if (dateColumnIds) {
+      if (checkCtx) {
+        const checked = await this._prepareRow(Object.entries(cells), checkCtx, appId, tableId, 'create');
+        if (checked.error) {
+          failed.push({ sourceKey: row.sourceKey ?? null, error: checked.error });
+          continue;
+        }
+        cells = Object.fromEntries(checked.entries);
+      } else if (dateColumnIds) {
         try {
           cells = Object.fromEntries(this._normalizeDateEntries(Object.entries(cells), dateColumnIds));
         } catch (err) {
@@ -2660,37 +3034,75 @@ export class AirtableClient {
         const res = await g(() => this.auth.postForm(url, this._mutationParams(payload, appId), appId));
         if (!res.ok) {
           const body = await res.text().catch(() => '');
-          failed.push({ sourceKey: row.sourceKey ?? null, error: `createRecords row failed (${res.status}): ${body}` });
+          const error = `createRecords row failed (${res.status}): ${body}`;
+          if (isUncertainStatus(res.status)) {
+            // A 5xx answer does not say whether the row was created (a 502 or 504 can follow the write).
+            failed.push({
+              sourceKey: row.sourceKey ?? null,
+              error: `${error}. Airtable answered with an error status that does not say whether the request was carried out, so row ${rowId} may or may not have been created: look for it before creating this record again.`,
+              rowId,
+              mayExist: true,
+            });
+          } else {
+            failed.push({ sourceKey: row.sourceKey ?? null, error });
+          }
           continue;
         }
         created.push({ rowId, sourceKey: row.sourceKey ?? null });
       } catch (err) {
-        failed.push({ sourceKey: row.sourceKey ?? null, error: String(err?.message || err) });
+        const text = String(err?.message || err);
+        if (isDefiniteRefusal(err)) {
+          failed.push({ sourceKey: row.sourceKey ?? null, error: text });
+        } else {
+          // No answer came back (timeout, network error): Airtable may have created the row under the id this client chose.
+          failed.push({
+            sourceKey: row.sourceKey ?? null,
+            error: `${text}. The request got no answer, so row ${rowId} may or may not have been created: look for it before creating this record again.`,
+            rowId,
+            mayExist: true,
+          });
+        }
       }
     }
     return { created, failed };
   }
 
   /**
-   * Update records' PRIMITIVE / single-select cells via updatePrimitiveCell.
+   * Update records' PRIMITIVE / single-select cells via updatePrimitiveCell, one request per cell.
    * Array cells (multi-select / link / attachment) are NOT handled here — the
    * engine sets those via pasteCells (Milestone 3) where column configs exist.
+   *
+   * A request that fails mid-row leaves the cells before it written, so a failed entry says which:
+   * `{ rowId, error, failedColumnId, writtenColumnIds, notAttemptedColumnIds }`. A row that fails
+   * BEFORE its first request (empty, bad date, failed `validate` check) has only `{ rowId, error }`.
+   * When the failing request got no definite answer (a timeout, a network error, a status of 500 or
+   * above), the entry also has `failedCellMayHaveBeenWritten: true` and `error` says that cell may be written;
+   * a refusal Airtable answered (a status below 500, FIELD_FORBIDDEN) does not.
    *
    * @param {string} appId
    * @param {string} tableId   (kept for symmetry / future routing)
    * @param {{rowId:string, cellValuesByColumnId:object}[]} updates
-   * @returns {Promise<{updated:{rowId:string}[], failed:{rowId:string, error:string}[]}>}
+   * @param {{gate?: Function, validate?: boolean}} [opts]
+   *   `validate` (the update_records tool sets it; the sync engine does not): read the table schema
+   *   and check every cell of a row with `prepareCells` before the row's first request — unknown or
+   *   computed columns, select names (turned into ids), arrays (refused), dates.
+   * @returns {Promise<{updated:{rowId:string}[], failed:{rowId:string, error:string, failedColumnId?:string, writtenColumnIds?:string[], notAttemptedColumnIds?:string[], failedCellMayHaveBeenWritten?:true}[]}>}
    */
-  async updateRecords(appId, tableId, updates, { gate } = {}) {
+  async updateRecords(appId, tableId, updates, { gate, validate = false } = {}) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
     if (!Array.isArray(updates) || updates.length === 0) {
       throw new Error('updates must be a non-empty array');
     }
     const g = gate || ((fn) => fn()); // see createRecords: paces inner per-cell POSTs when supplied
-    // Date values: same rule as createRecords — one schema read, only when a value needs converting.
+    // Without `validate`, date values only: same rule as createRecords — one schema read, only when a value needs converting.
     let dateColumnIds = null;
-    if (updates.some((u) => Object.values(u?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
+    let checkCtx = null;
+    if (validate) {
+      const checkTable = await this.resolveTable(appId, tableId).catch(() => null); // a failed lookup sends the values unchanged
+      if (checkTable) checkCtx = { table: checkTable, refreshed: false };
+    }
+    if (!checkCtx && updates.some((u) => Object.values(u?.cellValuesByColumnId || {}).some(needsDateNormalization))) {
       dateColumnIds = this._dateColumnIds(await this.resolveTable(appId, tableId).catch(() => null));
     }
     const updated = [];
@@ -2703,7 +3115,15 @@ export class AirtableClient {
           failed.push({ rowId: u.rowId, error: 'cellValuesByColumnId is empty — nothing to update' });
           continue;
         }
-        if (dateColumnIds) {
+        if (checkCtx) {
+          // every cell is checked before the first is posted: a row with one bad cell writes nothing
+          const checked = await this._prepareRow(entries, checkCtx, appId, tableId, 'update');
+          if (checked.error) {
+            failed.push({ rowId: u.rowId, error: checked.error });
+            continue;
+          }
+          entries = checked.entries;
+        } else if (dateColumnIds) {
           // every cell is converted before the first is posted: a row with one impossible date writes nothing
           try {
             entries = this._normalizeDateEntries(entries, dateColumnIds);
@@ -2713,17 +3133,45 @@ export class AirtableClient {
           }
         }
         const url = `https://airtable.com/v0.3/row/${u.rowId}/updatePrimitiveCell`;
+        const writtenColumnIds = [];
         let rowFailed = null;
+        let failedColumnId = null;
+        let cellMayHaveBeenWritten = false;
         for (const [columnId, cellValue] of entries) {
-          const res = await g(() => this.auth.postForm(url, this._mutationParams({ columnId, cellValue }, appId), appId));
-          if (!res.ok) {
-            const body = await res.text().catch(() => '');
-            rowFailed = `updatePrimitiveCell ${columnId} failed (${res.status}): ${body}`;
+          try {
+            const res = await g(() => this.auth.postForm(url, this._mutationParams({ columnId, cellValue }, appId), appId));
+            if (!res.ok) {
+              const body = await res.text().catch(() => '');
+              rowFailed = `updatePrimitiveCell ${columnId} failed (${res.status}): ${body}`;
+              failedColumnId = columnId;
+              if (isUncertainStatus(res.status)) {
+                // A 5xx answer does not say whether the cell was written.
+                cellMayHaveBeenWritten = true;
+                rowFailed = `${rowFailed}. Airtable answered with an error status that does not say whether the request was carried out, so ${columnId} may or may not have been written.`;
+              }
+              break;
+            }
+            writtenColumnIds.push(columnId);
+          } catch (err) {
+            rowFailed = String(err?.message || err); // e.g. FIELD_FORBIDDEN thrown by the transport
+            failedColumnId = columnId;
+            if (!isDefiniteRefusal(err)) {
+              // No answer came back (timeout, network error): this cell may be written although the request failed.
+              cellMayHaveBeenWritten = true;
+              rowFailed = `${rowFailed}. The request got no answer, so ${columnId} may or may not have been written.`;
+            }
             break;
           }
         }
-        if (rowFailed) failed.push({ rowId: u.rowId, error: rowFailed });
-        else updated.push({ rowId: u.rowId });
+        if (rowFailed) {
+          const notAttemptedColumnIds = entries.map(([id]) => id).slice(writtenColumnIds.length + 1);
+          failed.push({
+            rowId: u.rowId, error: rowFailed, failedColumnId, writtenColumnIds, notAttemptedColumnIds,
+            ...(cellMayHaveBeenWritten ? { failedCellMayHaveBeenWritten: true } : {}),
+          });
+        } else {
+          updated.push({ rowId: u.rowId });
+        }
       } catch (err) {
         failed.push({ rowId: u.rowId ?? '(unknown)', error: String(err?.message || err) });
       }
@@ -2925,13 +3373,14 @@ export class AirtableClient {
         const res = await g(() => this.auth.postForm(url, this._mutationParams({ columnId, item }, appId), appId));
         if (!res.ok) {
           const body = await res.text().catch(() => '');
-          return { ok: false, added, error: `addLinkItem failed (${res.status}): ${body}` };
+          return { ok: false, added, error: `addLinkItem failed (${res.status}): ${body}`, ...(isUncertainStatus(res.status) ? { uncertain: true } : {}) };
         }
         added++;
       }
       return { ok: true, added };
     } catch (err) {
-      return { ok: false, added, error: String(err?.message || err) };
+      // `uncertain`: the request that threw got no definite answer, so the link in flight may have been added.
+      return { ok: false, added, error: String(err?.message || err), ...(isDefiniteRefusal(err) ? {} : { uncertain: true }) };
     }
   }
 

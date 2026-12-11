@@ -1,5 +1,6 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { AirtableClient } from '../src/client.js';
 
 // Minimal mock auth that records calls and returns configurable responses
@@ -175,7 +176,7 @@ describe('AirtableClient', () => {
 
       const result = await client.deleteField('appXXX', 'fld222', 'Status');
       assert.equal(result.deleted, false);
-      assert.equal(result.hasDependencies, true);
+      assert.equal(result.dependentCount, 0);
       assert.equal(callCount, 1); // Only the check call, no force
     });
 
@@ -554,7 +555,8 @@ describe('AirtableClient', () => {
       const decoded = JSON.parse(postCall.params.stringifiedObjectParams);
       assert.equal(decoded.config.type, 'date');
       assert.equal(decoded.config.typeOptions.isDateTime, true);
-      assert.equal(decoded.config.typeOptions.dateFormat, 'iso');
+      // Airtable accepts only its own spellings: "iso" is a 422, "ISO" works
+      assert.equal(decoded.config.typeOptions.dateFormat, 'ISO');
       assert.equal(decoded.config.typeOptions.timeFormat, '24hour');
       assert.equal(decoded.config.typeOptions.timeZone, 'UTC');
     });
@@ -569,8 +571,100 @@ describe('AirtableClient', () => {
 
       const postCall = mockAuth.calls.find(c => c.url.includes('/create'));
       const decoded = JSON.parse(postCall.params.stringifiedObjectParams);
-      assert.equal(decoded.config.typeOptions.dateFormat, 'iso');
+      assert.equal(decoded.config.typeOptions.dateFormat, 'ISO');
       assert.equal(decoded.config.typeOptions.timeFormat, '24hour');
+    });
+
+    // BUG 7a: dateFormat is matched case-insensitively and sent in Airtable's spelling, by both tools.
+    const DATE_SPELLINGS = [['local', 'Local'], ['FRIENDLY', 'Friendly'], ['iso', 'ISO'], ['Us', 'US'], ['european', 'European']];
+    const createdOptions = () => JSON.parse(mockAuth.calls.find(c => c.url.includes('/create')).params.stringifiedObjectParams).config.typeOptions;
+    const updatedOptions = () => JSON.parse(mockAuth.calls.find(c => c.url.includes('/updateConfig')).params.stringifiedObjectParams).typeOptions;
+
+    for (const [typed, stored] of DATE_SPELLINGS) {
+      it(`dateFormat "${typed}" is sent as "${stored}" by create_field (date and dateTime) and update_field_config`, async () => {
+        trackingPostForm(successRes);
+        await client.createField('appXXX', 'tblAAA', { name: 'D', type: 'date', typeOptions: { dateFormat: typed } });
+        assert.equal(createdOptions().dateFormat, stored);
+        assert.equal(createdOptions().timeFormat, undefined, 'a plain date gets no time options it was not given');
+
+        mockAuth.calls.length = 0;
+        await client.createField('appXXX', 'tblAAA', { name: 'DT', type: 'dateTime', typeOptions: { dateFormat: typed } });
+        assert.equal(createdOptions().dateFormat, stored);
+
+        mockAuth.calls.length = 0;
+        await client.createField('appXXX', 'tblAAA', { name: 'D2', type: 'date', typeOptions: { isDateTime: true, dateFormat: typed } });
+        assert.equal(createdOptions().dateFormat, stored);
+
+        mockAuth.calls.length = 0;
+        await client.updateFieldConfig('appXXX', 'fld333', { type: 'date', typeOptions: { dateFormat: typed } });
+        assert.equal(updatedOptions().dateFormat, stored);
+
+        mockAuth.calls.length = 0;
+        await client.updateFieldConfig('appXXX', 'fld333', { type: 'dateTime', typeOptions: { dateFormat: { name: typed } } });
+        assert.equal(updatedOptions().dateFormat, stored);
+      });
+    }
+
+    it('a dateFormat that is none of the five is sent as typed; timeFormat and timeZone are untouched', async () => {
+      trackingPostForm(successRes);
+      await client.createField('appXXX', 'tblAAA', {
+        name: 'D', type: 'dateTime', typeOptions: { dateFormat: 'Weird', timeFormat: '12hour', timeZone: 'client' },
+      });
+      const o = createdOptions();
+      assert.equal(o.dateFormat, 'Weird');
+      assert.equal(o.timeFormat, '12hour');
+      assert.equal(o.timeZone, 'client');
+    });
+
+    // BUG 7b: rating with no options was a 422; the working call is { max: 5, icon: 'star', color: 'yellow' }.
+    it('createField rating with no typeOptions sends the working defaults', async () => {
+      trackingPostForm(successRes);
+      await client.createField('appXXX', 'tblAAA', { name: 'R', type: 'rating' });
+      assert.deepEqual(createdOptions(), { max: 5, icon: 'star', color: 'yellow' });
+      mockAuth.calls.length = 0;
+      await client.createField('appXXX', 'tblAAA', { name: 'R', type: 'rating', typeOptions: {} });
+      assert.deepEqual(createdOptions(), { max: 5, icon: 'star', color: 'yellow' });
+    });
+
+    it('createField rating: the keys the caller gave win over the defaults', async () => {
+      trackingPostForm(successRes);
+      await client.createField('appXXX', 'tblAAA', { name: 'R', type: 'rating', typeOptions: { max: 10, color: 'red' } });
+      assert.deepEqual(createdOptions(), { max: 10, icon: 'star', color: 'red' });
+    });
+
+    it('updateFieldConfig does not invent rating options the caller did not send', async () => {
+      trackingPostForm(successRes);
+      await client.updateFieldConfig('appXXX', 'fld333', { type: 'rating', typeOptions: { max: 7 } });
+      assert.deepEqual(updatedOptions(), { max: 7 });
+    });
+
+    // Cosmetic: the reply echoed the alias the caller passed.
+    it('createField returns the internal stored type as storedType, only when it differs from the requested type', async () => {
+      trackingPostForm(successRes);
+      const dt = await client.createField('appXXX', 'tblAAA', { name: 'T', type: 'dateTime' });
+      assert.equal(dt.storedType, 'date');
+      const url = await client.createField('appXXX', 'tblAAA', { name: 'U', type: 'url' });
+      assert.equal(url.storedType, 'text');
+      const email = await client.createField('appXXX', 'tblAAA', { name: 'E', type: 'email' });
+      assert.equal(email.storedType, 'text');
+      const single = await client.createField('appXXX', 'tblAAA', { name: 'S', type: 'singleSelect', typeOptions: { choices: [{ name: 'a' }] } });
+      assert.equal(single.storedType, 'select');
+      const plain = await client.createField('appXXX', 'tblAAA', { name: 'N', type: 'number', typeOptions: { format: 'integer' } });
+      assert.equal('storedType' in plain, false);
+      for (const r of [dt, url, email, single, plain]) {
+        assert.equal('fieldType' in r, false);
+        assert.equal('requestedFieldType' in r, false);
+      }
+      assert.match(plain.columnId, /^fld/);
+    });
+
+    it('the create_field reply keeps `type` (what the caller asked for) and adds storedType, never fieldType', () => {
+      const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+      const start = src.indexOf('  async create_field(');
+      const handler = src.slice(start, src.indexOf('  async create_formula_field(', start));
+      assert.match(handler, /created: true,\n\s+fieldId: result\.columnId,\n\s+name,\n\s+type: fieldType,/);
+      assert.match(handler, /result\.storedType \? \{ storedType: result\.storedType \}/);
+      assert.doesNotMatch(handler, /fieldType: result|requestedFieldType/);
     });
 
     it('updateFieldConfig also normalizes dateTime', async () => {
@@ -846,7 +940,12 @@ describe('AirtableClient', () => {
   });
 
   describe('deleteField dependency summarization', () => {
-    it('summarizes the dependency graph into compact categorized lists', async () => {
+    it('summarizes the dependency graph from the recorded edge shape (source/destination/edgeType)', async () => {
+      const edge = (id, cls, edgeType) => ({
+        source: { modelId: 'fld222', modelClassName: 'column' },
+        destination: { modelId: id, modelClassName: cls },
+        edgeType,
+      });
       mockAuth.postForm = () => ({
         ok: false,
         status: 422,
@@ -856,10 +955,10 @@ describe('AirtableClient', () => {
             details: {
               applicationDependencyGraphEdgesBySourceObjectId: {
                 fld222: [
-                  { targetObjectId: 'viw001', dependencyType: 'viewGroup' },
-                  { targetObjectId: 'viw002', dependencyType: 'viewSort' },
-                  { targetObjectId: 'viw003', dependencyType: 'viewFilter' },
-                  { targetObjectId: 'fld444', dependencyType: 'fieldReference' },
+                  edge('viw001', 'view', 'viewVisibleColumn'),
+                  edge('viw002', 'view', 'viewSort'),
+                  edge('viw003', 'view', 'viewFilters'),
+                  edge('fld444', 'column', 'referencedColumnIdForValue'),
                 ],
               },
             },
@@ -869,14 +968,13 @@ describe('AirtableClient', () => {
       });
 
       const result = await client.deleteField('appXXX', 'fld222', 'Status');
-      assert.equal(result.hasDependencies, true);
-      assert.equal(result.dependencies.edgeCount, 4);
-      assert.equal(result.dependencies.viewGroupings.length, 1);
-      assert.equal(result.dependencies.viewSorts.length, 1);
-      assert.equal(result.dependencies.viewFilters.length, 1);
-      assert.equal(result.dependencies.fields.length, 1);
-      // Raw graph remains available for debug mode consumers
-      assert.ok(result.rawDependencyGraph);
+      assert.equal(result.deleted, false);
+      assert.deepEqual(result.dependents, [{ kind: 'field', id: 'fld444', edgeType: 'referencedColumnIdForValue' }]);
+      assert.deepEqual(result.edgeCounts, { viewVisibleColumn: 1, viewSort: 1, viewFilters: 1, referencedColumnIdForValue: 1 });
+      // The raw graph is only returned with debug
+      assert.equal(result.rawDependencyGraph, undefined);
+      const debugResult = await client.deleteField('appXXX', 'fld222', 'Status', { debug: true });
+      assert.ok(debugResult.rawDependencyGraph);
     });
   });
 

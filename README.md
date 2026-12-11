@@ -112,7 +112,7 @@ This is a coverage map, not a "pick one" decision — the two servers are comple
 | **Update formula text of an existing field** | ❌ | ✅ |
 | **Validate a formula before applying** | ❌ | ✅ |
 | **Rename / duplicate / safely delete fields** | Partial (no duplicate, no dependency summary) | ✅ with `expectedName` guard + dependency preview |
-| **Create views (grid/form/kanban/calendar/gallery/gantt/list)** | ❌ (API has no create-view endpoint) | ✅ |
+| **Create views (grid/form/kanban/calendar/gallery/timeline/list)** | ❌ (API has no create-view endpoint) | ✅ (Gantt views cannot be created yet) |
 | **Set/append view filters (nested AND/OR)** | ❌ | ✅ |
 | **Set view sorts** | ❌ | ✅ |
 | **Set view grouping** | ❌ | ✅ |

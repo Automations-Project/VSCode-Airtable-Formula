@@ -155,7 +155,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { AirtableAuth } from './auth.js';
 import { ToolConfigManager, TOOL_CATEGORIES, CATEGORY_LABELS, BUILTIN_PROFILES, ALWAYS_ON_ACTIONS, joinWithAnd } from './tool-config.js';
-import { AirtableClient } from './client.js';
+import { AirtableClient, deleteFieldsReplyText } from './client.js';
 import { ICON_DATA_URI } from './icon.js';
 import { trace, traceToolHandler } from './debug-tracer.js';
 import { getPrompts, renderPrompt } from './prompts.js';
@@ -202,8 +202,9 @@ const headerSafe = (s) => String(s).replace(/[\r\n]+/g, ' ').replace(/"/g, "'");
 import { stripHeader } from './formula-header.js';
 import { formulaRefsToNames, buildFieldNameMap } from './formula-refs.js';
 import { uploadAttachmentsByUrl } from './attachments.js';
-import { forbiddenHint } from './record-cells.js';
+import { recordWriteHint } from './record-cells.js';
 import { lintAirtableCode, MAX_TEXT_LENGTH as LINT_MAX_TEXT_LENGTH } from './lint.js';
+import { validateFormulaWithReasons } from './formula-validate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -264,7 +265,12 @@ toolConfig.bindServer(server);
 // ─── Output Helpers ───────────────────────────────────────────
 
 function ok(summary, debugData = null, debug = false) {
-  const parts = [{ type: 'text', text: JSON.stringify(summary, null, 2) }];
+  return okText(JSON.stringify(summary, null, 2), debugData, debug);
+}
+
+// Same as ok(), for a reply whose text was already built (delete_fields writes a large one compactly).
+function okText(text, debugData = null, debug = false) {
+  const parts = [{ type: 'text', text }];
   if (debug && debugData) {
     parts.push({ type: 'text', text: `\n--- DEBUG ---\n${JSON.stringify(debugData, null, 2)}` });
   }
@@ -449,7 +455,7 @@ Fields:
 
   {
     name: 'list_record_templates',
-    description: 'List all record templates for a table. Templates are embedded in the base scaffolding data. If the templates array is empty, pass debug:true and inspect the raw response to locate the templates key — the API path may vary by base.',
+    description: 'List all record templates of a table, read fresh (a template just created, renamed or deleted shows at once). Returns one entry per template: { id (rtp…), name, description, createdTime, cellObjectsByColumnId, visibleColumnIds } — visibleColumnIds is the template\'s ordered visible fields, or null when Airtable sends none. The id of the user who created the template is not returned; cell contents are returned as stored (a collaborator cell holds its user ids). An empty array means the table has no templates. debug adds the raw template map of the table.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -577,7 +583,7 @@ To clear a field, omit the cellObject or pass null value.`,
   },
   {
     name: 'apply_record_template',
-    description: 'Apply (instantiate) a record template to create a new record pre-filled with the template\'s field values. Returns the new record data.',
+    description: 'Apply (instantiate) a record template to create a new record pre-filled with the template\'s field values. Airtable does not return the id of the new record, so the reply is only { applied, templateId, note }; find the new record afterwards with query_records.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -628,10 +634,14 @@ TYPE OPTIONS by fieldType:
   number (integer):       { format: "integer", negative: false }
   number (currency):      { format: "currency", symbol: "$", precision: 2, negative: false }
   number (percent):       { format: "percentV2", precision: 2, negative: false }
-  date / dateTime:        { dateFormat: "Local"|"us"|"european"|"iso"|"friendly", timeFormat: "12hour"|"24hour", timeZone: "UTC"|"client"|<IANA-tz>, shouldDisplayTimeZone: true|false, isDateTime: true (auto for dateTime) }
+  date / dateTime:        { dateFormat: "Local"|"Friendly"|"ISO"|"US"|"European" (case is not significant: "iso" is sent as "ISO"), timeFormat: "12hour"|"24hour", timeZone: "UTC"|"client"|<IANA-tz>, shouldDisplayTimeZone: true|false, isDateTime: true (auto for dateTime) }
+                          (Local, Friendly and ISO are seen in recorded data; US and European are unverified.)
+  rating:                 { max: 5, icon: "star", color: "yellow" } — needs no options: when you pass none (or only some keys) these defaults fill the missing ones, your keys win.
   singleSelect:           { choices: [{ name: "Option A", color: "blue" }], default: "selXXX" }
   multipleSelects:        { choices: [{ name: "PC", color: "blue" }, { name: "Xbox", color: "cyan" }], default: ["selXXX"] }
-  text / multilineText / checkbox / rating: omit typeOptions entirely — passing {} causes a 422
+  text / multilineText / checkbox: omit typeOptions entirely — passing {} causes a 422
+
+The reply is { created, fieldId, name, type, storedType? }: type is the type you asked for; storedType is Airtable's internal name for it and appears only when it differs (for example "date" for "dateTime", "text" for "url" / "email", "select" for "singleSelect"). Keep using the names above in later calls, never storedType.
 
 SELECT CHOICES:
   - Pass choices as an array [{ name, color? }] or as an object { selXXX: { name, color? } }.
@@ -686,7 +696,7 @@ SELECT CHOICES:
   },
   {
     name: 'validate_formula',
-    description: 'Validate a formula expression before creating or updating a formula field. Returns whether the formula is valid and what result type it produces (text, number, etc). Use this before create/update to catch errors early.',
+    description: 'Validate a formula expression before creating or updating a formula field. Returns whether the formula is valid and what result type it produces (text, number, etc). Use this before create/update to catch errors early. When Airtable says a formula is invalid it gives no reason (error FAILED_STATE_CHECK, message "Formula validation failed"), so the reply adds what can be found locally: `diagnostics` (findings of the offline formula linter, the same as lint_airtable_code; at most 10) and `unknownFields` (the {Field} references that match no field of the table; at most 20), each only when there is something to report, and `details` when Airtable sent a small one. A formula can be invalid for a reason none of these shows.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -765,6 +775,7 @@ COMMON typeOptions by fieldType:
   singleSelect:    { choices: [{ name: "Option A", color: "blue" }], default: "selXXX" }
   multipleSelects: { choices: [{ name: "PC", color: "blue" }, { name: "Xbox", color: "cyan" }], default: ["selXXX"] }
   number:          { format: "integer"|"decimal"|"currency"|"percentV2", precision: 2, symbol: "$", negative: false }
+  date / dateTime: { dateFormat: "Local"|"Friendly"|"ISO"|"US"|"European" (case is not significant: "iso" is sent as "ISO"; US and European are unverified), timeFormat: "12hour"|"24hour", timeZone: "UTC"|"client"|<IANA-tz> }
   text / multilineText / checkbox: omit typeOptions entirely — passing {} causes a 422
 
 SELECT CHOICES:
@@ -831,7 +842,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   },
   {
     name: 'delete_field',
-    description: 'Delete a field from an Airtable table. Requires fieldId AND expectedName as a safety guard — deletion is refused if the name does not match. ⚠️ Irreversible: deleted field data is permanently lost and cannot be recovered. Always checks downstream dependencies first (formula fields, lookups, rollups referencing this field); returns dependency info without deleting unless force=true.',
+    description: 'Delete a field from an Airtable table. Requires fieldId AND expectedName as a safety guard — deletion is refused if the name does not match. ⚠️ Irreversible: deleted field data is permanently lost and cannot be recovered. Always checks downstream dependencies first (formula fields, lookups, rollups referencing this field). When there are dependents nothing is deleted and the reply is a short refusal { deleted: false, fieldId, name, reason, dependents, dependentCount, hint } (dependents: at most 50 entries, dependentsOmitted says how many were left out; when Airtable sends no list of dependents, dependents are the fields that the dependency edges of this field point to (an unverified reading of the graph) and edgeCounts counts all its edges per type). The raw dependency graph of the whole base is returned only with debug. force=true deletes the field anyway; the dependents are not deleted and may stop working or show errors.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -853,7 +864,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   },
   {
     name: 'delete_fields',
-    description: 'Delete multiple fields from an Airtable table in a single call. Each entry requires fieldId and expectedName as a safety guard (deletion is refused if names do not match). Fields are processed sequentially and all are attempted even if some fail — partial results are always returned. Optionally writes a JSON checkpoint file after each deletion so the batch can be resumed if interrupted.',
+    description: 'Delete multiple fields from an Airtable table in a single call. Each entry requires fieldId and expectedName as a safety guard (deletion is refused if names do not match). Fields are processed per table and all are attempted even if some fail — partial results are always returned. Without force, Airtable refuses a whole table batch when any field in it has dependents; the server then asks about each field of that batch on its own (repeating for the refused ones for as long as a pass deletes something, because a field whose only dependent was another field of this call can then go), so only the fields that really have dependents are refused. Each refused entry in failures carries dependentCount and its own dependents (at most 5 per field, dependentsOmitted says how many more there were; only the first 20 refused fields list dependents at all, the others carry dependentCount and a one-line error) and, when Airtable sends no list of dependents, edgeCounts; the reply carries one hint about force and says how many entries were shortened. With force=true every field is deleted even with dependents. Optionally writes a JSON checkpoint file (checkpointFile): it is rewritten after each field that is deleted (or fails for another reason) one by one, and once when the call ends; fields refused for their dependents, and a table batch deleted in one request, are recorded when the call ends, so a refused field stays in remaining until then. The file lists the fields not yet settled in remaining.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -877,7 +888,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
         },
         checkpointFile: {
           type: 'string',
-          description: 'Absolute path to a JSON file updated after each deletion. Stores remaining fields so the batch can be resumed after a crash.',
+          description: 'Absolute path to a JSON file updated after each field that is deleted (or fails for another reason) one by one, and once at the end of the call; fields refused for their dependents, and a table batch deleted in one request, are recorded at the end. Stores the fields not yet settled in remaining so the batch can be resumed after a crash.',
         },
         debug: debugProp,
       },
@@ -888,7 +899,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   // ── View Tools ──
   {
     name: 'create_view',
-    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "gantt", "levels" (list view).',
+    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list view). "timeline" worked in one call of a benchmark but was never recorded, and "levels" was never recorded.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -898,7 +909,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
         name: { type: 'string', description: 'Name for the new view' },
         type: {
           type: 'string',
-          description: 'View type: "grid", "form", "kanban", "calendar", "gallery", "gantt", "levels" (list). Default: "grid".',
+          description: 'View type: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list). Default: "grid".',
         },
         copyFromViewId: {
           type: 'string',
@@ -1075,7 +1086,7 @@ EXAMPLES:
   },
   {
     name: 'reorder_view_fields',
-    description: 'Reorder the fields (columns) displayed in a view. Accepts a partial map: pass only the field IDs you want to move, e.g. `{ "fldX": 1 }` to move fldX to position 1. Other fields keep their relative order. Index 0 is the leftmost position after the primary field. Internally the tool reads the view\'s current columnOrder, applies the moves, and sends the complete map (the underlying internal API rejects single-key inputs with FAILED_STATE_CHECK — user report 2026-04-30 §2.6).',
+    description: 'Reorder the fields (columns) displayed in a view. Accepts a partial map: pass only the field IDs you want to move, e.g. `{ "fldX": 1 }` to move fldX to position 1. Other fields keep their relative order. The number is the field\'s position in the view\'s overall column order (visible and hidden fields together), where the primary field is position 0 and cannot be moved: 1 is the first position after the primary, and 0 is treated as 1. Internally the tool reads the view\'s current columnOrder, applies the moves, and sends the complete map (the underlying internal API rejects single-key inputs with FAILED_STATE_CHECK — user report 2026-04-30 §2.6).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1084,7 +1095,7 @@ EXAMPLES:
         viewId: { type: 'string', description: 'The view ID (e.g. "viwXXX")' },
         fieldOrder: {
           type: 'object',
-          description: 'Map of field IDs to target column indices: { "fldXXX": 0, "fldYYY": 1, "fldZZZ": 2 }. Index 0 is the leftmost position after the primary field.',
+          description: 'Map of field IDs to target positions in the view\'s overall column order: { "fldXXX": 1, "fldYYY": 2, "fldZZZ": 3 }. The primary field is position 0 and cannot be moved; 1 is the first position after the primary; 0 is treated as 1.',
         },
         debug: debugProp,
       },
@@ -1256,7 +1267,8 @@ EXAMPLES:
   - viewId + sectionId: null   → move the view OUT to ungrouped at table-level targetIndex
   - sectionId-as-viewIdOrSectionId + targetIndex → reorder the section among other sections
   - viewId + same section      → reorder the view within its current section
-For section reorders, targetIndex is into the table's top-level mixed viewOrder; for in-section moves, it's into that section's viewOrder.`,
+For section reorders, targetIndex is into the table's top-level mixed viewOrder; for in-section moves, it's into that section's viewOrder.
+At the top level the server assumes the sections come first and the ungrouped views after them, so the first position for an ungrouped view is the number of sections of the table. This is an inference: Airtable refused a move out of a section to index 0 (FAILED_STATE_CHECK) and accepted index 2; the rule itself was never recorded. When a view is moved to the top level (no section) at an index below the number of sections and Airtable refuses it with FAILED_STATE_CHECK, the move is retried once at the number of sections, and the reply { moved: true, targetIndex, requestedTargetIndex, note } says so; if the retry gets no definite answer, the error keeps the first refusal and says the view may or may not have been moved.`,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1265,7 +1277,7 @@ For section reorders, targetIndex is into the table's top-level mixed viewOrder;
         tableId: { type: 'string', description: 'The table ID (tbl-prefixed)' },
         viewIdOrSectionId: { type: 'string', description: 'A view ID (viw...) or section ID (vsc...) to move' },
         targetIndex: { type: 'number', description: 'Destination index (0 = top). Per-section for in-section moves; per-table for section reorders.' },
-        targetSectionId: { type: 'string', description: 'Optional vsc-prefixed section ID to move INTO. Omit (or pass null) to move the view to ungrouped.' },
+        targetSectionId: { type: ['string', 'null'], description: 'Optional vsc-prefixed section ID to move INTO. Omit (or pass null) to move the view to ungrouped.' },
         debug: debugProp,
       },
       required: ['appId', 'tableId', 'viewIdOrSectionId', 'targetIndex'],
@@ -1389,7 +1401,7 @@ For section reorders, targetIndex is into the table's top-level mixed viewOrder;
   },
   {
     name: 'set_view_cell_wrap',
-    description: 'Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis).',
+    description: 'Known issue (2026-12): Airtable currently refuses this request (HTTP 403) on at least grid and gallery views. Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1653,14 +1665,14 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   // ── Record Write Tools ──
   {
     name: 'duplicate_records',
-    description: 'Duplicate one or more existing records within a table. Creates exact copies of the specified source records in the same table and view. Returns the new record IDs.',
+    description: 'Duplicate one or more existing records within a table. Reads each source record through the given view (only the first 1000 rows of that view are visible, and only rows its filters show) and creates a new record with the same cells: every writable cell except attachments and collaborators, linked-record cells included; computed fields recompute. Returns { duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns } (duplicated was true in server 2.7.3 and earlier; skippedColumns names the columns that were not copied; linkWarnings lists link cells that could not be added to a duplicated record, with linksAdded of linksWanted links added before the failure; a failed entry with possiblyCreatedRowId is a create that got no definite answer, so that record may exist: check before duplicating it again; a link warning with lastLinkMayHaveBeenAdded: true means the link request got no definite answer, so that link may or may not have been added).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         appId: { type: 'string', description: 'The Airtable base/application ID' },
         tableId: { type: 'string', description: 'The table ID containing the records to duplicate' },
-        viewId: { type: 'string', description: 'The view ID to paste the duplicated records into' },
+        viewId: { type: 'string', description: 'The view ID the source records are read through. Only the first 1000 rows of this view, and only rows its filters show, can be duplicated.' },
         sourceRowIds: {
           type: 'array',
           description: 'Array of record IDs to duplicate (e.g. ["recXXX", "recYYY"])',
@@ -1673,7 +1685,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'create_records',
-    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
+    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal. A row Airtable refused wrote nothing; a failed entry with mayExist: true (its request got no answer, or Airtable answered with a status of 500 or above) carries the rowId that was sent, and that record may exist: look for it before creating it again. Every row is checked against the table schema before it is sent, when the schema can be read (it is read fresh once before a row is refused for an unknown field or choice). Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC. Select cells take a choice id (sel…) or an exact choice name; multiple-select cells take an array of either.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1693,7 +1705,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'update_records',
-    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. (Array cells — multi-select, links, attachments — are not set here.) Per-row isolation. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
+    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. Array cells (multi-select, links, attachments, multiple-collaborators) cannot be written here: a row that contains one is refused before anything is sent (create_records sets multi-select on a new record; upload_attachment adds files); a single collaborator cell (one user id) is written. Select cells take a choice id (sel…) or an exact choice name. Per-row isolation. Cells are written one request at a time: if a request fails, the cells before it stay written, and the failed entry lists writtenColumnIds, failedColumnId and notAttemptedColumnIds; when the failing request got no answer or a status of 500 or above, the entry also has failedCellMayHaveBeenWritten: true (that one cell may be written). Cells are checked against the table schema first when it can be read. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1762,7 +1774,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
       type: 'object',
       properties: {
         mode: { type: 'string', enum: ['plan', 'apply', 'reconcile', 'status', 'diff'], description: '"plan" (BACKGROUND job: computes a plan and returns a jobId immediately — poll mode="status" for the digest), "apply" (BACKGROUND job: runs the schema phase then the record sync, returns a jobId immediately — poll mode="status"), "status" (poll a plan OR apply job by planId for its phase + result), "reconcile" (SYNCHRONOUS: rebuild/repair the record map — existence-prune dead entries, optional natural-key re-match), or "diff" (SYNCHRONOUS: schema digest comparing source and destination without saving a plan; optionally drill into a section with detail=<section>).' },
-        sourceAppId: { type: 'string', description: 'Source base/application ID to copy schema FROM' },
+        sourceAppId: { type: 'string', description: 'Source base/application ID to copy schema FROM. mode="apply" and mode="reconcile" are refused (SAME_BASE) when it equals destAppId; plan and diff accept it.' },
         destAppId: { type: 'string', description: 'Destination base/application ID to copy schema TO' },
         planId: { type: 'string', description: 'Required for mode="apply" (the planId from a prior mode="plan" run) and mode="status" (the jobId returned by mode="plan" OR mode="apply" — jobId === planId).' },
         naturalKeys: { type: 'object', description: 'Map of tableName → fieldName to use as a natural key for record identity matching (e.g. { "Projects": "Name" }). Applies to mode="reconcile" (repairs the record map via natural-key re-match after manual edits) AND mode="apply" (auto pre-pass before Pass 1: matches existing dest records by key so they are updated rather than duplicated; also protects real-but-unmapped dest records from mirror-policy deletion). Omit for existence-prune only (reconcile) or pure ID-based sync (apply). The key field MUST be stable across bases: autoNumber renumbers on creation (bad key); name/email/injected InjectID are good keys.', additionalProperties: { type: 'string' } },
@@ -1905,6 +1917,12 @@ function buildManageToolsDef(tc) {
       : `${MANAGE_TOOLS_DEF.description}\n\nActive profile: "${tc.activeProfile}" — all tools enabled.`,
   };
 }
+
+// The totals manage_tools reports are the tools a profile can switch (TOOL_CATEGORIES). The server
+// lists one more, manage_tools itself, which is always available and in no category. Counts are
+// pinned elsewhere (check-tool-sync, the extension mirror), so this note is what explains the gap.
+const MANAGE_TOOLS_COUNT_NOTE =
+  `The counts cover the ${Object.keys(TOOL_CATEGORIES).length} tools that profiles can turn on and off; manage_tools itself is always available and is not counted.`;
 
 // ─── Tool Router ──────────────────────────────────────────────
 
@@ -2059,7 +2077,7 @@ const handlers = {
 
   async apply_record_template({ appId, templateId, debug }) {
     const result = await client.applyRowTemplate(appId, templateId);
-    return ok({ applied: true, templateId }, result, debug);
+    return ok({ applied: true, templateId, note: 'Airtable does not return the new record\'s id; find the record with query_records.' }, result, debug);
   },
 
   async delete_record_template({ appId, templateId, debug }) {
@@ -2078,7 +2096,13 @@ const handlers = {
       insertAfterFieldId,
     });
     return ok(
-      { created: true, fieldId: result.columnId, name, type: fieldType },
+      {
+        created: true,
+        fieldId: result.columnId,
+        name,
+        type: fieldType,
+        ...(result.storedType ? { storedType: result.storedType } : {}),
+      },
       result,
       debug,
     );
@@ -2113,7 +2137,7 @@ const handlers = {
 
   async validate_formula({ appId, tableId, formulaText, debug }) {
     const clean = stripHeader(formulaText, 'formula').text;
-    const result = await client.validateFormula(appId, tableId, clean);
+    const result = await validateFormulaWithReasons(client, appId, tableId, clean);
     return ok(result, result, debug);
   },
 
@@ -2293,7 +2317,7 @@ const handlers = {
   },
 
   async delete_field({ appId, fieldId, expectedName, force, debug }) {
-    const result = await client.deleteField(appId, fieldId, expectedName, { force: !!force });
+    const result = await client.deleteField(appId, fieldId, expectedName, { force: !!force, debug: !!debug });
     if (result.deleted) {
       return ok(
         { deleted: true, fieldId, name: expectedName, forced: result.forced || false },
@@ -2301,8 +2325,9 @@ const handlers = {
         debug,
       );
     }
-    // Has dependencies — return info for caller to decide
-    return ok(result, result, debug);
+    // Has dependents — a short refusal; the server's raw dependency graph (hundreds of KB) only with debug.
+    const { rawDependencyGraph, ...refusal } = result;
+    return ok(refusal, rawDependencyGraph ? { rawDependencyGraph } : null, debug);
   },
 
   async delete_fields({ appId, fields, force, checkpointFile, debug }) {
@@ -2315,12 +2340,14 @@ const handlers = {
     const result = await client.deleteFields(appId, fields, {
       force: !!force,
       onProgress: checkpointPath
-        ? async ({ index, total, succeeded, failed }) => {
+        ? async ({ index, total, succeeded, failed, settledFieldIds }) => {
+            // remaining = the fields not settled yet (deleted, or failed for good), whatever order they were processed in
+            const settled = new Set(settledFieldIds || []);
             const checkpoint = {
               appId,
               processedUpTo: index,
               total,
-              remaining: fields.slice(index + 1),
+              remaining: settledFieldIds ? fields.filter((f) => !settled.has(f.fieldId)) : fields.slice(index + 1),
               succeededCount: succeeded,
               failedCount: failed,
               savedAt: new Date().toISOString(),
@@ -2330,16 +2357,7 @@ const handlers = {
         : undefined,
     });
 
-    return ok(
-      {
-        succeeded: result.succeeded.length,
-        failed:    result.failed.length,
-        total:     fields.length,
-        ...(result.failed.length > 0 ? { failures: result.failed } : {}),
-      },
-      result,
-      debug,
-    );
+    return okText(deleteFieldsReplyText(result, fields.length), result, debug);
   },
 
   // ── View Mutations ──
@@ -2497,6 +2515,15 @@ const handlers = {
       appId, tableId, viewIdOrSectionId, targetIndex,
       targetSectionId === null || targetSectionId === undefined ? undefined : targetSectionId,
     );
+    if (result?.indexAdjusted) {
+      const { requestedTargetIndex, targetIndex: usedIndex, sectionCount } = result.indexAdjusted;
+      return ok({
+        moved: true,
+        targetIndex: usedIndex,
+        requestedTargetIndex,
+        note: `At the top level the ${sectionCount} section(s) are listed first and the ungrouped views after them, so index ${requestedTargetIndex} was refused and the view was placed at index ${usedIndex}, the first position after the sections.`,
+      }, result, debug);
+    }
     return ok({ updated: true, viewIdOrSectionId, targetIndex, targetSectionId: targetSectionId ?? null }, result, debug);
   },
 
@@ -2665,14 +2692,14 @@ const handlers = {
   },
 
   async create_records({ appId, tableId, viewId, records, debug }) {
-    const result = await client.createRecords(appId, tableId, records, { viewId });
-    const hint = forbiddenHint(result.failed);
+    const result = await client.createRecords(appId, tableId, records, { viewId, validate: true });
+    const hint = recordWriteHint(result.failed);
     return ok(hint ? { ...result, hint } : result, result, debug);
   },
 
   async update_records({ appId, tableId, updates, debug }) {
-    const result = await client.updateRecords(appId, tableId, updates);
-    const hint = forbiddenHint(result.failed);
+    const result = await client.updateRecords(appId, tableId, updates, { validate: true });
+    const hint = recordWriteHint(result.failed);
     return ok(hint ? { ...result, hint } : result, result, debug);
   },
 
@@ -2701,6 +2728,9 @@ const handlers = {
       if (value != null && !/^[A-Za-z0-9_-]+$/.test(String(value))) {
         return err(`${label} must contain only letters, digits, "-" and "_" (got ${JSON.stringify(String(value))})`);
       }
+    }
+    if ((mode === 'apply' || mode === 'reconcile') && sourceAppId && sourceAppId === destAppId) {
+      return err('SAME_BASE: ' + sync.SAME_BASE_MESSAGE); // diff and plan only read: they stay allowed
     }
     if (mode === 'plan') {
       // Plan snapshots BOTH bases (a getView/readData per view — minutes on a view-heavy base),
@@ -2844,13 +2874,14 @@ const handlers = {
           activeProfile: toolConfig.activeProfile,
           profiles: toolConfig.listProfiles(),
           categories: CATEGORY_LABELS,
+          countNote: MANAGE_TOOLS_COUNT_NOTE,
         });
 
       case 'switch_profile': {
         if (!profile) return err('Missing "profile" parameter');
         const result = await toolConfig.switchProfile(profile);
         const enabledCount = toolConfig.enabledToolNames().size;
-        return ok({ ...result, enabledTools: enabledCount, totalTools: Object.keys(TOOL_CATEGORIES).length });
+        return ok({ ...result, enabledTools: enabledCount, totalTools: Object.keys(TOOL_CATEGORIES).length, countNote: MANAGE_TOOLS_COUNT_NOTE });
       }
 
       case 'get_tool_status': {
@@ -2866,6 +2897,7 @@ const handlers = {
             total: Object.keys(TOOL_CATEGORIES).length,
             enabled: toolConfig.enabledToolNames().size,
             disabledByCategory,
+            countNote: MANAGE_TOOLS_COUNT_NOTE,
           },
           // A tool with always-on actions (manage_daemon: status, doctor) is listed, so it
           // is not "hidden": say what is missing from it instead.

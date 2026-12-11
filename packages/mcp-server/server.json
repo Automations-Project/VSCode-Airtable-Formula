@@ -165,7 +165,7 @@
     },
     {
       "name": "create_view",
-      "description": "Create a new view (grid, form, kanban, calendar, gallery, gantt, list)"
+      "description": "Create a new view (grid, form, kanban, calendar, gallery, timeline, list). Gantt views cannot be created yet."
     },
     {
       "name": "duplicate_view",
@@ -257,7 +257,7 @@
     },
     {
       "name": "set_view_cell_wrap",
-      "description": "Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis)."
+      "description": "Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis). Known issue: Airtable currently refuses this request (HTTP 403)."
     },
     {
       "name": "set_calendar_date_columns",
@@ -321,7 +321,7 @@
     },
     {
       "name": "update_records",
-      "description": "Update primitive / single-select cells of existing records via cellValuesByColumnId."
+      "description": "Update primitive / single-select cells of existing records via cellValuesByColumnId. Multiple-select, attachment, linked-record and multiple-collaborator cells cannot be changed here."
     },
     {
       "name": "upload_attachment",
