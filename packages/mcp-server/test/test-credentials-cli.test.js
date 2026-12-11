@@ -282,6 +282,11 @@ describe('credentials set: where it is stored', () => {
     assert.equal(r.exitCode, 1);
     assert.match(r.err, /SECURE_STORE_FAILED: disk full/);
     assert.equal(r.store.calls.write.length, 0);
+    // What is true now: the daemon holds them in memory only, a restart through manage_daemon
+    // carries them over, a stop, a crash or a reboot loses them. No promise about the login limit.
+    assert.match(r.err, /The running daemon holds them in memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them\.\n$/);
+    assert.doesNotMatch(r.err, /until it restarts/);
+    assert.doesNotMatch(r.err, /limit/i);
   });
 
   it('a daemon error text that contains a credential is scrubbed', async () => {

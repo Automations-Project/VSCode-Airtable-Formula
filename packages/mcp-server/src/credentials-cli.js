@@ -463,7 +463,7 @@ async function runSet(args, d) {
       }
       if (reply.persisted === false) {
         writeErr(d, `The credentials were not saved: ${scrub(firstLine(reply.persistError) || 'the secret store refused them')}\n` +
-          'The running daemon uses them until it restarts.\n');
+          'The running daemon holds them in memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them.\n');
         return { exitCode: 1 };
       }
       // No `persisted` field: a daemon that predates the feature. It took the credentials into

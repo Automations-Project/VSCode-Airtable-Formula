@@ -402,10 +402,11 @@ describe('manage_daemon doctor: credentials (direct-login and byo)', () => {
     assert.match(check('credentials').detail, /dpapi/);
   });
 
-  it('the editor delivered them in memory: pass, names the editor', async () => {
+  it('they were delivered to this daemon in memory: pass, names the daemon\'s memory (the editor or "credentials set" delivers it)', async () => {
     const { check } = await doctor({ getInjectedCredentials: () => full });
     assert.equal(check('credentials').status, 'pass');
-    assert.match(check('credentials').detail, /will (come|be used) from the editor|editor \(in memory\)/i);
+    assert.ok(check('credentials').detail.includes('will come from this daemon\'s memory (delivered by the editor or by "credentials set")'), check('credentials').detail);
+    assert.ok(!check('credentials').detail.includes('the editor (in memory)'), 'the old label is gone');
   });
 
   it('the environment has them: pass, names the variables (never the values)', async () => {

@@ -18,6 +18,7 @@ import { getLockfilePath, replace as replaceLock } from '../src/daemon/lockfile.
 import { ensureToken, getTokenPath } from '../src/daemon/token.js';
 import { adminRequest } from '../src/daemon/launcher.js';
 import { impossiblePid } from './own-pid.js';
+import { setInjectedCredentials, clearInjectedCredentials } from '../src/daemon/cred-store.js';
 import {
   requestDaemonExit, takeDaemonExit, peekDaemonExit, clearDaemonExit,
   discardDaemonExit, withDaemonExitOwner,
@@ -989,6 +990,101 @@ describe('post-response exit hook', () => {
     } finally {
       await server.stop().catch(() => {});
     }
+  });
+
+  // ─── the restart hands the in-memory credentials to the replacement ───
+
+  describe('restart hands credentials held in memory to the replacement', () => {
+    const FAKE = { authMode: 'direct-login', email: 'user@example.invalid', password: 'fake-pw-handoff-wiring', totpSecret: 'FAKETOTP' };
+
+    async function runIntent(action, { slot, handOver, onShutdown, spawned } = {}) {
+      if (slot) setInjectedCredentials(slot); else clearInjectedCredentials();
+      const server = await startDaemonServer({
+        port: 0,
+        configDir: dir,
+        uuid: 'handoff-uuid',
+        getTools: async () => [],
+        spawnDaemon: async (opts) => { spawned?.push(opts); },
+        handOverCredentials: handOver,
+        onShutdown,
+        callTool: async () => {
+          requestDaemonExit({ action, by: 'manage_daemon' });
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+      });
+      try {
+        await callTool(server.port, server.bearerToken, 'manage_daemon', { action });
+        await waitFor(() => (action === 'restart' ? spawned.length === 1 : existsSync(getStopSentinelPath(dir))));
+        await new Promise((r) => setTimeout(r, 100)); // let a (wrongly) scheduled hand-over show itself
+      } finally {
+        await server.stop().catch(() => {});
+        clearInjectedCredentials();
+      }
+    }
+
+    it('a restart with usable credentials in the slot calls the hand-over with them, after the spawn', async () => {
+      const calls = [];
+      const spawned = [];
+      await runIntent('restart', {
+        slot: FAKE,
+        spawned,
+        handOver: async (args) => { calls.push({ ...args, spawnedAtCall: spawned.length }); return { outcome: 'handed-over' }; },
+      });
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0].snapshot.body, FAKE);
+      assert.equal(calls[0].configDir, dir);
+      assert.equal(calls[0].ownUuid, 'handoff-uuid');
+      assert.equal(calls[0].ownPid, process.pid);
+      assert.equal(calls[0].spawnedAtCall, 1, 'the replacement must be spawned before the hand-over starts');
+    });
+
+    it('the snapshot is taken BEFORE stop() tears things down (a shutdown that forgets the slot cannot lose it)', async () => {
+      const calls = [];
+      const spawned = [];
+      await runIntent('restart', {
+        slot: FAKE,
+        spawned,
+        onShutdown: async () => { clearInjectedCredentials(); },
+        handOver: async (args) => { calls.push(args); return { outcome: 'handed-over' }; },
+      });
+      assert.equal(calls.length, 1, 'the hand-over must still happen');
+      assert.equal(calls[0].snapshot.body.password, FAKE.password);
+    });
+
+    it('a restart with an empty slot never calls the hand-over', async () => {
+      const calls = [];
+      const spawned = [];
+      await runIntent('restart', { slot: null, spawned, handOver: async (a) => { calls.push(a); } });
+      assert.equal(calls.length, 0);
+      assert.equal(spawned.length, 1, 'the restart itself still happens');
+    });
+
+    it('a restart with an incomplete slot never calls the hand-over', async () => {
+      const calls = [];
+      const spawned = [];
+      await runIntent('restart', { slot: { authMode: 'direct-login', email: 'user@example.invalid' }, spawned, handOver: async (a) => { calls.push(a); } });
+      assert.equal(calls.length, 0);
+    });
+
+    it('a stop never calls the hand-over, whatever the slot holds', async () => {
+      const calls = [];
+      await runIntent('stop', { slot: FAKE, handOver: async (a) => { calls.push(a); } });
+      assert.equal(calls.length, 0);
+    });
+
+    it('a hand-over that throws does not fail the restart or leave an unhandled rejection', async () => {
+      const spawned = [];
+      const errors = [];
+      const original = console.error;
+      console.error = (...a) => { errors.push(a.join(' ')); };
+      try {
+        await runIntent('restart', { slot: FAKE, spawned, handOver: async () => { throw new Error(`boom ${FAKE.password}`); } });
+      } finally {
+        console.error = original;
+      }
+      assert.equal(spawned.length, 1);
+      assert.ok(!errors.some((l) => l.includes(FAKE.password)), 'a credential must not reach the log through an error message');
+    });
   });
 
   it('an ordinary tool call with no intent staged has no side effect', async () => {

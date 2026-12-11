@@ -15,6 +15,7 @@ import {
   markStoredCredentialsStale,
   isStoredCredentialsStale,
   refreshStaleStoredCredentials,
+  isUsableCredentialSet,
 } from '../src/daemon/cred-store.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
@@ -500,5 +501,30 @@ describe('cred-store: re-reading the secure store', () => {
     setStoredCredentials(null);
     await primeStoredCredentials();
     assert.equal(reads, 0);
+  });
+});
+
+describe('isUsableCredentialSet', () => {
+  const direct = { email: 'user@example.invalid', password: 'fake-password' };
+  const byo = { cookie: 'brw=fake' };
+
+  it('direct-login needs a non-blank email AND password; byo needs a non-blank cookie', () => {
+    assert.equal(isUsableCredentialSet(direct, 'direct-login'), true);
+    assert.equal(isUsableCredentialSet(byo, 'byo'), true);
+    assert.equal(isUsableCredentialSet(byo, 'direct-login'), false);
+    assert.equal(isUsableCredentialSet(direct, 'byo'), false);
+    assert.equal(isUsableCredentialSet({ ...direct, password: '  ' }, 'direct-login'), false);
+    assert.equal(isUsableCredentialSet({ email: direct.email }, 'direct-login'), false);
+    assert.equal(isUsableCredentialSet({ cookie: '' }, 'byo'), false);
+  });
+
+  it('without a mode either shape counts (what the health endpoint reports as credentialsInjected)', () => {
+    assert.equal(isUsableCredentialSet(direct), true);
+    assert.equal(isUsableCredentialSet(byo), true);
+    assert.equal(isUsableCredentialSet({ csrf: 'only-a-csrf' }), false);
+  });
+
+  it('is false for anything that is not an object', () => {
+    for (const v of [null, undefined, '', 'cookie', 5, []]) assert.equal(isUsableCredentialSet(v), false);
   });
 });

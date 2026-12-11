@@ -21,7 +21,9 @@ import { withToolDispatchContext } from '../page-scheduler.js';
 import { ensureToken, rotateToken, getTokenPath, onTokenRotate } from './token.js';
 import { discardDaemonExit, takeDaemonExit, withDaemonExitOwner } from './exit-intent.js';
 import { clearStopSentinel, writeStopSentinel } from './stop-sentinel.js';
+import { handOverCredentials, takeHandOverSnapshot } from './credential-handoff.js';
 import {
+  isUsableCredentialSet,
   setInjectedCredentials,
   clearInjectedCredentials,
   getInjectedCredentials,
@@ -426,12 +428,7 @@ export async function startDaemonServer(options = {}) {
   };
 
   // true only when the injected slot could actually log in: email + password, or a cookie.
-  const hasUsableInjectedCredentials = () => {
-    const slot = getInjectedCredentials();
-    if (!slot) return false;
-    const filled = (v) => typeof v === 'string' && v.trim() !== '';
-    return (filled(slot.email) && filled(slot.password)) || filled(slot.cookie);
-  };
+  const hasUsableInjectedCredentials = () => isUsableCredentialSet(getInjectedCredentials());
 
   const getHealth = () => ({
     ok: true,
@@ -876,6 +873,7 @@ export async function startDaemonServer(options = {}) {
   // Called only from the response's 'finish' event — see the /mcp route below and
   // exit-intent.js for the SDK deadlock that makes anything earlier unsafe.
   const runExitIntent = async (intent) => {
+    let snapshot = null;
     try {
       if (intent.action === 'stop') {
         // Written HERE, not in the handler: only a stop that actually reached
@@ -893,6 +891,13 @@ export async function startDaemonServer(options = {}) {
       } else {
         clearStopSentinel({ configDir: options.configDir });
       }
+      // A restart carries the credentials held in memory over to the replacement (the only
+      // copy a daemon without a secret store has). The snapshot is taken HERE, before
+      // stop() tears anything down, lives in this local only, and is dropped in `finally`.
+      // Absent or incomplete: null, and nothing is handed over.
+      if (intent.action === 'restart') {
+        snapshot = takeHandOverSnapshot(getInjectedCredentials(), process.env);
+      }
       await stop();
       if (intent.action === 'restart') {
         // After stop(): onShutdown → finalize() has released the lockfile and
@@ -902,12 +907,28 @@ export async function startDaemonServer(options = {}) {
         // outlive the test run).
         const spawnDaemon = options.spawnDaemon ?? (await import('./launcher.js')).spawnDetachedDaemon;
         await spawnDaemon({ configDir: options.configDir, host, port: requestedPort });
+        if (snapshot) {
+          // credential-handoff.js never throws and logs exactly one line; this catch is a
+          // backstop whose text names no value. options.handOverCredentials is the test seam.
+          try {
+            await (options.handOverCredentials ?? handOverCredentials)({
+              snapshot,
+              configDir: options.configDir,
+              ownPid: process.pid,
+              ownUuid: options.uuid ?? null,
+            });
+          } catch {
+            console.error('[airtable-mcp] credential hand-over: not handed over: unexpected error.');
+          }
+        }
       }
     } catch (error) {
       console.error(`[airtable-mcp] daemon ${intent.action} failed: ${error instanceof Error ? error.message : String(error)}`);
       // The exit was abandoned part-way: do not leave a "stay stopped" marker
       // for a daemon that did not stop.
       if (intent.action === 'stop') clearStopSentinel({ configDir: options.configDir });
+    } finally {
+      snapshot = null;
     }
   };
 

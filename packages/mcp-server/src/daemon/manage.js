@@ -26,7 +26,9 @@ import { getLockfilePath } from './lockfile.js';
 import { getDaemonStatus, adminRequest, ensureDaemon, restartDaemon, spawnDetachedDaemon, resolveCliEntry } from './launcher.js';
 import {
   getInjectedCredentials, getStoredCredentials, getStoredCredentialsStatus, primeStoredCredentials,
+  isUsableCredentialSet,
 } from './cred-store.js';
+import { takeHandOverSnapshot } from './credential-handoff.js';
 import { describeStopper } from './attach-proxy.js';
 import { readTunnelSettings } from './tunnel-providers/index.js';
 import { requestDaemonExit } from './exit-intent.js';
@@ -183,6 +185,7 @@ function uptimeMsFrom(startedAt) {
 
 function buildStatus(state, origin, deps) {
   const { record, isHolder, configDir } = state;
+  const env = deps.env ?? process.env;
   const auth = deps.auth ?? null;
   const tunnelSettings = safe(() => readTunnelSettings(configDir), {});
 
@@ -226,8 +229,8 @@ function buildStatus(state, origin, deps) {
     // the extension over HTTP, so a model watching a sync job die could not tell
     // "daemon gone" from "session dead" from "browser busy".
     session: {
-      authMode: (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
-      httpClient: process.env.AIRTABLE_HTTP_CLIENT || 'fetch',
+      authMode: (env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
+      httpClient: env.AIRTABLE_HTTP_CLIENT || 'fetch',
       sessionDead: safe(() => auth?.isSessionDead?.() ?? null, null),
       // getLastTrip().body carries Airtable's actual 4xx response text — the real
       // reason a bare 403 hides (permission vs CSRF vs rate vs forbidden action).
@@ -238,6 +241,9 @@ function buildStatus(state, origin, deps) {
       login: safe(() => auth?.getLoginGuardState?.() ?? null, null),
       // When a latched breaker will let one probe call through (ISO), else null.
       breakerRetryAt: safe(() => auth?.getBreakerRetryAt?.() ?? null, null),
+      // Where this process's credentials come from, from facts that cost no OS tool (see
+      // credentialsOverview). null in browser mode. Never a value, a path or an account id.
+      credentials: safe(() => credentialsOverview(state, deps), null),
     },
     configDir,
   };
@@ -342,11 +348,16 @@ async function doStop(state, params, deps) {
     // avoids.
     const staged = stageExit({ action: 'stop', by: 'manage_daemon', reason: params.reason ?? null });
     if (staged?.staged === false) return exitAlreadyStaged('stop', staged.pending);
+    // Only when this daemon holds the only copy: a stop, unlike a restart, hands nothing over.
+    const creds = safe(() => credentialsOverview(state, deps), null);
     return {
       action: 'stop', ok: true, stopping: true,
       pid: process.pid,
       sentinel: 'daemon.stopped will be written as this process exits, so the extension will not silently respawn it.',
       note: 'The daemon exits immediately after this response is flushed. Any next tool call re-enters through whatever transport your client has configured.',
+      ...(creds?.memoryOnly
+        ? { warning: 'This daemon holds the only copy of the credentials, in memory, and no other source is known to hold them. After this stop the next daemon has none until they are delivered again (the editor, or `npx airtable-user-mcp credentials set`).' }
+        : {}),
     };
   }
 
@@ -388,10 +399,14 @@ async function doRestart(state, deps) {
     // No sentinel: a restart is not a stop. server.js clears any stale one.
     const staged = stageExit({ action: 'restart', by: 'manage_daemon' });
     if (staged?.staged === false) return exitAlreadyStaged('restart', staged.pending);
+    // The same test server.js applies when it takes the snapshot, so this sentence is only
+    // said when the hand-over will be attempted.
+    const hands = safe(() => takeHandOverSnapshot((deps.getInjectedCredentials ?? getInjectedCredentials)(), deps.env ?? process.env), null);
     return {
       action: 'restart', ok: true, restarting: true,
       pid: process.pid,
-      note: 'This process exits after the response is flushed and a detached replacement is spawned. Poll manage_daemon status (or ~/.airtable-user-mcp/daemon.lock) for the new pid — expect a couple of seconds.',
+      note: 'This process exits after the response is flushed and a detached replacement is spawned. Poll manage_daemon status (or ~/.airtable-user-mcp/daemon.lock) for the new pid — expect a couple of seconds.' +
+        (hands ? " Credentials held in this daemon's memory are handed to the replacement." : ''),
     };
   }
 
@@ -414,13 +429,23 @@ async function doRestart(state, deps) {
     };
   }
 
-  const result = await restartDaemon({ configDir, spawnDaemon });
+  const result = await (deps.restartDaemon ?? restartDaemon)({ configDir, spawnDaemon });
+  // This process cannot hand anything over (no route returns credentials, and none may), so
+  // say it when the restart cost the daemon credentials it held only in memory. Both health
+  // reads were made by the launcher: the old one before the stop, the new one when it came up.
+  const before = state.health;
+  const after = result.connection?.health;
+  const lost = before?.credentialsInjected === true && before?.credentialStore?.state !== 'loaded'
+    && after && after.credentialsInjected !== true;
   return {
     action: 'restart', ok: true, restarted: true, stoppedPrevious: result.stopped,
     daemon: {
       pid: result.connection.pid, port: result.connection.port,
       url: result.connection.url, version: result.connection.version,
     },
+    ...(lost
+      ? { warning: 'The previous daemon held credentials in memory (delivered to it at runtime, with no saved copy loaded) and the new daemon has none: memory is not carried across a restart done from another process. If the editor is running it delivers them again; otherwise deliver them again with `npx airtable-user-mcp credentials set`. Until then a tool call can fail with *_CREDENTIALS_MISSING.' }
+      : {}),
   };
 }
 
@@ -898,38 +923,11 @@ async function checkCredentials(ctx) {
     };
   }
 
-  const needs = authMode === 'byo' ? ['cookie'] : ['email', 'password'];
-  const complete = (creds) => Boolean(creds) && typeof creds === 'object' && needs.every((k) => typeof creds[k] === 'string' && creds[k].trim());
-  const envNames = authMode === 'byo' ? ['AIRTABLE_COOKIE', 'AIRTABLE_CSRF'] : ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET'];
-  const envNeeded = authMode === 'byo' ? ['AIRTABLE_COOKIE'] : ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD'];
-  const isSet = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
-  const fileName = authMode === 'byo' ? 'credentials.json' : 'login.json';
-
-  const fromEditor = complete((deps.getInjectedCredentials ?? getInjectedCredentials)());
-  const setNames = envNames.filter(isSet);
-  const fromEnv = envNeeded.every(isSet);
-
   // Reading the store can start an OS tool for under a second: allowed here, not in `status`.
   await (deps.primeStoredCredentials ?? primeStoredCredentials)({ configDir });
-  const store = (deps.getStoredCredentialsStatus ?? getStoredCredentialsStatus)();
-  const fromStore = store.state === 'loaded' && complete((deps.getStoredCredentials ?? getStoredCredentials)());
-  const storeWhat = `the operating system's secret store (${store.backend ?? 'no backend'})`;
-  const storeText = store.state === 'loaded' && !fromStore
-    ? `${storeWhat}: loaded, but it does not hold what ${authMode} needs`
-    : `${storeWhat}: ${store.state}${store.reason && !redact ? ` (${brief(store.reason, 200)})` : ''}`;
+  const found = classifyCredentialSources({ deps, env, configDir, authMode, redact });
+  const { plain, store, fileName, sources } = found;
 
-  const plain = readPlaintextCredentials(deps, join(configDir, fileName), needs);
-
-  const sources = [
-    { used: fromEditor, label: 'the editor (in memory)', line: `the editor (in memory): ${fromEditor ? 'delivered' : 'nothing delivered'}` },
-    { used: fromEnv, label: `the environment (${setNames.join(', ')})`, line: `the environment: ${setNames.length ? `${setNames.join(', ')} set` : 'none set'}` },
-    { used: fromStore, label: storeWhat, line: storeText },
-    {
-      used: plain.state === 'usable',
-      label: `the plaintext file ${fileName}`,
-      line: `the plaintext file ${fileName}: ${plain.state === 'absent' ? 'absent' : plain.state === 'usable' ? 'present' : `present but unusable (${plain.why})`}`,
-    },
-  ];
   const checked = `Checked, in order: ${sources.map((s) => s.line).join('; ')}.`;
   const winner = sources.find((s) => s.used);
   if (!winner) {
@@ -945,11 +943,98 @@ async function checkCredentials(ctx) {
   if (store.state === 'unreadable') {
     fixes.push('The secret store holds saved credentials that could not be decrypted; save them again with "npx airtable-user-mcp credentials set".');
   }
+  // Memory is the normal, chosen state for an editor user who keeps nothing in the secret
+  // store, so this is a sentence in the detail and NOT a warning: the editor delivers again
+  // after every restart. It matters to the person whose headless daemon holds the only copy.
   return {
     status: fixes.length ? 'warn' : 'pass',
-    detail: `Credentials for ${authMode} will come from ${winner.label}. ${checked}`,
+    detail: `Credentials for ${authMode} will come from ${winner.label}. ${checked}${found.memoryOnly ? ` ${MEMORY_ONLY_DETAIL}` : ''}`,
     fix: fixes.join(' '),
   };
+}
+
+const MEMORY_LABEL = 'this daemon\'s memory (delivered by the editor or by "credentials set")';
+const MEMORY_ONLY_DETAIL =
+  'They are held in memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them, and whoever delivered them must deliver them again.';
+
+/**
+ * Where credentials for `authMode` (byo | direct-login) would come from, in the order the
+ * loaders consult them: this daemon's memory, the environment, the OS secret store, the
+ * plaintext file. SYNCHRONOUS and read-only: it never starts an OS tool. The secret-store slot
+ * is read as it stands (`getStoredCredentialsStatus`); `doctor` primes it first, `status` does
+ * not, which is the whole difference between them. Returns no value: names and states only.
+ */
+function classifyCredentialSources({ deps, env, configDir, authMode, redact = false }) {
+  const needs = authMode === 'byo' ? ['cookie'] : ['email', 'password'];
+  const complete = (creds) => isUsableCredentialSet(creds, authMode);
+  const envNames = authMode === 'byo' ? ['AIRTABLE_COOKIE', 'AIRTABLE_CSRF'] : ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD', 'AIRTABLE_TOTP_SECRET'];
+  const envNeeded = authMode === 'byo' ? ['AIRTABLE_COOKIE'] : ['AIRTABLE_EMAIL', 'AIRTABLE_PASSWORD'];
+  const isSet = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
+  const fileName = authMode === 'byo' ? 'credentials.json' : 'login.json';
+
+  const fromMemory = complete((deps.getInjectedCredentials ?? getInjectedCredentials)());
+  const setNames = envNames.filter(isSet);
+  const fromEnv = envNeeded.every(isSet);
+
+  const store = (deps.getStoredCredentialsStatus ?? getStoredCredentialsStatus)();
+  const fromStore = store.state === 'loaded' && complete((deps.getStoredCredentials ?? getStoredCredentials)());
+  const storeWhat = `the operating system's secret store (${store.backend ?? 'no backend'})`;
+  const storeText = store.state === 'loaded' && !fromStore
+    ? `${storeWhat}: loaded, but it does not hold what ${authMode} needs`
+    : `${storeWhat}: ${store.state}${store.reason && !redact ? ` (${brief(store.reason, 200)})` : ''}`;
+
+  const plain = readPlaintextCredentials(deps, join(configDir, fileName), needs);
+
+  const sources = [
+    { key: 'memory', used: fromMemory, label: MEMORY_LABEL, line: `${MEMORY_LABEL}: ${fromMemory ? 'delivered' : 'nothing delivered'}` },
+    { key: 'environment', used: fromEnv, label: `the environment (${setNames.join(', ')})`, line: `the environment: ${setNames.length ? `${setNames.join(', ')} set` : 'none set'}` },
+    { key: 'secret-store', used: fromStore, label: storeWhat, line: storeText },
+    {
+      key: 'plaintext-file',
+      used: plain.state === 'usable',
+      label: `the plaintext file ${fileName}`,
+      line: `the plaintext file ${fileName}: ${plain.state === 'absent' ? 'absent' : plain.state === 'usable' ? 'present' : `present but unusable (${plain.why})`}`,
+    },
+  ];
+  const winner = sources.find((s) => s.used) ?? null;
+  const usable = sources.filter((s) => s.used).length;
+  return {
+    sources, plain, store, fileName, winner,
+    // 'unknown' only while the store slot has never been read: a copy may be sitting in it.
+    source: winner ? winner.key : (store.state === 'not-read' ? 'unknown' : 'none'),
+    memoryOnly: winner?.key === 'memory' && usable === 1,
+  };
+}
+
+/**
+ * `session.credentials` for `status` (and the memory-only test of `stop`): null in browser mode,
+ * else { source, memoryOnly, note }. A process that is not the daemon but sits next to a healthy
+ * one cannot see the daemon's memory or its store, so a "nothing found" from here would be a
+ * false claim about a daemon that is fine: it reports 'unknown' instead.
+ */
+function credentialsOverview(state, deps) {
+  const env = deps.env ?? process.env;
+  const raw = String(env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase();
+  if (raw !== 'byo' && raw !== 'direct-login') return null;
+  const found = classifyCredentialSources({ deps, env, configDir: state.configDir, authMode: raw, redact: true });
+  let { source, memoryOnly } = found;
+  const elsewhere = !state.isHolder && state.running && state.healthy && state.record;
+  if (elsewhere && (source === 'none' || source === 'unknown')) {
+    return {
+      source: 'unknown',
+      memoryOnly: false,
+      note: 'The shared daemon in another process serves attached clients and holds their credentials; this process cannot see where they come from. Call manage_daemon with action="doctor".',
+    };
+  }
+  const code = raw === 'byo' ? 'BYO_CREDENTIALS_MISSING' : 'DIRECT_LOGIN_CREDENTIALS_MISSING';
+  const note = memoryOnly
+    ? "Held in this daemon's memory only: a restart through manage_daemon carries them over; a stop, a crash or a reboot loses them."
+    : source === 'none'
+      ? `No credentials are available to this process: the next tool call will fail with ${code}. Call manage_daemon with action="doctor".`
+      : source === 'unknown'
+        ? 'Not known until the first login or action="doctor".'
+        : null;
+  return { source, memoryOnly, note };
 }
 
 /**
