@@ -321,7 +321,7 @@
     },
     {
       "name": "update_records",
-      "description": "Update primitive / single-select cells of existing records via cellValuesByColumnId. Multiple-select, attachment, linked-record and collaborator cells cannot be changed here."
+      "description": "Update primitive / single-select cells of existing records via cellValuesByColumnId. Multiple-select, attachment, linked-record and multiple-collaborator cells cannot be changed here."
     },
     {
       "name": "upload_attachment",

@@ -178,7 +178,7 @@ Choices **not** in the list are deleted. Omitting `id` creates a new choice.
 | Tool | When to Use |
 |------|-------------|
 | `delete_field` | Delete a single field. Requires `fieldId` + `expectedName` (exact match). Auto-checks dependencies first; with dependents nothing is deleted and the reply is a short refusal (`reason`, `dependents`, `dependentCount`, `hint`; raw graph only with `debug`). Set `force: true` only after user reviews them. |
-| `delete_fields` | Delete multiple fields in one call. Each entry needs `fieldId` + `expectedName`. Partial results always returned. Without `force` only fields that really have dependents are refused, each with its own `dependents`. Pass `checkpointFile` to save progress (`remaining` = fields not yet settled) so a batch can be resumed if interrupted. |
+| `delete_fields` | Delete multiple fields in one call. Each entry needs `fieldId` + `expectedName`. Partial results always returned. Without `force` only fields that really have dependents are refused, each with its own `dependents`. Pass `checkpointFile` to save progress (`remaining` = fields not yet settled; refused fields are recorded when the call ends) so a batch can be resumed if interrupted. |
 
 ---
 
@@ -275,7 +275,7 @@ Manage the sidebar view groupings (sections/folders).
 |------|-------------|
 | `create_view_section` | Create a new sidebar section. |
 | `rename_view_section` | Rename a sidebar section. |
-| `move_view_to_section` | Move a view into a sidebar section, or out of it (`targetSectionId` omitted or `null`). At the top level sections come first: the first position for an ungrouped view is the number of sections (a lower refused index is retried there once). |
+| `move_view_to_section` | Move a view into a sidebar section, or out of it (`targetSectionId` omitted or `null`). At the top level the server assumes sections come first (Airtable refused index 0 and accepted index 2; the rule was never recorded): a top-level move of a view refused at an index below the number of sections is retried once at the number of sections. |
 
 ---
 
@@ -323,9 +323,9 @@ Configure legacy form views (public-facing, so gated separately from other view-
 
 | Tool | When to Use |
 |------|-------------|
-| `duplicate_records` | Duplicate records within the same table. Pass `viewId` + `sourceRowIds`. Reads the rows through the view (first 1000 rows it shows), copies every writable cell incl. links; attachments and collaborators are skipped and named in `skippedColumns`. Returns `{ duplicated: [{sourceRowId, newRowId}], failed, skippedColumns }`. |
-| `create_records` | Create one or more records via `cellValuesByColumnId` (computed fields are read-only — omit them). Prefer this over the Official MCP when a source field needs a value the Official MCP can't write. Cells are checked first (select: choice id or exact choice name; multi-select: array of those); a failing row wrote nothing. |
-| `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Cells are checked first: a select takes a choice id or an exact choice name. Does NOT set multiple-select, attachment, linked-record or collaborator cells — such a row is refused before sending (`create_records` sets multi-select on a new record; `upload_attachment` adds files; otherwise use an Official MCP record update). A row that fails part-way lists `writtenColumnIds` / `failedColumnId` / `notAttemptedColumnIds`. |
+| `duplicate_records` | Duplicate records within the same table. Pass `viewId` (the view the records are read through) + `sourceRowIds`. Reads the rows through the view (first 1000 rows it shows), copies every writable cell incl. links; attachments and collaborators are skipped and named in `skippedColumns`. Returns `{ duplicated: [{sourceRowId, newRowId}], failed, skippedColumns }`; a `failed` entry with `possiblyCreatedRowId` is a create that got no answer, so that row may exist. |
+| `create_records` | Create one or more records via `cellValuesByColumnId` (computed fields are read-only — omit them). Prefer this over the Official MCP when a source field needs a value the Official MCP can't write. Cells are checked first when the schema can be read (select: choice id or exact choice name; multi-select: array of those); a row Airtable refused wrote nothing, and a failed entry with `mayExist: true` (no answer came back) carries the `rowId` that was sent: that row may exist. |
+| `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Cells are checked first: a select takes a choice id or an exact choice name. Does NOT set multiple-select, attachment, linked-record or multiple-collaborator cells (a single collaborator cell is written) — such a row is refused before sending (`create_records` sets multi-select on a new record; `upload_attachment` adds files; otherwise use an Official MCP record update). A row that fails part-way lists `writtenColumnIds` / `failedColumnId` / `notAttemptedColumnIds` (and `failedCellMayHaveBeenWritten: true` when the failing request got no answer). |
 | `upload_attachment` | Set a `multipleAttachments` cell by URL — Airtable fetches the URL server-side. The only tool that can write attachment cells; `update_records` cannot. |
 
 Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a bare date is written as midnight UTC.

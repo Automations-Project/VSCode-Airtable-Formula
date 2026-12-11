@@ -842,7 +842,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   },
   {
     name: 'delete_field',
-    description: 'Delete a field from an Airtable table. Requires fieldId AND expectedName as a safety guard — deletion is refused if the name does not match. ⚠️ Irreversible: deleted field data is permanently lost and cannot be recovered. Always checks downstream dependencies first (formula fields, lookups, rollups referencing this field). When there are dependents nothing is deleted and the reply is a short refusal { deleted: false, fieldId, name, reason, dependents, dependentCount, hint } (dependents: at most 50 entries, dependentsOmitted says how many were left out; when Airtable lists no dependents the reply carries edgeCounts instead, the number of dependency edges per type). The raw dependency graph of the whole base is returned only with debug. force=true deletes the field anyway; the dependents are not deleted and may stop working or show errors.',
+    description: 'Delete a field from an Airtable table. Requires fieldId AND expectedName as a safety guard — deletion is refused if the name does not match. ⚠️ Irreversible: deleted field data is permanently lost and cannot be recovered. Always checks downstream dependencies first (formula fields, lookups, rollups referencing this field). When there are dependents nothing is deleted and the reply is a short refusal { deleted: false, fieldId, name, reason, dependents, dependentCount, hint } (dependents: at most 50 entries, dependentsOmitted says how many were left out; when Airtable sends no list of dependents, dependents are the fields this field's dependency edges point to (an unverified reading of the graph) and edgeCounts counts all its edges per type). The raw dependency graph of the whole base is returned only with debug. force=true deletes the field anyway; the dependents are not deleted and may stop working or show errors.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -864,7 +864,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   },
   {
     name: 'delete_fields',
-    description: 'Delete multiple fields from an Airtable table in a single call. Each entry requires fieldId and expectedName as a safety guard (deletion is refused if names do not match). Fields are processed per table and all are attempted even if some fail — partial results are always returned. Without force, Airtable refuses a whole table batch when any field in it has dependents; the server then asks about each field of that batch on its own (repeating for the refused ones for as long as a pass deletes something, because a field whose only dependent was another field of this call can then go), so only the fields that really have dependents are refused. Each refused entry in failures carries its own dependents (at most 10), dependentCount and, when Airtable names no dependents, edgeCounts; the reply carries one hint about force. With force=true every field is deleted even with dependents. Optionally writes a JSON checkpoint file (checkpointFile): it is rewritten after each field that is deleted or refused one by one and once when the call ends; a table batch deleted in one request is recorded when the call ends. The file lists the fields not yet settled in remaining.',
+    description: 'Delete multiple fields from an Airtable table in a single call. Each entry requires fieldId and expectedName as a safety guard (deletion is refused if names do not match). Fields are processed per table and all are attempted even if some fail — partial results are always returned. Without force, Airtable refuses a whole table batch when any field in it has dependents; the server then asks about each field of that batch on its own (repeating for the refused ones for as long as a pass deletes something, because a field whose only dependent was another field of this call can then go), so only the fields that really have dependents are refused. Each refused entry in failures carries dependentCount and its own dependents (at most 5 per field, dependentsOmitted says how many more there were; only the first 20 refused fields list dependents at all, the others carry dependentCount only) and, when Airtable sends no list of dependents, edgeCounts; the reply carries one hint about force and says how many entries were shortened. With force=true every field is deleted even with dependents. Optionally writes a JSON checkpoint file (checkpointFile): it is rewritten after each field that is deleted (or fails for another reason) one by one, and once when the call ends; fields refused for their dependents, and a table batch deleted in one request, are recorded when the call ends, so a refused field stays in remaining until then. The file lists the fields not yet settled in remaining.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -888,7 +888,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
         },
         checkpointFile: {
           type: 'string',
-          description: 'Absolute path to a JSON file updated after each field deleted or refused one by one, and once at the end of the call (a table batch deleted in one request is recorded at the end). Stores the fields not yet settled in remaining so the batch can be resumed after a crash.',
+          description: 'Absolute path to a JSON file updated after each field that is deleted (or fails for another reason) one by one, and once at the end of the call; fields refused for their dependents, and a table batch deleted in one request, are recorded at the end. Stores the fields not yet settled in remaining so the batch can be resumed after a crash.',
         },
         debug: debugProp,
       },
@@ -899,7 +899,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   // ── View Tools ──
   {
     name: 'create_view',
-    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list view).',
+    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list view). "timeline" worked in one call of a benchmark but was never recorded, and "levels" was never recorded.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1268,7 +1268,7 @@ EXAMPLES:
   - sectionId-as-viewIdOrSectionId + targetIndex → reorder the section among other sections
   - viewId + same section      → reorder the view within its current section
 For section reorders, targetIndex is into the table's top-level mixed viewOrder; for in-section moves, it's into that section's viewOrder.
-At the top level the sections come first and the ungrouped views after them, so the first position for an ungrouped view is the number of sections of the table. When a view is moved out of a section to a lower index and Airtable refuses it (FAILED_STATE_CHECK), the move is retried once at the number of sections, and the reply { moved: true, targetIndex, requestedTargetIndex, note } says so.`,
+At the top level the server assumes the sections come first and the ungrouped views after them, so the first position for an ungrouped view is the number of sections of the table. This is an inference: Airtable refused a move out of a section to index 0 (FAILED_STATE_CHECK) and accepted index 2; the rule itself was never recorded. When a view is moved to the top level (no section) at an index below the number of sections and Airtable refuses it with FAILED_STATE_CHECK, the move is retried once at the number of sections, and the reply { moved: true, targetIndex, requestedTargetIndex, note } says so.`,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1665,14 +1665,14 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   // ── Record Write Tools ──
   {
     name: 'duplicate_records',
-    description: 'Duplicate one or more existing records within a table. Reads each source record through the given view (only the first 1000 rows of that view are visible, and only rows its filters show) and creates a new record with the same cells: every writable cell except attachments and collaborators, linked-record cells included; computed fields recompute. Returns { duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns } (skippedColumns names the columns that were not copied, linkWarnings lists link cells that could not be added to a duplicated record).',
+    description: 'Duplicate one or more existing records within a table. Reads each source record through the given view (only the first 1000 rows of that view are visible, and only rows its filters show) and creates a new record with the same cells: every writable cell except attachments and collaborators, linked-record cells included; computed fields recompute. Returns { duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns } (duplicated was true in server 2.7.3 and earlier; skippedColumns names the columns that were not copied; linkWarnings lists link cells that could not be added to a duplicated record, with linksAdded of linksWanted links added before the failure; a failed entry with possiblyCreatedRowId is a create that got no answer, so that record may exist: check before duplicating it again).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         appId: { type: 'string', description: 'The Airtable base/application ID' },
         tableId: { type: 'string', description: 'The table ID containing the records to duplicate' },
-        viewId: { type: 'string', description: 'The view ID to paste the duplicated records into' },
+        viewId: { type: 'string', description: 'The view ID the source records are read through. Only the first 1000 rows of this view, and only rows its filters show, can be duplicated.' },
         sourceRowIds: {
           type: 'array',
           description: 'Array of record IDs to duplicate (e.g. ["recXXX", "recYYY"])',
@@ -1685,7 +1685,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'create_records',
-    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal, and wrote nothing. Every row is checked against the table schema before it is sent. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC. Select cells take a choice id (sel…) or an exact choice name; multiple-select cells take an array of either.',
+    description: 'Create one or more records in a table. Each item supplies cellValuesByColumnId (computed fields are read-only and must be omitted). Returns created record IDs. Per-row isolation: a failing row is reported, not fatal. A row Airtable refused wrote nothing; a failed entry with mayExist: true (its request got no answer) carries the rowId that was sent, and that record may exist: look for it before creating it again. Every row is checked against the table schema before it is sent, when the schema can be read (it is read fresh once before a row is refused for an unknown field or choice). Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC. Select cells take a choice id (sel…) or an exact choice name; multiple-select cells take an array of either.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1705,7 +1705,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   },
   {
     name: 'update_records',
-    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. Array cells (multi-select, links, attachments, collaborators) cannot be written here: a row that contains one is refused before anything is sent (create_records sets multi-select on a new record; upload_attachment adds files). Select cells take a choice id (sel…) or an exact choice name. Per-row isolation. Cells are written one request at a time: if a request fails, the cells before it stay written, and the failed entry lists writtenColumnIds, failedColumnId and notAttemptedColumnIds. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
+    description: 'Update primitive / single-select cells of existing records via cellValuesByColumnId. Array cells (multi-select, links, attachments, multiple-collaborators) cannot be written here: a row that contains one is refused before anything is sent (create_records sets multi-select on a new record; upload_attachment adds files); a single collaborator cell (one user id) is written. Select cells take a choice id (sel…) or an exact choice name. Per-row isolation. Cells are written one request at a time: if a request fails, the cells before it stay written, and the failed entry lists writtenColumnIds, failedColumnId and notAttemptedColumnIds; when the failing request got no answer, the entry also has failedCellMayHaveBeenWritten: true (that one cell may be written). Cells are checked against the table schema first when it can be read. Date fields: send "YYYY-MM-DD" or an ISO 8601 timestamp with Z or an offset; a bare date is written as midnight UTC.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',

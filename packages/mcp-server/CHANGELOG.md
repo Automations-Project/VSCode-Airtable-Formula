@@ -2,14 +2,14 @@
 
 ## [Unreleased]
 
-### Fixed — tool bugs found by a benchmark of every tool against a live base (2026-12-12)
+### Fixed — tool bugs found by a benchmark of every tool against a live base (2026-12-11)
 
-A tester ran all tools of 2.7.3 against a live Airtable base and reported ten bugs and several misleading messages.
-Everything below was built from that report and from recorded Airtable traffic and tested against fakes only: nothing
-in this round was run against a live Airtable account, and the "Not verified" list at the end of this section names
-what that leaves open. No tool was added, removed or renamed, and no tool count or category changed.
+On 2026-12-11 every tool of 2.7.3 was run against a live Airtable base (the "benchmark"); it found ten bugs and
+several misleading messages. Everything below was built from the benchmark's report and from recorded Airtable
+traffic and tested against fakes only: nothing in this release's fixes was run against a live Airtable account, and
+the "Not verified" list at the end of this section names what that leaves open. No tool was added, removed or renamed, and no tool count or category changed.
 
-- **`update_records` and `create_records` check every cell against the table before sending it.** A select cell given
+- **`update_records` and `create_records` check every cell against the table (when it can be read) before sending it.** A select cell given
   by name (`"B"`) used to reach Airtable, which answered `FIELD_FORBIDDEN` (403) and left the caller guessing. Now a
   select value is accepted as a choice id (`sel…`) or as the exact name of one choice (the server sends the id); a
   name that matches no choice, or two choices, is refused before any request with the list of choices (at most 20
@@ -19,33 +19,55 @@ what that leaves open. No tool was added, removed or renamed, and no tool count 
   sending anything, a multiple-select, attachment, linked-record or multiple-collaborator cell with a message that
   says what to use instead (`create_records` for multiple-select on a new record, `upload_attachment` for files);
   `null` still clears such a cell. A single `collaborator` cell is one user id and is written as before. A refused
-  row sends nothing and the other rows go on. The sync engine does not use this check and sends the same requests
-  as before.
+  row sends nothing and the other rows go on. The check uses the table schema, which is cached for up to 15 seconds:
+  before a row is refused for an unknown field or a value that is not a choice, the schema is read fresh once per
+  call (not at all when every row passes), so a field or choice added in Airtable a moment ago is accepted. If the
+  schema cannot be read at all, the values are sent unchanged. The sync engine does not use this check and sends the
+  same requests as before.
 - **`update_records` says which cells of a failed row were written.** It writes a row one cell per request, so a
   failure in the middle left the earlier cells written while the row was reported as not updated. A failed entry now
   lists `failedColumnId`, `writtenColumnIds` and `notAttemptedColumnIds`, and the reply `hint` says that some cells
-  were written. A failed row of `create_records` still wrote nothing (a row is one request); its description says so.
+  were written (a row that fails before its first request has only `rowId` and `error`). A failed row of
+  `create_records` that Airtable refused still wrote nothing (a row is one request); its description says so.
+- **A request that got no answer is no longer reported as certainly not done.** `create_records` chooses each new
+  row's id itself, so when a create request ends in a timeout or a network error (no answer from Airtable) the row may
+  exist: that failed entry now carries `rowId` (the id that was sent) and `mayExist: true`, and its `error` says the row
+  may or may not have been created and should be looked for before the record is created again. `update_records`
+  does the same for a cell: when the failing request got no answer the failed entry has
+  `failedCellMayHaveBeenWritten: true` and its `error` says that cell may be written. An answered refusal (an HTTP
+  status, `FIELD_FORBIDDEN`) keeps its old entry. The reply `hint` explains both keys. The sync engine reads only
+  `error`, `sourceKey` and `rowId` of these entries and behaves as before; the text of a warning it writes for such a
+  row now ends with the added sentence.
 - **`duplicate_records` works again.** It always failed with `pasteCells failed (422) … Invalid data`. It no longer
   uses `pasteCells`: it reads the source rows through the given view, creates new rows with the same cells, then adds
   the linked-record cells to each new row. It copies every writable cell except attachments and collaborators (computed
   fields recompute). Reply: `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns }`, plus `linkWarnings`
-  (a link that could not be added to a duplicated record) and `cellWarnings` when there are any; the old `count` and
-  `rowIds` keys are gone. Limits: only the first 1000 rows of the view, and only rows its filters show, can be
-  duplicated (a source id outside them is reported as failed with that explanation); the copied linked-record cells
-  also add the new row to the inverse link field of the other table.
+  (a link that could not be added to a duplicated record; it says how many links were added before the failure:
+  `linksAdded` of `linksWanted`) and `cellWarnings` when there are any. **The reply changed:** `duplicated` was `true`
+  and is now the list of `{ sourceRowId, newRowId }`, and the old `count` and `rowIds` keys are gone, so anything that
+  read the old reply breaks. A create that got no answer is listed in `failed` with `possiblyCreatedRowId` (the row may
+  exist). Limits: only the first 1000 rows of the view, and only rows its filters show, can be duplicated (a source id
+  outside them is reported as failed with that explanation). The new rows are created with the given view as the
+  active view, so they may show up in it. Copied linked-record cells are expected to add the new row
+  to the inverse link field of the other table; that has not been seen (see "Not verified").
 - **`delete_field` gives a short refusal when other objects depend on the field.** The reply used to carry the
-  whole dependency graph of the base (about 165 KB in the tester's run) and a summary whose ids were always `null`. It
-  is now `{ deleted: false, fieldId, name, reason, dependents, dependentCount, hint }` (at most 50 dependents; when
-  Airtable lists none, `edgeCounts` gives the number of dependency edges per type instead). The raw graph is returned
-  only with `debug`. The keys `hasDependencies`, `dependencies` and `message` are gone. `force: true` is unchanged.
+  whole dependency graph of the base (about 165 KB in the benchmark) and a summary whose ids were always `null`. It
+  is now `{ deleted: false, fieldId, name, reason, dependents, dependentCount, hint }` (at most 50 dependents). When
+  Airtable sends no list of dependents, `dependents` are the fields this field's dependency edges point to (an unverified
+  reading of the graph) and `edgeCounts` counts all its edges per type. The raw graph is returned only with `debug`. The keys `hasDependencies`, `dependencies` and `message` are gone. `force: true` is unchanged.
 - **`delete_fields` refuses only the fields that really have dependents.** Airtable refuses a whole table batch when
   one field in it has dependents, and every field of the batch was then reported as refused. Without `force` the server
   now asks about each field of a refused batch on its own, repeating for the refused ones for as long as a pass deletes
   something (a field whose only dependent was another field of the same call can then be deleted), and reports each
-  field that stays refused with its own `dependents`. The reply carries one `hint` about `force`. With
-  `checkpointFile`, the file is now rewritten after each field settled one by one and `remaining` lists the fields
-  not yet settled. A batch with one blocked and one free field in the sync engine's schema prune now deletes the free
-  one in the first call.
+  field that stays refused with its own `dependents`. The reply carries one `hint` about `force`. The reply stays
+  small when many fields are refused: at most 5 dependents per field (`dependentsOmitted` says how many more there
+  were), a `dependents` list for the first 20 refused fields only (the others carry `dependentCount` only), written
+  without indentation past 20 failures, and the `hint` says once how many entries were shortened (100 refused fields
+  with 2 dependents each come to about 11 KB; with 8 each, about 15 KB; before this, a reply of that size was not
+  bounded). With `checkpointFile`, the file is rewritten after each field that is deleted (or fails for another
+  reason) one by one, and once when the call ends; fields refused for their dependents, and a table batch deleted in
+  one request, are recorded when the call ends; `remaining` lists the fields not yet settled. A batch with one
+  blocked and one free field in the sync engine's schema prune now deletes the free one in the first call.
 - **`create_field` and `update_field_config` accept the date formats in any case.** `dateFormat` `iso` was sent as
   typed and rejected; `local`, `friendly`, `iso`, `us` and `european` (any case) are now sent as `Local`, `Friendly`,
   `ISO`, `US` and `European`, for `date` and `dateTime` fields. A `rating` field created with no options (or only
@@ -60,11 +82,14 @@ what that leaves open. No tool was added, removed or renamed, and no tool count 
   visibleColumnIds }` per template. Cell contents are returned as stored (a collaborator cell holds its user ids).
 - **`create_view` documents `timeline` and refuses `gantt`.** The description listed `gantt`, which Airtable does not
   accept in that request; it now lists `timeline` and `levels`, and `gantt` is refused before any request with a
-  message that says so.
+  message that says so. `timeline` rests on one call that worked in the benchmark; `levels` was never recorded.
 - **`move_view_to_section` accepts `targetSectionId: null`** (the description already said so; the schema rejected it).
-  Moving a view out of a section to a top-level index below the number of sections is refused by Airtable with
-  `FAILED_STATE_CHECK` because sections come first in the table's top-level order; the server now retries once at the
-  first position after the sections and the reply says `requestedTargetIndex`, `targetIndex` and why.
+  In the benchmark Airtable refused a move of a view out of a section to top-level index 0 (`FAILED_STATE_CHECK`)
+  while index 2 worked. The server assumes that sections come first in the table's top-level order, so a top-level
+  move of a view (any view, not only one leaving a section) that is refused with `FAILED_STATE_CHECK` at an index
+  from 0 up to the number of sections minus one is retried once at the number of sections; the reply says
+  `requestedTargetIndex`, `targetIndex` and why. The ordering is an inference, not a recorded rule (see "Not
+  verified"); a negative index is not retried.
 - **`reorder_view_fields` documents its index:** the position counts all columns of the view (visible and hidden), the
   primary field is position 0 and cannot be moved, and 0 is treated as 1.
 - **`validate_formula` says more when Airtable says a formula is invalid.** Airtable answers `FAILED_STATE_CHECK` with
@@ -82,7 +107,7 @@ what that leaves open. No tool was added, removed or renamed, and no tool count 
   lists one more, `manage_tools` itself, which is always available. `list_profiles`, `switch_profile` and
   `get_tool_status` now carry a `countNote` saying so. No count changed.
 
-### Known issues (2026-12-12)
+### Known issues (2026-12-11)
 
 - **`set_view_cell_wrap` does not work.** Airtable answers its request with 403 on at least grid and gallery views,
   although the request is the one recorded from the web app in April 2026, so the web app's current request must be
@@ -90,21 +115,30 @@ what that leaves open. No tool was added, removed or renamed, and no tool count 
   the known issue.
 - **Gantt views cannot be created.** The request the web app sends for a Gantt view has not been recorded.
   `create_view` refuses `gantt` and points to `timeline`.
-- **`update_records` cannot change multiple-select, attachment, linked-record or collaborator cells.** It now says so
-  before sending; `create_records` sets multiple-select on a new record and `upload_attachment` adds files. The sync
-  engine can change such cells on existing records, but no tool exposes that.
+- **`update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells.** It now
+  says so before sending; `create_records` sets multiple-select on a new record and `upload_attachment` adds files. A
+  single collaborator cell (one user id) is written. The sync engine can change such cells on existing records, but no
+  tool exposes that.
+- **`duplicate_records` does not copy attachment or collaborator cells** (they are listed in `skippedColumns`) and can
+  only duplicate rows among the first 1000 that the given view shows.
 
-### Not verified against a live Airtable account (2026-12-12)
+### Not verified against a live Airtable account (2026-12-11)
 
 Everything above was tested against fakes and recorded traffic. In particular:
 
 - `duplicate_records` is rebuilt from a read, a create and link requests; the cell shapes it reads for select,
   multiple-select and linked-record cells come from the sync engine's handling and test fixtures, not from a run. The
-  same-table duplicate request itself was never recorded, which is why `pasteCells` is not used.
+  same-table duplicate request itself was never recorded, which is why `pasteCells` is not used. That the copied
+  linked-record cells also add the new row to the inverse link field of the other table is an expectation, not
+  something seen.
 - The date format spellings `US` and `European` were never seen in recorded data (`Local`, `Friendly` and `ISO` were).
-  The rating defaults (`star`, `yellow`) are the values the tester's working call used.
-- The `move_view_to_section` retry is an inference from the recorded top-level layout (sections first), not a recorded
-  server rule; if the second try also fails, the error carries both texts.
+  The rating defaults (`star`, `yellow`) are the values the benchmark's working call used.
+- The `move_view_to_section` retry rests on two benchmark observations (index 0 out of a section was refused with
+  `FAILED_STATE_CHECK`, index 2 worked) and on the assumption, read from recorded layouts, that sections come first in
+  the top-level order; that rule was never recorded, and the retry applies to any top-level move of a view. If the second
+  try also fails, the error carries both texts.
+- `create_view` with type `timeline` was accepted in one benchmark call but never recorded; `levels` was never
+  recorded.
 - Where Airtable puts the dependents in a refused field delete is not recorded: the server reads a `dependents` array
   in the error details if there is one and otherwise lists the columns the field has dependency edges to. Which edge
   types really block a delete is unknown, so a listed field may not be what blocks the delete.

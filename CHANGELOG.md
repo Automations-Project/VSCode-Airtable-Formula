@@ -6,44 +6,60 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
-### Fixed — tool bugs found by a benchmark of every MCP tool against a live base (2026-12-12)
+### Fixed — tool bugs found by a benchmark of every MCP tool against a live base (2026-12-11)
 
 The bundled MCP server was fixed in these places (details, limits and reply shapes are in
-`packages/mcp-server/CHANGELOG.md`). Everything was built from a tester's report and from recorded traffic and
-tested against fakes; none of it was run against a live Airtable account. No tool was added or removed and no
-tool count changed.
+`packages/mcp-server/CHANGELOG.md`). Everything was built from the report of a full run of every tool of server
+2.7.3 against a live base on 2026-12-11 and from recorded traffic, and tested against fakes; none of it was run
+against a live Airtable account. No tool was added or removed and no tool count changed.
 
-- **`update_records` and `create_records` check cells before sending.** A select cell may be given as a choice id or
-  an exact choice name; a wrong name, an unknown or computed field and a bad date are refused up front with the
-  reason. `update_records` refuses multiple-select, attachment, linked-record and multiple-collaborator cells before
-  sending (it cannot write them) and, when a row fails part-way, lists which cells were written
-  (`writtenColumnIds`, `failedColumnId`, `notAttemptedColumnIds`).
+- **`update_records` and `create_records` check cells before sending** (against the table schema when it can be
+  read). A select cell may be given as a choice id or an exact choice name; a wrong name, an unknown or computed
+  field and a bad date are refused up front with the reason. A field or choice that was added in Airtable a moment ago
+  is not refused on a stale answer: the schema is read fresh once per call before such a refusal stands.
+  `update_records` refuses multiple-select, attachment, linked-record and multiple-collaborator cells before
+  sending (it cannot write them; a single collaborator cell is still written) and, when a row fails part-way, lists
+  which cells were written (`writtenColumnIds`, `failedColumnId`, `notAttemptedColumnIds`). A request that got no
+  answer (a timeout, a network error) is no longer reported as certainly not done: `create_records` then gives the
+  id it sent with `mayExist: true`, and `update_records` marks the cell with `failedCellMayHaveBeenWritten: true`.
 - **`duplicate_records` works again** (it failed every time). Attachments and collaborators are not copied and are
-  named in `skippedColumns`; only the first 1000 rows of the given view can be duplicated.
+  named in `skippedColumns`; only the first 1000 rows of the given view can be duplicated. **The reply changed:**
+  `duplicated` was `true` and is now a list of `{ sourceRowId, newRowId }`, and `count` and `rowIds` are gone, so
+  anything that read the old reply must be changed. A create that got no answer is listed in `failed` with
+  `possiblyCreatedRowId`, because that row may exist.
 - **`delete_field` gives a short refusal** naming the dependents instead of a 165 KB dependency graph (the graph is
-  returned only with `debug`); **`delete_fields`** refuses only the fields that really have dependents.
+  returned only with `debug`); **`delete_fields`** refuses only the fields that really have dependents, and its
+  reply stays small when many fields are refused (at most 5 dependents per field, a list for the first 20 refused
+  fields only; `dependentCount` is always complete).
 - **`create_field` / `update_field_config` accept `dateFormat` in any case** (`iso` is sent as `ISO`); a `rating`
   field needs no options on create; the `create_field` reply adds `storedType` when Airtable's internal type name
   differs from the one you asked for.
 - **`list_record_templates` lists the templates** (it returned an empty list). **`create_view`** documents
   `timeline` and refuses `gantt`. **`move_view_to_section`** accepts `targetSectionId: null` and retries a refused
-  top-level move once. **`reorder_view_fields`** documents its index.
+  top-level move of a view once, at the number of sections (an inference, see "Not verified"). **`reorder_view_fields`** documents its index.
 - **`validate_formula`** adds `diagnostics`, `unknownFields` and, when Airtable sends one, `details` to an invalid
   answer. **`apply_record_template`** says that Airtable returns no id for the new record. **`sync_base`** refuses
   `mode=apply` and `mode=reconcile` with the same base as source and destination (`SAME_BASE`). **`manage_tools`**
   explains that its counts do not include `manage_tools` itself.
 
-### Known issues (2026-12-12)
+### Known issues (2026-12-11)
 
 - `set_view_cell_wrap` is refused by Airtable (HTTP 403) on at least grid and gallery views, and cannot be fixed
   until the web app's current request is recorded.
 - Gantt views cannot be created (`create_view` refuses `gantt`; use `timeline`).
-- `update_records` cannot change multiple-select, attachment, linked-record or collaborator cells.
+- `update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells (a single
+  collaborator cell can be written).
+- `duplicate_records` does not copy attachment or collaborator cells (they are listed in `skippedColumns`) and can
+  only duplicate rows among the first 1000 that the given view shows.
 
-### Not verified against a live Airtable account (2026-12-12)
+### Not verified against a live Airtable account (2026-12-11)
 
-`duplicate_records` (rebuilt on read, create and link requests), the `US` and `European` date format spellings, and
-the `move_view_to_section` retry have only been tested against fakes.
+`duplicate_records` (rebuilt on read, create and link requests; that copied linked-record cells also appear in the
+inverse link field of the other table is an expectation, not something seen), the `US` and `European` date format
+spellings, and the `move_view_to_section` retry (Airtable refused index 0 and accepted index 2 in the benchmark; that
+sections come first is the server's reading of that) have only been tested against fakes. `create_view` with
+`timeline` rests on one call that worked in the benchmark and was never recorded, and `levels` was never recorded.
+The list in `packages/mcp-server/CHANGELOG.md` is complete.
 
 ### Fixed — `credentials set` on a machine with no secret store, and the editor's credential push refuses redirects (2026-12-11)
 

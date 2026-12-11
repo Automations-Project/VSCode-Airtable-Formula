@@ -100,7 +100,7 @@ The official Airtable MCP is a thin wrapper over the public Web API. That API �
 | Update a formula's text | ❌ | ✅ |
 | Validate a formula before apply | ❌ | ✅ |
 | Rename / duplicate fields | Limited | ✅ |
-| Safe delete with dependency preview | ❌ | ✅ `expectedName` + `viewFilters/Sorts/Groupings` summary |
+| Safe delete with dependency preview | ❌ | ✅ `expectedName` guard, and a refusal that lists the dependents (`dependents`, `dependentCount`, `hint`) |
 | Create views (7 types) | ❌ API has no endpoint | ✅ grid / form / kanban / calendar / gallery / timeline / list (Gantt views cannot be created yet) |
 | Set/append view filters (nested AND/OR) | ❌ | ✅ |
 | Set sorts / grouping / row height | ❌ | ✅ |
@@ -603,9 +603,9 @@ filterByFormula: "FIND('John Smith', {Name Lookup})"   // returns 0 results
 
 | Tool | Description |
 |:-----|:------------|
-| `duplicate_records` | Duplicate one or more existing records within the same table. Pass `viewId` and a `sourceRowIds` array. Reads the rows through the view (only the first 1000 rows of the view, and only rows its filters show, can be duplicated), creates new rows with the same cells and adds the linked-record cells. Attachments and collaborators are not copied (named in `skippedColumns`); computed fields recompute. Returns `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns }`, plus `linkWarnings` / `cellWarnings` when there are any. |
-| `create_records` | Create one or more records in a table. Each item supplies `cellValuesByColumnId` (computed fields are read-only and must be omitted). Cells are checked against the table before sending (a select takes a choice id or an exact choice name, a multiple-select an array of those). Returns created record IDs; a failing row is reported, not fatal, and wrote nothing. |
-| `update_records` | Update primitive / single-select cells of existing records via `cellValuesByColumnId`. Cells are checked before sending: a select takes a choice id or an exact choice name; unknown or computed fields and bad dates are refused. Multiple-select, attachment, linked-record and collaborator cells cannot be changed here and are refused up front (`create_records` sets multiple-select on a new record; `upload_attachment` adds files). Per-row isolation; when a row fails part-way, the failed entry lists `writtenColumnIds`, `failedColumnId` and `notAttemptedColumnIds`. |
+| `duplicate_records` | Duplicate one or more existing records within the same table. Pass `viewId` (the view the source records are read through) and a `sourceRowIds` array. Reads the rows through the view (only the first 1000 rows of the view, and only rows its filters show, can be duplicated), creates new rows with the same cells and adds the linked-record cells. Attachments and collaborators are not copied (named in `skippedColumns`); computed fields recompute. Returns `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns }` (`duplicated` was `true` in 2.7.3 and earlier), plus `linkWarnings` (with `linksAdded` of `linksWanted`) / `cellWarnings` when there are any. A create that got no answer is in `failed` with `possiblyCreatedRowId`: that row may exist. |
+| `create_records` | Create one or more records in a table. Each item supplies `cellValuesByColumnId` (computed fields are read-only and must be omitted). Cells are checked against the table schema when it can be read, before sending (a select takes a choice id or an exact choice name, a multiple-select an array of those; the schema is read fresh once per call before a row is refused for an unknown field or choice). Returns created record IDs; a failing row is reported, not fatal. A row Airtable refused wrote nothing; a failed entry with `mayExist: true` (its request got no answer) carries the `rowId` that was sent, and that row may exist. |
+| `update_records` | Update primitive / single-select cells of existing records via `cellValuesByColumnId`. Cells are checked before sending: a select takes a choice id or an exact choice name; unknown or computed fields and bad dates are refused. Multiple-select, attachment, linked-record and multiple-collaborator cells cannot be changed here and are refused up front (`create_records` sets multiple-select on a new record; `upload_attachment` adds files); a single collaborator cell (one user id) is written. Per-row isolation; when a row fails part-way, the failed entry lists `writtenColumnIds`, `failedColumnId` and `notAttemptedColumnIds`, and `failedCellMayHaveBeenWritten: true` when the failing request got no answer. |
 | `upload_attachment` | Upload attachments into an attachment cell by URL — Airtable's servers fetch each URL directly (bytes are never proxied through this server). The only way to set `multipleAttachments` fields; `update_records` cannot. Appends to the cell (calling twice adds two). |
 
 Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a bare date is written as midnight UTC.
@@ -634,7 +634,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 | `update_field_config` | Update configuration of any computed field |
 | `rename_field` | Rename a field with pre-validation |
 | `delete_field` | Delete with safety guards. When other objects depend on the field nothing is deleted and the reply is a short refusal naming the dependents (`dependents`, `dependentCount`, `hint`); the raw dependency graph is returned only with `debug` |
-| `delete_fields` | Bulk-delete multiple fields in 1–2 API calls. Takes a `fields` array of `{fieldId, expectedName}` pairs; validates names before deleting. Without `force`, only the fields that really have dependents are refused, each with its own `dependents`; `force: true` overrides dependency blocks. Optional `checkpointFile` writes progress after each settled field (and when the call ends) so interrupted runs can resume. |
+| `delete_fields` | Bulk-delete multiple fields in 1–2 API calls (more when a table batch is refused and is retried field by field). Takes a `fields` array of `{fieldId, expectedName}` pairs; validates names before deleting. Without `force`, only the fields that really have dependents are refused, each with its own `dependents` (at most 5 per field, listed for the first 20 refused fields only; `dependentCount` is always complete); `force: true` overrides dependency blocks. Optional `checkpointFile` is rewritten after each field that is deleted (or fails for another reason) one by one and once when the call ends; fields refused for their dependents, and a table batch deleted in one request, are recorded when the call ends. Interrupted runs can resume from `remaining`. |
 | `duplicate_field` | Clone a field, optionally copying cell values |
 | `update_field_description` | Set or update a field's description text |
 
@@ -669,7 +669,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 |:-----|:------------|
 | `create_view_section` | Create a new sidebar section in a table |
 | `rename_view_section` | Rename a sidebar section |
-| `move_view_to_section` | Move view INTO a section, OUT to ungrouped (`targetSectionId` omitted or `null`), reorder within a section, or reorder sections among each other. At the top level sections come first, so the first position for an ungrouped view is the number of sections; a lower refused index is retried there once |
+| `move_view_to_section` | Move view INTO a section, OUT to ungrouped (`targetSectionId` omitted or `null`), reorder within a section, or reorder sections among each other. At the top level the server assumes sections come first (Airtable refused index 0 and accepted index 2; the rule itself was never recorded), so a top-level move of a view refused at an index below the number of sections is retried once at the number of sections |
 | `delete_view_section` | Destroy a section. Contained views are auto-promoted to ungrouped at the section's former position |
 
 ### Record Templates (8)
@@ -785,8 +785,8 @@ Args: {
 
 - **Destructive operations** (`delete_table`, `delete_field`, `delete_fields`, `delete_view`, `remove_extension`) include built-in safety guards
 - `delete_table`, `delete_field`, and each entry in `delete_fields` all require an `expectedName` that must match the current field name exactly — prevents accidentally deleting the wrong object after a rename
-- `delete_field` checks for downstream dependencies first; when there are any it deletes nothing and returns a short refusal (`reason`, `dependents`, `dependentCount`, `hint`; `edgeCounts` when Airtable names no dependents); set `force: true` to delete anyway
-- `delete_fields` is the preferred tool for bulk deletion (dozens to hundreds of fields). It uses Airtable's native batch endpoint, so N fields from the same table cost 1–2 API calls instead of N×3. Without `force` a field with downstream dependencies is refused on its own (the others in the call are still deleted); set `force: true` to delete even those.
+- `delete_field` checks for downstream dependencies first; when there are any it deletes nothing and returns a short refusal (`reason`, `dependents`, `dependentCount`, `hint`; when Airtable sends no list of dependents, `dependents` come from the field's dependency edges and `edgeCounts` counts them per type); set `force: true` to delete anyway
+- `delete_fields` is the preferred tool for bulk deletion (dozens to hundreds of fields). It uses Airtable's native batch endpoint, so N fields from the same table cost 1–2 API calls instead of N×3 (more when a batch is refused and is retried field by field). Without `force` a field with downstream dependencies is refused on its own (the others in the call are still deleted); set `force: true` to delete even those.
 - Formula validation is available and recommended before creating/updating formulas
 - All tools accept `debug: true` for raw response inspection
 
