@@ -899,7 +899,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
   // ── View Tools ──
   {
     name: 'create_view',
-    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list view). "timeline" worked in one call of a benchmark but was never recorded, and "levels" was never recorded.',
+    description: 'Create a new view in an Airtable table. Optionally copy configuration from an existing view. View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list view), "gantt". "timeline" worked in one call of a benchmark but was never recorded, and "levels" was never recorded. "gantt" is sent the way Airtable\'s web app sends it: the view is created, and Airtable stores a Gantt view as type "block" (that is what list_views shows), but this tool cannot configure a Gantt view, so its start and end date fields have to be chosen in Airtable itself; the reply carries a note saying so.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -909,7 +909,7 @@ REPLACING ALL CHOICES: just pass the new choices without any IDs.`,
         name: { type: 'string', description: 'Name for the new view' },
         type: {
           type: 'string',
-          description: 'View type: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list). Default: "grid".',
+          description: 'View type: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list), "gantt" (created, but its date fields cannot be set by this tool). Default: "grid".',
         },
         copyFromViewId: {
           type: 'string',
@@ -1401,17 +1401,18 @@ At the top level the server assumes the sections come first and the ungrouped vi
   },
   {
     name: 'set_view_cell_wrap',
-    description: 'Known issue (2026-12): Airtable currently refuses this request (HTTP 403) on at least grid and gallery views. Toggle whether long cell values wrap (multi-line) or truncate (single-line with ellipsis).',
+    description: 'Wrap long text in a view. shouldWrapCellValues (true to wrap, false to truncate) sets the cell-wrap setting of kanban and gallery views (recorded working on a kanban or gallery view in April 2026; Airtable refused it on a gallery view in a test on 2026-12-11). Grid views have no cell-wrap setting: for a grid view the call is refused before any request, because cell text wraps there when rows are taller (use update_view_row_height). shouldAutoWrapHeaders (true or false) wraps the header row of a view (the "Wrap headers" setting of a grid view). Pass at least one of the two; both may be given.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         appId: { type: 'string', description: 'The Airtable base/application ID' },
         viewId: { type: 'string', description: 'The view ID' },
-        shouldWrapCellValues: { type: 'boolean', description: 'true to wrap, false to truncate' },
+        shouldWrapCellValues: { type: 'boolean', description: 'true to wrap, false to truncate cell text. Not for grid views (use update_view_row_height).' },
+        shouldAutoWrapHeaders: { type: 'boolean', description: 'true to wrap the header row, false to truncate it' },
         debug: debugProp,
       },
-      required: ['appId', 'viewId', 'shouldWrapCellValues'],
+      required: ['appId', 'viewId'],
     },
   },
 
@@ -1665,14 +1666,14 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   // ── Record Write Tools ──
   {
     name: 'duplicate_records',
-    description: 'Duplicate one or more existing records within a table. Reads each source record through the given view (only the first 1000 rows of that view are visible, and only rows its filters show) and creates a new record with the same cells: every writable cell except attachments and collaborators, linked-record cells included; computed fields recompute. Returns { duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns } (duplicated was true in server 2.7.3 and earlier; skippedColumns names the columns that were not copied; linkWarnings lists link cells that could not be added to a duplicated record, with linksAdded of linksWanted links added before the failure; a failed entry with possiblyCreatedRowId is a create that got no definite answer, so that record may exist: check before duplicating it again; a link warning with lastLinkMayHaveBeenAdded: true means the link request got no definite answer, so that link may or may not have been added).',
+    description: 'Duplicate one or more existing records within a table, with the request Airtable\'s own "Duplicate record" sends: Airtable copies the record (every field it copies when you duplicate a record in its UI, attachments included), one request per record, and the copy is added to the given view. Returns { duplicated: [{ sourceRowId, newRowId }], failed: [{ sourceRowId, error, possiblyCreatedRowId? }] }, plus skippedAttachments: [{ sourceRowId, newRowId, skipped }] for any record whose attachments Airtable did not copy. A failed entry with possiblyCreatedRowId is a request that got no definite answer, so that record may exist: check before duplicating it again. Airtable\'s web app also sends the position of the copy in the view; this tool does not, so the copy lands where a new record lands (untested against Airtable).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         appId: { type: 'string', description: 'The Airtable base/application ID' },
         tableId: { type: 'string', description: 'The table ID containing the records to duplicate' },
-        viewId: { type: 'string', description: 'The view ID the source records are read through. Only the first 1000 rows of this view, and only rows its filters show, can be duplicated.' },
+        viewId: { type: 'string', description: 'The view the copies are added to.' },
         sourceRowIds: {
           type: 'array',
           description: 'Array of record IDs to duplicate (e.g. ["recXXX", "recYYY"])',
@@ -2369,7 +2370,7 @@ const handlers = {
       copyFromViewId,
     });
     return ok(
-      { created: true, viewId: result.viewId, name, type: type || 'grid' },
+      { created: true, viewId: result.viewId, name, type: type || 'grid', ...(result.note ? { note: result.note } : {}) },
       result,
       debug,
     );
@@ -2566,9 +2567,14 @@ const handlers = {
     return ok({ updated: true, viewId, colorConfig }, result, debug);
   },
 
-  async set_view_cell_wrap({ appId, viewId, shouldWrapCellValues, debug }) {
-    const result = await client.setViewCellWrap(appId, viewId, shouldWrapCellValues);
-    return ok({ updated: true, viewId, shouldWrapCellValues: !!shouldWrapCellValues }, result, debug);
+  async set_view_cell_wrap({ appId, viewId, shouldWrapCellValues, shouldAutoWrapHeaders, debug }) {
+    const result = await client.setViewWrap(appId, viewId, { shouldWrapCellValues, shouldAutoWrapHeaders });
+    return ok({
+      updated: true,
+      viewId,
+      ...('cells' in result ? { shouldWrapCellValues } : {}),
+      ...('headers' in result ? { shouldAutoWrapHeaders } : {}),
+    }, result, debug);
   },
 
   // ── Calendar ──

@@ -1,8 +1,7 @@
 import { SchemaCache } from './cache.js';
 import { formulaRefsToIds } from './formula-refs.js';
 import { isColumnVisible } from './column-visibility.js';
-import { needsDateNormalization, normalizeDateCellValue, isDateColumn, prepareCells, planDuplicateColumns, isDefiniteRefusal, isUncertainStatus } from './record-cells.js';
-import { buildCreateCells, linkRecId } from './sync/cells.js';
+import { needsDateNormalization, normalizeDateCellValue, isDateColumn, prepareCells, isDefiniteRefusal, isUncertainStatus } from './record-cells.js';
 import { randomBytes, createHash } from 'node:crypto';
 
 /**
@@ -391,11 +390,15 @@ function flattenFormatOption(value, fallback) {
   return fallback;
 }
 
-// set_view_cell_wrap sends the request recorded from the web app in April 2026 (which got 200), yet
-// Airtable answers 403 today on grid and gallery views; the cause is unknown, so the request is unchanged.
-const CELL_WRAP_403_NOTE = 'Airtable refused this request although it matches the one recorded from its web app in April 2026; the web app\'s request has probably changed since. This tool is currently not working on at least grid and gallery views.';
+// set_view_cell_wrap: updateShouldWrapCellValues was recorded working in April 2026 (kanban or gallery). A grid view
+// has no such setting (the web app, recorded 2026-12-13, wraps a grid's text through row height and its header row
+// through updateShouldAutoWrapHeaders), which is why Airtable answers 403 there.
+const CELL_WRAP_403_NOTE = 'Airtable refused this setting for this view. It does not exist on grid views, was refused on a gallery view in a test on 2026-12-11, and was recorded working in April 2026 on a kanban or gallery view.';
+const CELL_WRAP_GRID_REFUSAL = 'Grid views have no cell-wrap setting in Airtable. Cell text wraps when rows are taller: use update_view_row_height. To wrap the header row, pass shouldAutoWrapHeaders.';
+const CELL_WRAP_NEITHER = 'Pass shouldWrapCellValues, shouldAutoWrapHeaders, or both.';
 
-const GANTT_REFUSAL = 'Gantt views cannot be created by this tool yet: Airtable does not accept "gantt" as a view type in this request, and the request its web app sends for a Gantt view has not been recorded. Use type "timeline" for a timeline view.';
+// A Gantt view is created with the ordinary view/create and the internal type "block" (recorded 2026-12-13).
+const GANTT_NOTE = 'The view is created. Airtable stores a Gantt view as type "block" (that is what list_views shows), and this tool cannot configure it: choose its start and end date fields in Airtable itself.';
 
 /** Most dependents listed in one refusal; the rest are counted (`dependentsOmitted`). */
 const MAX_DEPENDENTS = 50;
@@ -519,8 +522,8 @@ function assertAirtableId(id, label = 'id') {
   }
 }
 
-/** queryRecords never reads more than this many rows of a view (its own clamp). */
-const DUPLICATE_READ_LIMIT = 1000;
+/** Most skipped-attachment entries reported per duplicated record. */
+const DUPLICATE_SKIPPED_CAP = 20;
 
 export class AirtableClient {
   constructor(auth) {
@@ -1370,17 +1373,17 @@ export class AirtableClient {
   /**
    * Create a new view in a table.
    * Verified payload: { tableId, name, type, copyFromViewId?, copyMode?, personalForUserId?, lock? }
-   * View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list).
-   * "gantt" is refused before any request: Airtable answers it with 422 "Invalid data", the request its
-   * web app sends for a Gantt view has not been recorded, and mapping it to "timeline" would silently
-   * create a different kind of view.
+   * View types: "grid", "form", "kanban", "calendar", "gallery", "timeline", "levels" (list), "gantt".
+   * "gantt" is sent as the internal type "block", as the web app does (recorded 2026-12-13); Airtable
+   * answers the public name with 422. Every other type is sent as typed, "block" included (the sync
+   * engine passes a source view's stored type). The web app then configures the Gantt through a block
+   * installation whose id it learns only from the realtime socket, so a Gantt view made here has no
+   * date fields (the result carries a `note` saying so).
    */
   async createView(appId, tableId, viewConfig) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
-    if (typeof viewConfig?.type === 'string' && viewConfig.type.trim().toLowerCase() === 'gantt') {
-      throw new Error(GANTT_REFUSAL);
-    }
+    const isGantt = typeof viewConfig?.type === 'string' && viewConfig.type.trim().toLowerCase() === 'gantt';
     // Airtable requires copyFromViewId — resolve first view if not provided
     let copyFromViewId = viewConfig.copyFromViewId || null;
     if (!copyFromViewId) {
@@ -1395,7 +1398,7 @@ export class AirtableClient {
     const payload = {
       tableId,
       name: viewConfig.name,
-      type: viewConfig.type || 'grid',
+      type: isGantt ? 'block' : (viewConfig.type || 'grid'),
       copyFromViewId,
       copyMode: copyFromViewId ? 'new' : null,
       personalForUserId: viewConfig.personalForUserId || null,
@@ -1411,7 +1414,7 @@ export class AirtableClient {
 
     this.cache.invalidate(appId);
     const data = await res.json().catch(() => ({}));
-    return { viewId, ...data };
+    return { viewId, ...data, ...(isGantt ? { note: GANTT_NOTE } : {}) };
   }
 
   /**
@@ -2117,7 +2120,64 @@ export class AirtableClient {
     return res.json();
   }
 
-  /** Toggle whether long cell values wrap or truncate. */
+  /**
+   * The type of a view from the cached schema, or null when it cannot be resolved (view not found,
+   * schema read failed). Used only to refuse a request that cannot work: a null never blocks one.
+   */
+  async _viewTypeOrNull(appId, viewId) {
+    try {
+      const data = await this.getApplicationData(appId);
+      for (const table of data?.data?.tableSchemas || data?.data?.tables || []) {
+        const match = (table.views || []).find((v) => v.id === viewId);
+        if (match) return match.type ?? null;
+      }
+    } catch { /* the type is advice, not a precondition */ }
+    return null;
+  }
+
+  /**
+   * set_view_cell_wrap: wrap cell text (`shouldWrapCellValues`) and/or the header row
+   * (`shouldAutoWrapHeaders`). At least one must be a boolean, or nothing is sent. A grid view has
+   * no cell-wrap setting, so `shouldWrapCellValues` on one is refused before any request (also when
+   * the header setting was given too). The cell-wrap request goes first, so a refusal of it means
+   * nothing was changed. Returns `{ cells?, headers? }`, the answers of the requests sent.
+   */
+  async setViewWrap(appId, viewId, { shouldWrapCellValues, shouldAutoWrapHeaders } = {}) {
+    assertAirtableId(appId, 'appId');
+    assertAirtableId(viewId, 'viewId');
+    const wantCells = typeof shouldWrapCellValues === 'boolean';
+    const wantHeaders = typeof shouldAutoWrapHeaders === 'boolean';
+    if (!wantCells && !wantHeaders) throw new Error(CELL_WRAP_NEITHER);
+    if (wantCells && (await this._viewTypeOrNull(appId, viewId)) === 'grid') throw new Error(CELL_WRAP_GRID_REFUSAL);
+    const result = {};
+    if (wantCells) result.cells = await this.setViewCellWrap(appId, viewId, shouldWrapCellValues);
+    if (wantHeaders) {
+      try {
+        result.headers = await this.setViewHeaderWrap(appId, viewId, shouldAutoWrapHeaders);
+      } catch (err) {
+        if (!wantCells) throw err;
+        const wrapped = new Error(`${err.message} (shouldWrapCellValues was already applied before this failure.)`, { cause: err });
+        if (err.code) wrapped.code = err.code;
+        throw wrapped;
+      }
+    }
+    return result;
+  }
+
+  /** Wrap the header row of a grid view (recorded from the web app 2026-12-13: updateShouldAutoWrapHeaders). */
+  async setViewHeaderWrap(appId, viewId, shouldAutoWrapHeaders) {
+    assertAirtableId(appId, 'appId');
+    assertAirtableId(viewId, 'viewId');
+    const url = `https://airtable.com/v0.3/view/${viewId}/updateShouldAutoWrapHeaders`;
+    const res = await this.auth.postForm(url, this._mutationParams({ shouldAutoWrapHeaders: !!shouldAutoWrapHeaders }, appId), appId);
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`updateShouldAutoWrapHeaders failed (${res.status}): ${errBody}`);
+    }
+    return res.json();
+  }
+
+  /** Toggle whether long cell values wrap or truncate (not on grid views: see setViewWrap). */
   async setViewCellWrap(appId, viewId, shouldWrapCellValues) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(viewId, 'viewId');
@@ -2712,21 +2772,24 @@ export class AirtableClient {
   // ─── Record Write ─────────────────────────────────────────────
 
   /**
-   * Duplicate records in the same table: read the source rows through `viewId`, create new rows
-   * with the same writable cells (createRecords), then add each row's linked-record cells
-   * (addLinkItems). The web app's own "Duplicate record" request was never recorded, so this only
-   * uses requests the client already sends (readQueries, row/create, updateArrayTypeCellByAddingItem).
+   * Duplicate records in the same table with the request Airtable's web app sends for "Duplicate
+   * record" (recorded 2026-12-13): the ordinary `row/<new id>/create` with ONE extra key,
+   * `serverShouldFillInMissingColumnsFromRowWithId` = the source record's id. Airtable itself copies every column the
+   * request leaves out, attachments included (its answer lists the attachments it skipped). One request per record, sent by
+   * `createRecords` (id generation, rate gate and the no-answer handling stay there).
    *
-   * The per-type rules are the sync engine's (sync/cells.js `buildCreateCells`) with an identity
-   * map: same table, so every choice id maps to itself. Computed columns are left out (they
-   * recompute); attachment and collaborator columns are left out and returned in `skippedColumns`.
-   * A source row whose create fails is `failed`; a link failure never undoes the row (`linkWarnings`).
+   * The web app also sends `afterOverallRowIndex` (where the copy sits in the view) and the value of
+   * the group's select cell. This sends neither: the copy then lands where a new row lands, and
+   * computing the source row's position would need a read. Leaving them out is untested against Airtable.
+   *
+   * What Airtable answers for a source id that does not exist was not recorded: whatever error comes
+   * back is that row's failure; the table is not read to check first.
    *
    * @param {string} appId
    * @param {string} tableId
-   * @param {string} viewId  the view the source rows are read through (and the new rows placed in)
+   * @param {string} viewId  the view the new rows are added to (the request's activeViewId)
    * @param {string[]} sourceRowIds
-   * @returns {Promise<{duplicated: {sourceRowId:string, newRowId:string}[], failed: {sourceRowId:string, error:string, possiblyCreatedRowId?:string}[], skippedColumns: {id:string, name:string, reason:string}[], linkWarnings?: object[], cellWarnings?: object[]}>}
+   * @returns {Promise<{duplicated: {sourceRowId:string, newRowId:string}[], failed: {sourceRowId:string, error:string, possiblyCreatedRowId?:string}[], skippedAttachments?: {sourceRowId:string, newRowId:string, skipped:object[], skippedOmitted?:number}[]}>}
    */
   async duplicateRecords(appId, tableId, viewId, sourceRowIds) {
     assertAirtableId(appId, 'appId');
@@ -2736,91 +2799,36 @@ export class AirtableClient {
     if (!Array.isArray(sourceRowIds) || sourceRowIds.length === 0) {
       throw new Error('sourceRowIds must be a non-empty array of record IDs');
     }
-
-    const table = await this.resolveTable(appId, tableId);
-    const plan = planDuplicateColumns(table.columns || table.fields || []);
-    const readIds = [...plan.copy, ...plan.links].map((c) => c.id);
-    const { summary } = await this.queryRecords(appId, tableId, viewId, {
-      columnIds: readIds.length ? readIds : undefined,
-      limit: DUPLICATE_READ_LIMIT,
-    });
-    const sourceById = new Map(summary.rows.map((r) => [r.id, r]));
-
-    // Identity id map for the sync engine's cell rules: every choice id (and field id) maps to itself.
-    const idmap = { fields: {}, records: {} };
-    for (const c of plan.copy) {
-      const choices = {};
-      for (const [key, ch] of Object.entries(c.typeOptions?.choices || {})) { const id = ch?.id ?? key; choices[id] = id; }
-      idmap.fields[c.id] = { destFld: c.id, choices };
+    if (sourceRowIds.some((id) => typeof id !== 'string' || id.length === 0)) {
+      throw new Error('sourceRowIds must contain only record IDs (non-empty strings)');
     }
 
-    const failed = [];
-    const cellWarnings = [];
-    const toCreate = [];
-    sourceRowIds.forEach((sourceRowId, index) => {
-      const source = sourceById.get(sourceRowId);
-      if (!source) {
-        failed.push({
-          sourceRowId,
-          error: `Source row not found in view ${viewId}: reads see only the first ${DUPLICATE_READ_LIMIT} rows of a view, and only the rows its filters show. Pass a view that shows this row.`,
-        });
-        return;
-      }
-      const warnings = [];
-      const cells = buildCreateCells(plan.copy, source.fields, idmap, warnings, sourceRowId);
-      for (const w of warnings) cellWarnings.push({ sourceRowId, message: w.message });
-      toCreate.push({ cellValuesByColumnId: cells, sourceKey: index, source });
-    });
+    const res = await this.createRecords(
+      appId, tableId,
+      sourceRowIds.map((id, index) => ({ cellValuesByColumnId: {}, sourceKey: index, copyFromRowId: id })),
+      { viewId },
+    );
 
     const duplicated = [];
-    const linkWarnings = [];
-    if (toCreate.length > 0) {
-      const res = await this.createRecords(
-        appId, tableId,
-        toCreate.map(({ cellValuesByColumnId, sourceKey }) => ({ cellValuesByColumnId, sourceKey })),
-        { viewId },
-      );
-      for (const f of res.failed) {
-        // A create that got no answer may have made the row: hand the caller its id (the error text says so).
-        failed.push({ sourceRowId: sourceRowIds[f.sourceKey], error: f.error, ...(f.mayExist ? { possiblyCreatedRowId: f.rowId } : {}) });
-      }
-      for (const c of res.created) {
-        const sourceRowId = sourceRowIds[c.sourceKey];
-        duplicated.push({ sourceRowId, newRowId: c.rowId });
-        const source = toCreate.find((t) => t.sourceKey === c.sourceKey).source;
-        for (const col of plan.links) {
-          const items = (Array.isArray(source.fields[col.id]) ? source.fields[col.id] : [])
-            .map((elem) => {
-              const foreignRowId = linkRecId(elem);
-              if (!foreignRowId) return null;
-              const name = elem && typeof elem === 'object' ? elem.foreignRowDisplayName : null;
-              return { foreignRowId, foreignRowDisplayName: typeof name === 'string' ? name : '' };
-            })
-            .filter(Boolean);
-          if (items.length === 0) continue;
-          let res2;
-          try {
-            res2 = await this.addLinkItems(appId, c.rowId, col.id, items);
-          } catch (err) {
-            res2 = { ok: false, error: String(err?.message || err) };
-          }
-          if (!res2.ok) {
-            const partial = Number.isInteger(res2.added)
-              ? { linksAdded: res2.added, linksWanted: items.length }
-              : {};
-            let error = partial.linksWanted !== undefined
-              ? `${res2.error} (${res2.added} of ${items.length} links were added before the failure.)`
-              : res2.error;
-            if (res2.uncertain) error += ' The last link request got no definite answer, so the next link may or may not have been added.';
-            linkWarnings.push({ sourceRowId, newRowId: c.rowId, fieldId: col.id, fieldName: col.name || col.id, error, ...partial, ...(res2.uncertain ? { lastLinkMayHaveBeenAdded: true } : {}) });
-          }
-        }
+    const skippedAttachments = [];
+    for (const c of res.created) {
+      const sourceRowId = sourceRowIds[c.sourceKey];
+      duplicated.push({ sourceRowId, newRowId: c.rowId });
+      if (Array.isArray(c.skippedAttachments) && c.skippedAttachments.length > 0) {
+        const entry = { sourceRowId, newRowId: c.rowId, skipped: c.skippedAttachments.slice(0, DUPLICATE_SKIPPED_CAP) };
+        if (c.skippedAttachments.length > DUPLICATE_SKIPPED_CAP) entry.skippedOmitted = c.skippedAttachments.length - DUPLICATE_SKIPPED_CAP;
+        skippedAttachments.push(entry);
       }
     }
+    // A create that got no answer may have made the row: hand the caller its id (the error text says so).
+    const failed = res.failed.map((f) => ({
+      sourceRowId: sourceRowIds[f.sourceKey],
+      error: f.error,
+      ...(f.mayExist ? { possiblyCreatedRowId: f.rowId } : {}),
+    }));
 
-    const result = { duplicated, failed, skippedColumns: plan.skipped };
-    if (linkWarnings.length > 0) result.linkWarnings = linkWarnings;
-    if (cellWarnings.length > 0) result.cellWarnings = cellWarnings;
+    const result = { duplicated, failed };
+    if (skippedAttachments.length > 0) result.skippedAttachments = skippedAttachments;
     return result;
   }
 
@@ -2965,7 +2973,11 @@ export class AirtableClient {
    *
    * @param {string} appId
    * @param {string} tableId
-   * @param {{cellValuesByColumnId: object, sourceKey?: string}[]} rows
+   * @param {{cellValuesByColumnId: object, sourceKey?: string, copyFromRowId?: string}[]} rows
+   *   `copyFromRowId` (duplicate_records only): the id of a record in the same table; sent as
+   *   `serverShouldFillInMissingColumnsFromRowWithId`, so Airtable fills every column the row leaves out from that record. The
+   *   answer is then read and a created entry carries `skippedAttachments` (what Airtable did not copy) when it lists any.
+   *   A row without the key sends and reads exactly what it always did.
    * @param {{viewId?: string, gate?: Function, validate?: boolean}} [opts]
    *   `validate` (the create_records tool sets it; the sync engine does not): read the table schema
    *   and check every cell of a row with `prepareCells` before the row's request. A row that fails a
@@ -2976,7 +2988,7 @@ export class AirtableClient {
    *   (a status below 500) carries neither: nothing was created.
    *   With `validate`, a row refused for an unknown column or a select value that is no choice is checked
    *   once more against a fresh schema (one fresh read per call, none when every row passes).
-   * @returns {Promise<{created: {rowId:string, sourceKey:any}[], failed: {sourceKey:any, error:string, rowId?:string, mayExist?:true}[]}>}
+   * @returns {Promise<{created: {rowId:string, sourceKey:any, skippedAttachments?:object[]}[], failed: {sourceKey:any, error:string, rowId?:string, mayExist?:true}[]}>}
    */
   async createRecords(appId, tableId, rows, { viewId, gate, validate = false } = {}) {
     assertAirtableId(appId, 'appId');
@@ -3029,6 +3041,7 @@ export class AirtableClient {
       }
       const payload = { tableId, cellValuesByColumnId: cells };
       if (activeViewId) payload.activeViewId = activeViewId;
+      if (row.copyFromRowId) payload.serverShouldFillInMissingColumnsFromRowWithId = row.copyFromRowId;
       const url = `https://airtable.com/v0.3/row/${rowId}/create`;
       try {
         const res = await g(() => this.auth.postForm(url, this._mutationParams(payload, appId), appId));
@@ -3048,7 +3061,14 @@ export class AirtableClient {
           }
           continue;
         }
-        created.push({ rowId, sourceKey: row.sourceKey ?? null });
+        const entry = { rowId, sourceKey: row.sourceKey ?? null };
+        if (row.copyFromRowId) {
+          // The answer of a duplicate lists the attachments Airtable did not copy; an unreadable body does not undo the create.
+          const answer = await res.json().catch(() => null);
+          const skipped = answer?.data?.skippedAttachments;
+          if (Array.isArray(skipped) && skipped.length > 0) entry.skippedAttachments = skipped;
+        }
+        created.push(entry);
       } catch (err) {
         const text = String(err?.message || err);
         if (isDefiniteRefusal(err)) {

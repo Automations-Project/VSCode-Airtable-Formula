@@ -298,32 +298,3 @@ export function recordWriteHint(failed) {
   const parts = [forbiddenHint(failed), partial ? PARTIAL_WRITE_HINT : null, maybe ? MAYBE_WRITTEN_HINT : null, created ? MAYBE_CREATED_HINT : null].filter(Boolean);
   return parts.length ? parts.join(' ') : null;
 }
-
-// ── Which columns duplicate_records can copy ────────────────────────────────────────────────
-
-/**
- * Split a table's columns for duplicate_records. Computed columns are dropped silently (they
- * recompute); attachment and collaborator columns are left out and NAMED in `skipped`; link
- * columns are copied through addLinkItems after the create (`links`); everything else is copied
- * in the create request (`copy`).
- * @param {object[]} columns
- * @returns {{copy: object[], links: object[], skipped: {id: string, name: string, reason: string}[]}}
- */
-export function planDuplicateColumns(columns) {
-  const copy = [];
-  const links = [];
-  const skipped = [];
-  for (const c of columns || []) {
-    if (isComputedType(c.type)) continue;
-    if (ATTACHMENT_TYPES.has(c.type)) {
-      skipped.push({ id: c.id, name: c.name || c.id, reason: 'attachment cells are not copied (add the files again with upload_attachment)' });
-    } else if (COLLABORATOR_TYPES.has(c.type)) {
-      skipped.push({ id: c.id, name: c.name || c.id, reason: 'collaborator cells are not copied' });
-    } else if (LINK_TYPES.has(c.type)) {
-      links.push(c);
-    } else {
-      copy.push(c);
-    }
-  }
-  return { copy, links, skipped };
-}

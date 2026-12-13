@@ -16,7 +16,7 @@ import { existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { coercePass1Cell, partitionLinkValue, linkRecId, coerceMappedValue, buildCreateCells, ARRAY_CELL_TYPES } from './cells.js';
 
-// buildCreateCells moved to cells.js (pure, shared with the duplicate_records tool); tests import it from here.
+// buildCreateCells lives in cells.js (pure, no I/O); tests import it from here.
 export { buildCreateCells };
 import { resolvePolicy, validateFieldMappings } from './policy.js';
 import { withRetry, createLimiter } from './ratelimit.js';
