@@ -202,6 +202,8 @@ daemon and let it restart from the environment you want.
 | `direct-login` | Replays Airtable's email + password login over HTTP, with no browser. Not for SSO / Google accounts | Email, password and, for a 2FA account, the TOTP secret (the base32 text code shown when 2FA was set up, not a 6-digit code) |
 | `byo` | Uses a session cookie you copy from a signed-in browser, with no browser; the CSRF token is scraped for you | The `Cookie` header string, and optionally the CSRF token |
 
+**Getting the cookie and the CSRF token for `byo`.** In a browser where you are signed in to Airtable, open the developer tools, go to the Network tab, select any request to `airtable.com` and copy the whole value of its `cookie` request header: that is the `Cookie` header string. For the CSRF token, view the source of `https://airtable.com/` in the same browser and copy the value that follows `"csrfToken":"`. Supplying the token yourself matters on a machine where Airtable's bot protection challenges page requests: with it, `byo` requests no page at all, only the JSON API. The cookie is your whole Airtable session, so treat it like a password; it stops working when Airtable ends that session (for example when you sign out in that browser), and the server then reports `BYO_CREDENTIALS_EXPIRED`.
+
 ### Where credentials come from
 
 For `direct-login` and `byo` the server looks in these places, in this order, and uses the first that has what it needs (`direct-login` decides field by field):
