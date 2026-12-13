@@ -71,6 +71,17 @@ changes. A daemon with the switch off checks at its start whether a session save
   the save is the upgrade). The POSIX owner and permission checks of the file, and the macOS and Linux secret-store
   slot, have been run by CI only. Tested against fakes only; nothing was run against a live Airtable account.
 
+### Fixed — direct-login: a request that got no answer no longer causes a login (2026-12-13)
+
+In `direct-login` mode a request that got no answer from Airtable (a timeout, a network error) used to make the server
+log in again, up to three times for one call. Frequent logins are what Airtable's bot protection challenges, and a
+request that got no answer says nothing about the session. Now the server checks the session it has with one request
+and logs in only when Airtable refuses that session (a 401, a repeated 403 or another 4xx other than 408 and 429); if
+the check is accepted the session is kept and the call is retried, and if the check gets no answer either, the call
+fails with `SESSION_INVALID: the request got no answer and the session could not be checked (…)`, the session is kept and
+no login is attempted. This applies when `AIRTABLE_SESSION_CACHE` is off and when it is on with nothing saved; with a
+saved session the opt-in cache already did exactly this and is unchanged. The login limits and waits are not touched.
+
 ### Fixed — the daemon's port search no longer gives up after five browser-blocked ports (2026-12-13)
 
 `listenAvoidingBlockedPorts` retried an automatic port at most five times when the one it got was on the browser-blocked

@@ -34,6 +34,14 @@ when a daemon that another app started has a different value (direct-login mode 
 from the editor removes the saved session when the editor has the setting off), and never restarts it for that.
 Signing out also removes the saved session; the sign-out warning names it when it could not be removed.
 
+### Fixed — the bundled MCP server no longer logs in again after a request that got no answer (2026-12-13)
+
+In `direct-login` mode a request that got no answer from Airtable (a timeout, a network error) used to make the server
+log in again, up to three times for one call. Frequent logins are what Airtable's bot protection challenges. The server
+now checks the session it has with one request and logs in only when Airtable refuses that session; if that check gets
+no answer either, the call fails with `SESSION_INVALID: the request got no answer and the session could not be checked (…)`,
+the session is kept and no login is attempted. The login limits and waits are not touched.
+
 ### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
 
 When Airtable's bot protection challenged `GET /login`, the bundled MCP server set a wait but kept it only in the memory
