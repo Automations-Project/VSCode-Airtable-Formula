@@ -13,6 +13,9 @@ import { isProfileLockError, killProfileHolders } from './profile-lock.js';
 import { PageScheduler } from './page-scheduler.js';
 import { killProfileBrowserTree } from './process-tree.js';
 import { SESSION_USER_ID_IN_HTML, probeFailureReason } from './session-user.js';
+import {
+  sessionCacheMode, loadCachedSession, saveCachedSession, deleteCachedSession, noteSessionNotSaved, normalizeEmail,
+} from './session-cache.js';
 
 /** Generate a page-load-id (pgl + 13 base36 chars) using crypto, not Math.random. */
 function genPageLoadId() {
@@ -220,6 +223,24 @@ export class AirtableAuth {
       budget: createLoginBudget({ configDir: this.configDir, now: this._now }),
     });
     this._loginInFlight = null;
+    // Opt-in saved session (AIRTABLE_SESSION_CACHE, direct-login only; see session-cache.js). Memory only:
+    // what `status` reports, the single-flight of _mintDirectSession, and the normalized e-mail of the
+    // credential set the last guarded login really used (a saved session is bound to that account).
+    this._mintInFlight = null;
+    this._sessionCacheState = { state: 'none', reason: null };
+    this._lastLoginEmail = null;
+  }
+
+  /**
+   * What the saved-session cache did in THIS process, for `status`: { mode, state, reason }. Memory only,
+   * starts no OS tool. `state`: 'off' | 'none' (on, nothing happened yet) | 'restored' (running on a saved
+   * session, no login made) | 'saved' (logged in and saved) | 'not-saved' (logged in, the save did not
+   * happen; `reason` is a code). Browser and byo modes ignore the switch.
+   */
+  getSessionCacheState() {
+    const mode = this._authMode === 'direct-login' ? sessionCacheMode() : 'off';
+    if (mode === 'off') return { mode: 'off', state: 'off', reason: null };
+    return { mode, state: this._sessionCacheState.state, reason: this._sessionCacheState.reason };
   }
 
   /**
@@ -374,6 +395,7 @@ export class AirtableAuth {
     // Concurrent callers (init + a records-job recovery) share one attempt.
     if (this._loginInFlight) return this._loginInFlight;
     const attempt = (async () => {
+      this._lastLoginEmail = null;
       let credentials;
       try {
         await refreshStaleStoredCredentials();
@@ -390,6 +412,7 @@ export class AirtableAuth {
       try {
         const minted = await this._directLogin({ credentials });
         this._loginGuard.recordSuccess(key);
+        this._lastLoginEmail = normalizeEmail(credentials?.email) || null;
         return minted;
       } catch (err) {
         this._loginGuard.recordFailure(key, err);
@@ -401,6 +424,136 @@ export class AirtableAuth {
     const done = () => { if (this._loginInFlight === attempt) this._loginInFlight = null; };
     attempt.then(done, done);
     return attempt;
+  }
+
+  /**
+   * Get a direct-login session: a saved one when the opt-in cache has one that Airtable still accepts,
+   * otherwise a login (always through _loginGuarded, which stays the only caller of directLogin). Restoring
+   * a saved session is NOT a login: the guard is not consulted and login-guard.json is not touched, which
+   * is the point of the feature (a saved session works while the guard would refuse a login).
+   *
+   * `refusedCookie`: the cookie Airtable just refused (a 401 or a persisting 403 on an API call). A saved
+   * copy of exactly that session is deleted without a probe; a different saved session is probed and adopted.
+   * With the switch off this is `_loginGuarded()` and nothing else.
+   */
+  _mintDirectSession({ refusedCookie = null } = {}) {
+    if (this._mintInFlight) return this._mintInFlight;
+    const attempt = this._mintDirectSessionOnce(refusedCookie);
+    this._mintInFlight = attempt;
+    const done = () => { if (this._mintInFlight === attempt) this._mintInFlight = null; };
+    attempt.then(done, done);
+    return attempt;
+  }
+
+  async _mintDirectSessionOnce(refusedCookie) {
+    const mode = sessionCacheMode();
+    if (mode === 'off') return this._loginGuarded();
+
+    let email = null;
+    try {
+      await refreshStaleStoredCredentials();
+      email = normalizeEmail((await resolveCredentialsWithGrace({}))?.email) || null;
+    } catch { /* no credentials: nothing to bind a saved session to; the login says what is missing */ }
+
+    const cached = email ? await loadCachedSession({ configDir: this.configDir, mode, email }) : null;
+    if (cached) {
+      const saved = cached.session;
+      if (refusedCookie && saved.cookieHeader === refusedCookie) {
+        // Airtable just refused exactly this session: drop it without asking again.
+        console.error('[auth] the saved session is no longer accepted; logging in again.');
+        await deleteCachedSession({ configDir: this.configDir });
+      } else {
+        const verdict = await this._probeSavedSession(saved);
+        if (verdict === 'ok') {
+          this._sessionCacheState = { state: 'restored', reason: null };
+          console.error('[auth] direct-login: reusing the saved session (no login).');
+          return { cookieHeader: saved.cookieHeader, csrfToken: saved.csrfToken, userId: saved.userId };
+        }
+        if (verdict === 'refused') {
+          console.error('[auth] the saved session is no longer accepted; logging in again.');
+          await deleteCachedSession({ configDir: this.configDir });
+        } else {
+          // Not answered: neither a refusal nor proof it works. Keep it, and do not log in on a guess.
+          const err = new Error(
+            `SESSION_INVALID: the saved session could not be checked (${this._probeDetail(saved)}) — it was kept and no login was attempted; try again shortly.`,
+          );
+          err.sessionCacheUnchecked = true;
+          throw err;
+        }
+      }
+    }
+
+    const minted = await this._loginGuarded();
+    await this._saveSession(minted, mode);
+    return minted;
+  }
+
+  /**
+   * ONE `GET /v0.3/getUserProperties` with the saved session's cookie and csrf (a JSON route, not
+   * bot-protected; a cookieless caller gets 401). 2xx -> 'ok', 401 -> 'refused'; a 403 is retried once after
+   * about a second (a throttle looks the same) and then 2xx -> 'ok', 401 or 403 -> 'refused'; anything else
+   * (no answer, a throw, 429, 5xx) -> 'unknown'. `this._credentials` is put back whatever the verdict.
+   */
+  async _probeSavedSession(session) {
+    const previous = this._credentials;
+    const send = async () => {
+      this._credentials = { cookieHeader: session.cookieHeader, csrfToken: session.csrfToken, userId: session.userId };
+      try {
+        return await this._rawApiCall('GET', '/v0.3/getUserProperties');
+      } catch (err) {
+        return { status: 0, body: '', error: String(err?.message ?? err) };
+      }
+    };
+    const accepted = (r) => r.status >= 200 && r.status < 300 && !r.error;
+    try {
+      let r = await send();
+      this._lastProbe = r;
+      if (accepted(r)) return 'ok';
+      if (r.status === 401) return 'refused';
+      if (r.status !== 403) return 'unknown';
+      await this._rlSleep(1000 + Math.floor(Math.random() * 500));
+      r = await send();
+      this._lastProbe = r;
+      if (accepted(r)) return 'ok';
+      return r.status === 401 || r.status === 403 ? 'refused' : 'unknown';
+    } finally {
+      this._credentials = previous;
+    }
+  }
+
+  /** The answer to the last probe, as text for an error (never the cookie or the csrf token). */
+  _probeDetail(session) {
+    const r = this._lastProbe ?? {};
+    let text = r.status === 0
+      ? `airtable.com could not be reached, a network/TLS/proxy failure and not an expired login: ${sessionErrorDetail(r)}`
+      : `Airtable answered ${r.status}: ${sessionErrorDetail(r)}`;
+    for (const secret of [session?.cookieHeader, session?.csrfToken]) {
+      if (typeof secret === 'string' && secret.length > 0) text = text.split(secret).join('[redacted]');
+    }
+    return text;
+  }
+
+  /** Save the session a login just minted, bound to the account that logged in. Never throws, never prints a value. */
+  async _saveSession(minted, mode) {
+    try {
+      const email = this._lastLoginEmail;
+      const result = email
+        ? await saveCachedSession({
+          configDir: this.configDir,
+          mode,
+          session: { email, cookieHeader: minted?.cookieHeader, csrfToken: minted?.csrfToken ?? null, userId: minted?.userId ?? null },
+        })
+        : { saved: false, reason: 'NO_ACCOUNT' }; // an injected login that brought no credentials
+      if (result.saved) {
+        this._sessionCacheState = { state: 'saved', reason: null };
+        console.error(`[auth] session saved (${result.backend === 'file' ? 'private file' : 'secret store'}).`);
+      } else {
+        this._sessionCacheState = { state: 'not-saved', reason: result.reason };
+        noteSessionNotSaved({ reason: result.reason, mode });
+      }
+    } catch {
+      this._sessionCacheState = { state: 'not-saved', reason: 'SAVE_FAILED' };
+    }
   }
 
   /** True once the circuit-breaker has latched (every subsequent _apiCall short-circuits). */
@@ -663,7 +816,7 @@ export class AirtableAuth {
    */
   async _doInitDirectLogin() {
     console.error('[auth] AIRTABLE_AUTH_MODE=direct-login — browser-free login via impit + TOTP (no browser).');
-    this._credentials = await this._loginGuarded();
+    this._credentials = await this._mintDirectSession();
     this.csrfToken = this._credentials?.csrfToken ?? null;
     this.userId = this._credentials?.userId ?? null;
     this.isLoggedIn = true;
@@ -899,8 +1052,12 @@ export class AirtableAuth {
    * Sets _initPromise atomically so that if a separate init() call arrives
    * mid-recovery, it will await the SAME _doInit() rather than kick off its
    * own Chromium launch.
+   *
+   * `refused`: Airtable ANSWERED that the session is not accepted (401, a persisting 403). false when
+   * there was no HTTP answer (a network error, a thrown request): the session may be perfectly good, and
+   * with the saved-session cache on it is probed and kept rather than replaced by a login.
    */
-  async _recoverSession() {
+  async _recoverSession({ refused = true } = {}) {
     if (this._recovering) return;
     this._recovering = true;
     try {
@@ -931,14 +1088,16 @@ export class AirtableAuth {
       // flow to mint fresh cookies/csrf.
       if (this._authMode === 'direct-login') {
         console.error('[auth] direct-login session rejected. Re-running login for fresh cookies...');
+        const refusedCookie = refused ? (this._credentials?.cookieHeader ?? null) : null;
         this.isLoggedIn = false;
         try {
-          this._credentials = await this._loginGuarded();
+          this._credentials = await this._mintDirectSession({ refusedCookie });
         } catch (err) {
           // A guard error (LOGIN_BACKOFF / CREDENTIALS_REJECTED / LOGIN_CHALLENGED) or a
           // classified login failure already says what happened and what to do; burying it
-          // in SESSION_INVALID would hide its code and its instruction.
-          if (err?.loginFailureKind || GUARD_ERROR_CODES.has(err?.code)) throw err;
+          // in SESSION_INVALID would hide its code and its instruction. The same goes for
+          // a saved session that could not be checked (it is already a SESSION_INVALID).
+          if (err?.sessionCacheUnchecked || err?.loginFailureKind || GUARD_ERROR_CODES.has(err?.code)) throw err;
           throw new Error(`SESSION_INVALID: direct-login refresh failed — ${err.message}`);
         }
         this.csrfToken = this._credentials?.csrfToken ?? null;
@@ -1210,7 +1369,7 @@ export class AirtableAuth {
               throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive failures across recoveries (page.evaluate) — ${this._reauthAdvice(true)} and retry.${this._breakerNote()}`);
             }
             console.error(`[auth] page.evaluate failed: ${evalError.message}. Recovering... (streak ${this._recoveryStreak})`);
-            await this._recoverSession();
+            await this._recoverSession({ refused: false }); // no HTTP answer: not a refusal
             attempt++;
             continue;
           }
@@ -1256,7 +1415,7 @@ export class AirtableAuth {
               throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive 403s that did not clear after re-authentication — the login has expired or been blocked. ${this._reauthAdvice()} and retry.${this._breakerNote()}${this._lastTripBody ? `\nAirtable's last response body: ${this._lastTripBody}` : ''}`);
             }
             console.error(`[auth] 403 persisted after backoff (${this._authMode}) — re-authenticating on the same session (streak ${this._recoveryStreak})...`);
-            await this._recoverSession();
+            await this._recoverSession({ refused: true });
             attempt++;
             continue;
           }
@@ -1293,7 +1452,8 @@ export class AirtableAuth {
             throw new Error(`SESSION_INVALID: ${this._recoveryStreak} consecutive auth failures (status=${result.status}) across recoveries — the Airtable login has expired or been blocked. ${this._reauthAdvice()} and retry.${this._breakerNote()}${result.error ? `\nTransport error (status=0 means no HTTP response — network/TLS/proxy, not an expired login): ${result.error}` : ''}`);
           }
           console.error(`[auth] API call failed (status=${result.status}, error=${result.error || 'none'}). Recovering... (streak ${this._recoveryStreak})`);
-          await this._recoverSession();
+          // A 401 is Airtable's answer; a transport error (status 0) is no answer at all.
+          await this._recoverSession({ refused: result.status === 401 && !result.error });
           attempt++;
           continue;
         }

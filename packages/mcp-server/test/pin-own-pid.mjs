@@ -17,3 +17,8 @@ if (!globalThis[slot]) {
   globalThis[slot] = real;
   Object.defineProperty(process, 'pid', { ...real, value: PINNED_OWN_PID });
 }
+
+// The saved-session cache is opt-in through AIRTABLE_SESSION_CACHE. A developer who has it set in their
+// shell must not have the suite read or write their real saved session or secret store: every test runs
+// with it off, and a test that wants it on sets it itself, over a fake store (test/fake-session-store.js).
+delete process.env.AIRTABLE_SESSION_CACHE;
