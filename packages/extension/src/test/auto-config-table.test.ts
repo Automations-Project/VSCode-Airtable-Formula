@@ -377,6 +377,19 @@ describe('Update merges into our entry; it never drops a user key', () => {
     });
   });
 
+  it("AIRTABLE_SESSION_CACHE is one of our env keys: an entry of ours whose setting went back to off loses it, a new value replaces it", async () => {
+    const row = MCP_CLIENT_BY_ID.cursor;
+    detect(row);
+    const withCache = { ...ourEnv(), AIRTABLE_SESSION_CACHE: 'file', HTTPS_PROXY: 'http://proxy:8080' };
+    write(fileOf(row), JSON.stringify({ mcpServers: { 'airtable-user-mcp': { command: 'node', args: [deps.launcher.script], env: withCache } } }, null, 2) + '\n');
+    await configureMcpForIde('cursor', '/unused', ours(), deps); // the setting is off again: ours() carries no key
+    expect(parse(fs.readFileSync(fileOf(row), 'utf8')).mcpServers['airtable-user-mcp'].env)
+      .toEqual({ ...ourEnv(), HTTPS_PROXY: 'http://proxy:8080' });
+    const on = { ...ours(), env: { ...ourEnv(), AIRTABLE_SESSION_CACHE: 'secret-store' } };
+    await configureMcpForIde('cursor', '/unused', on, deps);
+    expect(parse(fs.readFileSync(fileOf(row), 'utf8')).mcpServers['airtable-user-mcp'].env.AIRTABLE_SESSION_CACHE).toBe('secret-store');
+  });
+
   it("OpenCode: main's command-string entry becomes the V1 shape; the user's env keys move to environment, enabled: false stays", async () => {
     const row = MCP_CLIENT_BY_ID.opencode;
     detect(row);

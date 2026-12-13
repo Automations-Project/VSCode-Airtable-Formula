@@ -69,6 +69,7 @@ void _ideIdsMatchType;
 const AI_SKILL_STATUSES = ['installed', 'outdated', 'missing', 'unsupported'] as const;
 const AI_SKILL_CLIENT_STATUSES = ['installed', 'outdated', 'missing', 'absent'] as const;
 const SKILL_SCOPES = ['global', 'project'] as const;
+const SESSION_CACHE_MODES = ['off', 'secret-store', 'file'] as const;
 const AUTH_STATUSES = [
   'unknown',
   'checking',
@@ -384,6 +385,7 @@ function isSettingsSnapshot(input: unknown): input is SettingsSnapshot {
         'httpClient',
         'useDaemon',
         'persistCredentials',
+        'sessionCache',
         'browserIdleParkMinutes',
       ],
     )
@@ -396,6 +398,7 @@ function isSettingsSnapshot(input: unknown): input is SettingsSnapshot {
     || !isOneOf(input.mcp.httpClient, ['fetch', 'impit'])
     || typeof input.mcp.useDaemon !== 'boolean'
     || typeof input.mcp.persistCredentials !== 'boolean'
+    || !isOneOf(input.mcp.sessionCache, SESSION_CACHE_MODES)
     || !isIntegerInRange(input.mcp.browserIdleParkMinutes, 0, 525_600)
   ) {
     return false;
@@ -662,6 +665,9 @@ function isWebviewSettingChange(input: unknown): input is WebviewSettingChange {
     case 'mcp.httpClient':
       return hasExactKeys(input, ['key', 'value'])
         && isOneOf(input.value, ['fetch', 'impit']);
+    case 'mcp.sessionCache':
+      return hasExactKeys(input, ['key', 'value'])
+        && isOneOf(input.value, SESSION_CACHE_MODES);
     case 'mcp.serverSource':
       return hasExactKeys(input, ['key', 'value'])
         && isOneOf(input.value, ['bundled', 'npx']);

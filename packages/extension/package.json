@@ -407,6 +407,22 @@
           "default": false,
           "description": "Also keep your Airtable credentials in the operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service) so the MCP daemon can log in when this editor is closed. Off: they are only sent to a running daemon, in memory. Used by the byo and direct-login auth modes."
         },
+        "airtableFormula.mcp.sessionCache": {
+          "scope": "machine",
+          "type": "string",
+          "default": "off",
+          "enum": [
+            "off",
+            "secret-store",
+            "file"
+          ],
+          "enumDescriptions": [
+            "Nothing is saved. Every new server process logs in again.",
+            "Saved in the operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service). Nothing is saved on a machine without one.",
+            "The secret store when this machine has one; otherwise a file in ~/.airtable-user-mcp that only your user account can read."
+          ],
+          "description": "Keep the Airtable login session for the MCP server, so a restarted or updated server reuses it and does not log in again (direct-login mode only; fewer logins mean fewer bot-protection challenges). The session is a cookie that gives access to your Airtable account until Airtable ends it, and any program running as you can read it. Turning this off removes the saved session the next time the daemon starts; signing out removes it at once. Takes effect on the next daemon/server restart."
+        },
         "airtableFormula.mcp.daemonPort": {
           "scope": "machine",
           "type": "number",

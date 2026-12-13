@@ -721,6 +721,64 @@ describe('Outcome status regions stay in the accessibility tree', () => {
   });
 });
 
+describe('Keep the login session', () => {
+  const select = () => within(account()).getByRole('combobox', { name: 'Keep the login session' });
+
+  it('is a three-way select in the Connection group, off by default', () => {
+    render(<Settings navigate={vi.fn()} />);
+
+    expect(select()).toHaveValue('off');
+    expect(within(within(account()).getByRole('group', { name: 'Connection' })).getByRole('combobox', { name: 'Keep the login session' })).toBe(select());
+    expect(within(select()).getAllByRole('option').map(o => [o.getAttribute('value'), o.textContent])).toEqual([
+      ['off', 'Off'],
+      ['secret-store', 'Secret store'],
+      ['file', 'Secret store, or a private file'],
+    ]);
+  });
+
+  it('says what it does and what it risks, without claiming the saved session is protected', () => {
+    render(<Settings navigate={vi.fn()} />);
+
+    expect(select()).toHaveAccessibleDescription(/direct login mode only/);
+    expect(select()).toHaveAccessibleDescription(/any program running as you can read it/);
+    expect(select()).toHaveAccessibleDescription(/removes it the next time the daemon starts; signing out removes it at once/);
+    expect(select()).not.toHaveAccessibleDescription(/protect|safe|secure from|login limit|bypass|reset/i);
+  });
+
+  it.each(['secret-store', 'file'] as const)('reflects %s from the snapshot', (sessionCache) => {
+    seed({ settings: { mcp: { sessionCache } } });
+    render(<Settings navigate={vi.fn()} />);
+
+    expect(select()).toHaveValue(sessionCache);
+  });
+
+  it('stays available in every connection mode, so it can always be switched off', () => {
+    for (const authMode of ['browser', 'byo', 'direct-login'] as const) {
+      seed({ settings: { mcp: { authMode, sessionCache: 'file' } } });
+      const view = render(<Settings navigate={vi.fn()} />);
+      expect(select(), authMode).toHaveValue('file');
+      view.unmount();
+    }
+  });
+
+  it.each(['secret-store', 'file'] as const)('sends the setting change when %s is chosen', async (value) => {
+    const user = userEvent.setup();
+    render(<Settings navigate={vi.fn()} />);
+
+    await user.selectOptions(select(), value);
+    expect(posted('setting:change').at(-1)!.change).toEqual({ key: 'mcp.sessionCache', value });
+  });
+
+  it('sends off when it is switched back', async () => {
+    const user = userEvent.setup();
+    seed({ settings: { mcp: { sessionCache: 'file' } } });
+    render(<Settings navigate={vi.fn()} />);
+
+    await user.selectOptions(select(), 'off');
+    expect(posted('setting:change').at(-1)!.change).toEqual({ key: 'mcp.sessionCache', value: 'off' });
+  });
+});
+
 describe('Keep credentials for the daemon', () => {
   const TITLE = 'Keep credentials for the daemon';
   const toggle = () => within(account()).getByRole('switch', { name: TITLE });

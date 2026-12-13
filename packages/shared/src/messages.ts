@@ -25,6 +25,7 @@ export type WebviewSettingChange =
   | { key: 'mcp.persistCredentials'; value: boolean }
   | { key: 'mcp.authMode'; value: 'browser' | 'byo' | 'direct-login' }
   | { key: 'mcp.httpClient'; value: 'fetch' | 'impit' }
+  | { key: 'mcp.sessionCache'; value: 'off' | 'secret-store' | 'file' }
   | { key: 'mcp.serverSource'; value: 'bundled' | 'npx' }
   | { key: 'mcp.daemonPort'; value: number }
   | { key: 'mcp.browserIdleParkMinutes'; value: number }

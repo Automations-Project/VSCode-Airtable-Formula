@@ -27,6 +27,12 @@ const AUTH_MODES = [
   { value: 'direct-login', label: 'Direct login (no browser)' },
 ] as const;
 
+const SESSION_CACHE_MODES = [
+  { value: 'off', label: 'Off' },
+  { value: 'secret-store', label: 'Secret store' },
+  { value: 'file', label: 'Secret store, or a private file' },
+] as const;
+
 const INTERVAL_PRESETS = [1, 4, 8, 12, 24, 48, 168];
 
 function hoursLabel(hours: number): string {
@@ -381,6 +387,13 @@ export function AccountSection() {
             description="Also keep your Airtable credentials in the operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service) so the MCP daemon can log in when this editor is closed. Off: they are only sent to a running daemon, in memory. Used by the byo and direct-login auth modes."
             checked={settings.mcp.persistCredentials}
             change={value => ({ key: 'mcp.persistCredentials', value })}
+          />
+          <SettingSelectRow
+            label="Keep the login session"
+            description="Keep the Airtable login session, so a restarted or updated server reuses it and does not log in again (direct login mode only). The session is a cookie that gives access to your Airtable account until Airtable ends it, and any program running as you can read it. Turning this off removes it the next time the daemon starts; signing out removes it at once. Takes effect after the daemon restarts."
+            value={settings.mcp.sessionCache ?? 'off'}
+            options={SESSION_CACHE_MODES}
+            change={value => ({ key: 'mcp.sessionCache', value: value as (typeof SESSION_CACHE_MODES)[number]['value'] })}
           />
           {authMode === 'browser' && (
             <SettingSwitchRow

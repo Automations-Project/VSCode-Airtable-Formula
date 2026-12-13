@@ -128,6 +128,7 @@ vi.mock('../settings.js', () => ({
       serverSource: 'bundled',
       useDaemon: true,
       persistCredentials: false,
+      sessionCache: 'off',
       daemonPort: 8723,
       authMode: 'browser',
       httpClient: 'fetch',
@@ -765,6 +766,98 @@ describe('DashboardProvider webview trust boundary', () => {
     await expect(
       provider.applyConfigurationSideEffect('mcp.authMode'),
     ).rejects.toThrow('credentials could not be updated');
+  });
+
+  describe('Keep the login session (mcp.sessionCache)', () => {
+    const runningDaemon = () => ({
+      getDaemonStatus: vi.fn(async () => ({ running: true, healthy: true, port: 8723, bearerToken: 'host-only' })),
+      restartDaemon: vi.fn(async () => undefined),
+      pushAuthCredentialsDetailed: vi.fn(async () => ({ delivered: true })),
+    });
+
+    it('publishes the setting in the state snapshot, and the snapshot passes the contract', async () => {
+      for (const sessionCache of ['off', 'secret-store', 'file']) {
+        vscodeMock.postMessage.mockClear();
+        settingsOverride.mcp = { sessionCache };
+        const { provider } = mountProvider();
+        await provider.pushState();
+        const stateMessage = (vscodeMock.postMessage.mock.calls as unknown as Array<[{ type: string; payload: any }]>)
+          .map(c => c[0]).find(m => m.type === 'state:update')!;
+        expect(stateMessage.payload.settings.mcp.sessionCache).toBe(sessionCache);
+        expect(parseExtensionMessage(stateMessage).ok).toBe(true);
+      }
+    });
+
+    it.each(['off', 'secret-store', 'file'] as const)('a dashboard change to %s is saved and runs the transport effect (the daemon restarts)', async (value) => {
+      const { provider, inboundMessage } = mountProvider();
+      const dm = runningDaemon();
+      (provider as any)._daemonManager = dm;
+      (provider as any)._mcpChanged = { fire: vi.fn() };
+      vi.spyOn(provider, 'pushState').mockResolvedValue(undefined);
+      const applyEffect = vi.spyOn(provider, 'applyConfigurationSideEffect');
+
+      inboundMessage({ type: 'setting:change', id: 'cache1', change: { key: 'mcp.sessionCache', value } });
+      await waitForResult('cache1');
+
+      expect(dependencies.updateWebviewSetting).toHaveBeenCalledWith({ key: 'mcp.sessionCache', value });
+      expect(applyEffect).toHaveBeenCalledWith('mcp.sessionCache');
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+    });
+
+    it('a fourth value is rejected before anything is saved', async () => {
+      const { provider, inboundMessage } = mountProvider();
+      const debugCollector = { trace: vi.fn() };
+      provider.setDebugCollector(debugCollector as any);
+      inboundMessage({ type: 'setting:change', id: 'cache2', change: { key: 'mcp.sessionCache', value: 'registry' } });
+      await vi.waitFor(() => expect(debugCollector.trace).toHaveBeenCalledWith(
+        'ext', 'webview', 'webview:message_rejected', expect.objectContaining({ type: 'setting:change' }),
+      ));
+      expect(dependencies.updateWebviewSetting).not.toHaveBeenCalled();
+    });
+
+    it('with no daemon running the MCP servers are re-provisioned instead (stdio mode)', async () => {
+      const { provider } = mountProvider();
+      const fire = vi.fn();
+      (provider as any)._daemonManager = { getDaemonStatus: vi.fn(async () => ({ running: false, healthy: false })), restartDaemon: vi.fn() };
+      (provider as any)._mcpChanged = { fire };
+      await provider.applyConfigurationSideEffect('mcp.sessionCache');
+      expect(fire).toHaveBeenCalledTimes(1);
+    });
+
+    it('changed during the daemon restart, the daemon is restarted again with the new value', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      const { provider } = mountProvider();
+      const dm = {
+        ...runningDaemon(),
+        restartDaemon: vi.fn()
+          .mockImplementationOnce(async () => { await gate; })
+          .mockImplementation(async () => undefined),
+      };
+      (provider as any)._daemonManager = dm;
+      (provider as any)._mcpChanged = { fire: vi.fn() };
+
+      const first = provider.applyConfigurationSideEffect('mcp.sessionCache');
+      await vi.waitFor(() => expect(dm.restartDaemon).toHaveBeenCalledTimes(1));
+      settingsOverride.mcp = { sessionCache: 'file' };
+      const second = provider.applyConfigurationSideEffect('mcp.sessionCache');
+      release();
+      await Promise.all([first, second]);
+      expect(dm.restartDaemon).toHaveBeenCalledTimes(2);
+    });
+
+    it("the config-mismatch check is given the editor's value", async () => {
+      settingsOverride.mcp = { authMode: 'direct-login', sessionCache: 'secret-store' };
+      const { provider } = mountProvider();
+      const dm: any = Object.create(DaemonManager.prototype);
+      Object.assign(dm, { configDir: '/cfg', _status: { uuid: null }, _lastStaleRestartAt: 0, _staleRestartGaveUp: false, _lastStaleWarnedUuid: null, _lastMismatchWarnedUuid: null });
+      dm.getDaemonHealth = vi.fn(async () => ({ uuid: 'u1', authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'off', configDir: '/cfg' }));
+      dm.restartDaemon = vi.fn();
+      dm.takeConfigMismatchWarning = vi.fn(async () => null);
+      (provider as any)._daemonManager = dm;
+      await (provider as any)._warnOnDaemonConfigMismatch();
+      expect(dm.takeConfigMismatchWarning).toHaveBeenCalledWith({ authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'secret-store' });
+    });
   });
 
   describe('Keep credentials for the daemon (mcp.persistCredentials)', () => {

@@ -2,7 +2,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 import { IDE_IDS, type AiSkill, type IdeId, type IdeStatus } from '@airtable-formula/shared';
-import { getSettings, minutesToIdleParkMs } from '../settings.js';
+import { applySessionCacheEnv, getSettings, minutesToIdleParkMs } from '../settings.js';
 import { IDE_CONFIGS, mcpRowFor } from './ide-configs.js';
 import { isIdeInstalled } from './ide-detection.js';
 import { isLspConfigured } from './lsp-config.js';
@@ -94,6 +94,7 @@ export function buildServerEntry(_serverPath: string): Record<string, unknown> {
 function applyTransportEnv(env: Record<string, string>, settings: ReturnType<typeof getSettings>): void {
   if (settings.mcp.authMode && settings.mcp.authMode !== 'browser') env.AIRTABLE_AUTH_MODE = settings.mcp.authMode;
   if (settings.mcp.httpClient === 'impit') env.AIRTABLE_HTTP_CLIENT = 'impit';
+  applySessionCacheEnv(env, settings.mcp.sessionCache);
   env.AIRTABLE_BROWSER_IDLE_PARK_MS = String(minutesToIdleParkMs(settings.mcp.browserIdleParkMinutes));
 }
 
