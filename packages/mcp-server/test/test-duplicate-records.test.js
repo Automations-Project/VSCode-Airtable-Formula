@@ -3,6 +3,7 @@
 // Nothing here talks to Airtable; ids are made up.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { AirtableClient } from '../src/client.js';
 
 const okRes = (data = { skippedAttachments: [] }) => ({ ok: true, status: 200, json: async () => ({ msg: 'SUCCESS', data }), text: async () => JSON.stringify({ msg: 'SUCCESS', data }) });
@@ -149,9 +150,27 @@ describe('AirtableClient.createRecords: the copy key', () => {
     assert.equal('skippedAttachments' in res.created[0], false);
   });
 
-  it('a row with copyFromRowId adds exactly that one key', async () => {
+  it('a row with copyFromRowId adds exactly that one key when the caller asks for copies', async () => {
     const auth = fakeAuth();
-    await new AirtableClient(auth).createRecords('appT', 'tblT', [{ cellValuesByColumnId: {}, copyFromRowId: 'recSRC1' }], { viewId: 'viwT' });
+    await new AirtableClient(auth).createRecords('appT', 'tblT', [{ cellValuesByColumnId: {}, copyFromRowId: 'recSRC1' }], { viewId: 'viwT', allowCopyFrom: true });
     assert.deepEqual(payloadOf(creates(auth)[0]), { tableId: 'tblT', cellValuesByColumnId: {}, activeViewId: 'viwT', serverShouldFillInMissingColumnsFromRowWithId: 'recSRC1' });
+  });
+
+  it('a create_records call (validate, no allowCopyFrom) whose row carries copyFromRowId sends no fill key and reads no answer body', async () => {
+    let jsonRead = false;
+    const auth = fakeAuth({ onPost: () => ({ ok: true, status: 200, json: async () => { jsonRead = true; return {}; }, text: async () => '' }) });
+    auth.get = (url) => { auth.calls.push({ method: 'GET', url }); return okRes({ tableSchemas: [{ id: 'tblT', name: 'T', columns: [], views: [{ id: 'viwT', type: 'grid' }] }] }); };
+    const res = await new AirtableClient(auth).createRecords('appT', 'tblT', [{ cellValuesByColumnId: {}, copyFromRowId: 'recSRC1' }], { viewId: 'viwT', validate: true });
+    assert.equal('serverShouldFillInMissingColumnsFromRowWithId' in payloadOf(creates(auth)[0]), false);
+    assert.equal(jsonRead, false);
+    assert.equal(res.created.length, 1);
+  });
+
+  it('the create_records handler does not pass allowCopyFrom, and duplicateRecords does', () => {
+    const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
+    const handler = src.slice(src.indexOf('async create_records('), src.indexOf('async update_records('));
+    assert.doesNotMatch(handler, /allowCopyFrom/);
+    const clientSrc = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8');
+    assert.match(clientSrc.slice(clientSrc.indexOf('async duplicateRecords(')), /allowCopyFrom: true/);
   });
 });

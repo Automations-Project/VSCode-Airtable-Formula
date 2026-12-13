@@ -248,10 +248,26 @@ describe('set_view_cell_wrap (BUG 4; corrected 2026-12-13)', () => {
     assert.equal(posts(auth).length, 0);
   });
 
-  it('both parameters on a grid view are refused before the header request too', async () => {
+  it('both parameters on a grid view apply the header setting, send no cell-wrap request and say both things', async () => {
     const auth = fakeAuth({ views: VIEWS, post: OK });
-    await assert.rejects(() => wrap(new AirtableClient(auth), GRID, { shouldWrapCellValues: false, shouldAutoWrapHeaders: true }), { message: GRID_REFUSAL });
-    assert.equal(posts(auth).length, 0);
+    const r = await wrap(new AirtableClient(auth), GRID, { shouldWrapCellValues: false, shouldAutoWrapHeaders: true });
+    assert.deepEqual(posts(auth).map((c) => c.url.split('/').pop()), ['updateShouldAutoWrapHeaders']);
+    assert.deepEqual(payloadOf(posts(auth)[0]), { shouldAutoWrapHeaders: true });
+    assert.deepEqual(r.headers, { msg: 'SUCCESS', data: null });
+    assert.equal('cells' in r, false);
+    assert.match(r.note, /shouldAutoWrapHeaders was applied/);
+    assert.match(r.note, /shouldWrapCellValues was not sent/);
+    assert.match(r.note, /grid views have no cell-wrap setting/i);
+    assert.match(r.note, /update_view_row_height/);
+  });
+
+  it('both parameters on a grid view with a refused header request throw that error and nothing was applied', async () => {
+    const auth = fakeAuth({ views: VIEWS, post: () => json({ error: { type: 'INVALID_REQUEST' } }, 422) });
+    await assert.rejects(
+      () => wrap(new AirtableClient(auth), GRID, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
+      (e) => { assert.match(e.message, /updateShouldAutoWrapHeaders failed \(422\)/); return true; },
+    );
+    assert.equal(posts(auth).length, 1);
   });
 
   it('shouldWrapCellValues on a kanban view is sent as before', async () => {
@@ -280,12 +296,50 @@ describe('set_view_cell_wrap (BUG 4; corrected 2026-12-13)', () => {
     assert.ok(r.cells && r.headers);
   });
 
-  it('when the header request fails after the cell-wrap one worked, the error says the first one was applied', async () => {
+  it('when the header request is refused after the cell-wrap one worked, the error says which was applied and which was not', async () => {
+    const auth = fakeAuth({ views: VIEWS, post: (url) => (url.endsWith('updateShouldAutoWrapHeaders') ? json({ error: { type: 'INVALID_REQUEST' } }, 422) : OK()) });
+    await assert.rejects(
+      () => wrap(new AirtableClient(auth), KANBAN, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
+      (e) => { assert.match(e.message, /updateShouldAutoWrapHeaders failed \(422\)/); assert.match(e.message, /shouldWrapCellValues was applied; shouldAutoWrapHeaders was not applied\./); return true; },
+    );
+  });
+
+  it('when the header request gets a 5xx or no answer, the error says it may or may not have been applied', async () => {
     const auth = fakeAuth({ views: VIEWS, post: (url) => (url.endsWith('updateShouldAutoWrapHeaders') ? json({ error: { type: 'INTERNAL' } }, 500) : OK()) });
     await assert.rejects(
       () => wrap(new AirtableClient(auth), KANBAN, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
-      (e) => { assert.match(e.message, /updateShouldAutoWrapHeaders failed \(500\)/); assert.match(e.message, /shouldWrapCellValues was already applied/); return true; },
+      (e) => { assert.match(e.message, /failed \(500\)/); assert.match(e.message, /shouldWrapCellValues was applied; shouldAutoWrapHeaders may or may not have been applied/); return true; },
     );
+    const auth2 = fakeAuth({ views: VIEWS, post: (url) => { if (url.endsWith('updateShouldAutoWrapHeaders')) throw new Error('socket hang up'); return OK(); } });
+    await assert.rejects(
+      () => wrap(new AirtableClient(auth2), KANBAN, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
+      (e) => { assert.match(e.message, /^socket hang up/); assert.match(e.message, /shouldAutoWrapHeaders may or may not have been applied/); return true; },
+    );
+  });
+
+  it('when the cell-wrap request fails and the header one was also asked for, the error says what was and was not sent', async () => {
+    const refused = fakeAuth({ views: VIEWS, post: () => json({ error: { type: 'INVALID_PERMISSIONS' } }, 403) });
+    await assert.rejects(
+      () => wrap(new AirtableClient(refused), KANBAN, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
+      (e) => { assert.ok(e.message.includes(NOTE)); assert.match(e.message, /shouldWrapCellValues was not applied; shouldAutoWrapHeaders was not sent\./); return true; },
+    );
+    assert.equal(posts(refused).length, 1);
+    const lost = fakeAuth({ views: VIEWS, post: () => { throw new Error('socket hang up'); } });
+    await assert.rejects(
+      () => wrap(new AirtableClient(lost), KANBAN, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
+      (e) => { assert.match(e.message, /shouldWrapCellValues may or may not have been applied; shouldAutoWrapHeaders was not sent\./); return true; },
+    );
+    const server = fakeAuth({ views: VIEWS, post: () => json({ error: { type: 'INTERNAL' } }, 502) });
+    await assert.rejects(
+      () => wrap(new AirtableClient(server), KANBAN, { shouldWrapCellValues: true, shouldAutoWrapHeaders: true }),
+      (e) => { assert.match(e.message, /shouldWrapCellValues may or may not have been applied; shouldAutoWrapHeaders was not sent\./); return true; },
+    );
+  });
+
+  it('a failure with only one parameter given carries no applied / not-applied sentence', async () => {
+    const auth = fakeAuth({ views: VIEWS, post: () => json({ error: { type: 'INTERNAL' } }, 500) });
+    await assert.rejects(() => wrap(new AirtableClient(auth), KANBAN, { shouldWrapCellValues: true }), (e) => { assert.doesNotMatch(e.message, /applied/); return true; });
+    await assert.rejects(() => wrap(new AirtableClient(auth), GRID, { shouldAutoWrapHeaders: true }), (e) => { assert.doesNotMatch(e.message, /applied/); return true; });
   });
 
   it('a 403 answer carries the new sentence after the original error', async () => {

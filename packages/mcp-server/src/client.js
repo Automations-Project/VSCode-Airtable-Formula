@@ -396,6 +396,8 @@ function flattenFormatOption(value, fallback) {
 const CELL_WRAP_403_NOTE = 'Airtable refused this setting for this view. It does not exist on grid views, was refused on a gallery view in a test on 2026-12-11, and was recorded working in April 2026 on a kanban or gallery view.';
 const CELL_WRAP_GRID_REFUSAL = 'Grid views have no cell-wrap setting in Airtable. Cell text wraps when rows are taller: use update_view_row_height. To wrap the header row, pass shouldAutoWrapHeaders.';
 const CELL_WRAP_NEITHER = 'Pass shouldWrapCellValues, shouldAutoWrapHeaders, or both.';
+// Both parameters on a grid view: the header setting exists there, the cell-wrap one does not.
+const CELL_WRAP_GRID_WITH_HEADERS = 'shouldAutoWrapHeaders was applied. shouldWrapCellValues was not sent: grid views have no cell-wrap setting in Airtable. Cell text wraps when rows are taller: use update_view_row_height.';
 
 // A Gantt view is created with the ordinary view/create and the internal type "block" (recorded 2026-12-13).
 const GANTT_NOTE = 'The view is created. Airtable stores a Gantt view as type "block" (that is what list_views shows), and this tool cannot configure it: choose its start and end date fields in Airtable itself.';
@@ -2138,9 +2140,11 @@ export class AirtableClient {
   /**
    * set_view_cell_wrap: wrap cell text (`shouldWrapCellValues`) and/or the header row
    * (`shouldAutoWrapHeaders`). At least one must be a boolean, or nothing is sent. A grid view has
-   * no cell-wrap setting, so `shouldWrapCellValues` on one is refused before any request (also when
-   * the header setting was given too). The cell-wrap request goes first, so a refusal of it means
-   * nothing was changed. Returns `{ cells?, headers? }`, the answers of the requests sent.
+   * no cell-wrap setting, so `shouldWrapCellValues` alone on one is refused before any request; with
+   * the header setting too, only the header request is sent and the result carries a `note` that says
+   * so. Otherwise the cell-wrap request goes first, and when one of two requests fails the error says
+   * which setting was applied and which was not (a request with no definite answer: "may or may not
+   * have been applied"). Returns `{ cells?, headers?, note? }`, the answers of the requests sent.
    */
   async setViewWrap(appId, viewId, { shouldWrapCellValues, shouldAutoWrapHeaders } = {}) {
     assertAirtableId(appId, 'appId');
@@ -2148,17 +2152,35 @@ export class AirtableClient {
     const wantCells = typeof shouldWrapCellValues === 'boolean';
     const wantHeaders = typeof shouldAutoWrapHeaders === 'boolean';
     if (!wantCells && !wantHeaders) throw new Error(CELL_WRAP_NEITHER);
-    if (wantCells && (await this._viewTypeOrNull(appId, viewId)) === 'grid') throw new Error(CELL_WRAP_GRID_REFUSAL);
+    let sendCells = wantCells;
     const result = {};
-    if (wantCells) result.cells = await this.setViewCellWrap(appId, viewId, shouldWrapCellValues);
+    if (wantCells && (await this._viewTypeOrNull(appId, viewId)) === 'grid') {
+      if (!wantHeaders) throw new Error(CELL_WRAP_GRID_REFUSAL);
+      sendCells = false;
+      result.note = CELL_WRAP_GRID_WITH_HEADERS;
+    }
+    // A setting's state after a failed request: a definite refusal changed nothing, any other failure may have.
+    const state = (err, word) => (isDefiniteRefusal(err) ? `was not ${word}` : `may or may not have been ${word}`);
+    const withOutcome = (err, sentence) => {
+      const wrapped = new Error(`${err.message} (${sentence})`, { cause: err });
+      if (err.code) wrapped.code = err.code;
+      if (err.status) wrapped.status = err.status;
+      return wrapped;
+    };
+    if (sendCells) {
+      try {
+        result.cells = await this.setViewCellWrap(appId, viewId, shouldWrapCellValues);
+      } catch (err) {
+        if (!wantHeaders) throw err;
+        throw withOutcome(err, `shouldWrapCellValues ${state(err, 'applied')}; shouldAutoWrapHeaders was not sent.`);
+      }
+    }
     if (wantHeaders) {
       try {
         result.headers = await this.setViewHeaderWrap(appId, viewId, shouldAutoWrapHeaders);
       } catch (err) {
-        if (!wantCells) throw err;
-        const wrapped = new Error(`${err.message} (shouldWrapCellValues was already applied before this failure.)`, { cause: err });
-        if (err.code) wrapped.code = err.code;
-        throw wrapped;
+        if (!sendCells) throw err;
+        throw withOutcome(err, `shouldWrapCellValues was applied; shouldAutoWrapHeaders ${state(err, 'applied')}.`);
       }
     }
     return result;
@@ -2172,7 +2194,7 @@ export class AirtableClient {
     const res = await this.auth.postForm(url, this._mutationParams({ shouldAutoWrapHeaders: !!shouldAutoWrapHeaders }, appId), appId);
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`updateShouldAutoWrapHeaders failed (${res.status}): ${errBody}`);
+      throw Object.assign(new Error(`updateShouldAutoWrapHeaders failed (${res.status}): ${errBody}`), { status: res.status });
     }
     return res.json();
   }
@@ -2197,7 +2219,7 @@ export class AirtableClient {
     }
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`updateShouldWrapCellValues failed (${res.status}): ${errBody}${res.status === 403 ? ` ${CELL_WRAP_403_NOTE}` : ''}`);
+      throw Object.assign(new Error(`updateShouldWrapCellValues failed (${res.status}): ${errBody}${res.status === 403 ? ` ${CELL_WRAP_403_NOTE}` : ''}`), { status: res.status });
     }
     return res.json();
   }
@@ -2806,7 +2828,7 @@ export class AirtableClient {
     const res = await this.createRecords(
       appId, tableId,
       sourceRowIds.map((id, index) => ({ cellValuesByColumnId: {}, sourceKey: index, copyFromRowId: id })),
-      { viewId },
+      { viewId, allowCopyFrom: true },
     );
 
     const duplicated = [];
@@ -2974,11 +2996,13 @@ export class AirtableClient {
    * @param {string} appId
    * @param {string} tableId
    * @param {{cellValuesByColumnId: object, sourceKey?: string, copyFromRowId?: string}[]} rows
-   *   `copyFromRowId` (duplicate_records only): the id of a record in the same table; sent as
+   *   `copyFromRowId` (duplicate_records only; honoured only with `allowCopyFrom`, so a create_records row that carries the key is
+   *   an ordinary row): the id of a record in the same table; sent as
    *   `serverShouldFillInMissingColumnsFromRowWithId`, so Airtable fills every column the row leaves out from that record. The
    *   answer is then read and a created entry carries `skippedAttachments` (what Airtable did not copy) when it lists any.
    *   A row without the key sends and reads exactly what it always did.
-   * @param {{viewId?: string, gate?: Function, validate?: boolean}} [opts]
+   * @param {{viewId?: string, gate?: Function, validate?: boolean, allowCopyFrom?: boolean}} [opts]
+   *   `allowCopyFrom` (duplicateRecords sets it, nothing else does): honour each row's `copyFromRowId`.
    *   `validate` (the create_records tool sets it; the sync engine does not): read the table schema
    *   and check every cell of a row with `prepareCells` before the row's request. A row that fails a
    *   check is reported failed and nothing is sent for it. All cells of a row travel in ONE request,
@@ -2990,7 +3014,7 @@ export class AirtableClient {
    *   once more against a fresh schema (one fresh read per call, none when every row passes).
    * @returns {Promise<{created: {rowId:string, sourceKey:any, skippedAttachments?:object[]}[], failed: {sourceKey:any, error:string, rowId?:string, mayExist?:true}[]}>}
    */
-  async createRecords(appId, tableId, rows, { viewId, gate, validate = false } = {}) {
+  async createRecords(appId, tableId, rows, { viewId, gate, validate = false, allowCopyFrom = false } = {}) {
     assertAirtableId(appId, 'appId');
     assertAirtableId(tableId, 'tableId');
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -3041,7 +3065,8 @@ export class AirtableClient {
       }
       const payload = { tableId, cellValuesByColumnId: cells };
       if (activeViewId) payload.activeViewId = activeViewId;
-      if (row.copyFromRowId) payload.serverShouldFillInMissingColumnsFromRowWithId = row.copyFromRowId;
+      const copyFrom = allowCopyFrom && row.copyFromRowId ? row.copyFromRowId : null;
+      if (copyFrom) payload.serverShouldFillInMissingColumnsFromRowWithId = copyFrom;
       const url = `https://airtable.com/v0.3/row/${rowId}/create`;
       try {
         const res = await g(() => this.auth.postForm(url, this._mutationParams(payload, appId), appId));
@@ -3062,7 +3087,7 @@ export class AirtableClient {
           continue;
         }
         const entry = { rowId, sourceKey: row.sourceKey ?? null };
-        if (row.copyFromRowId) {
+        if (copyFrom) {
           // The answer of a duplicate lists the attachments Airtable did not copy; an unreadable body does not undo the create.
           const answer = await res.json().catch(() => null);
           const skipped = answer?.data?.skippedAttachments;

@@ -2574,6 +2574,7 @@ const handlers = {
       viewId,
       ...('cells' in result ? { shouldWrapCellValues } : {}),
       ...('headers' in result ? { shouldAutoWrapHeaders } : {}),
+      ...(result.note ? { note: result.note } : {}),
     }, result, debug);
   },
 
