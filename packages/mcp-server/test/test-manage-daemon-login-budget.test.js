@@ -6,6 +6,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { manageDaemon } from '../src/daemon/manage.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 const CONFIG_DIR = process.platform === 'win32' ? 'C:\\Users\\someone\\.airtable-user-mcp' : '/home/someone/.airtable-user-mcp';
 
 const noDaemon = () => ({ running: false, healthy: false, stale: false, healed: false, record: null, health: null });

@@ -10,6 +10,9 @@ import { keepEventLoopAlive } from './keep-alive.js';
 import { resetSessionCacheForTest } from '../src/session-cache.js';
 import { createFakeSessionStore } from './fake-session-store.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 keepEventLoopAlive();
 // The saved-session item is removed by the clear / logout paths this file drives: keep it on a fake store.
 resetSessionCacheForTest(createFakeSessionStore().deps);

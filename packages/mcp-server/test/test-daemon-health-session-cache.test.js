@@ -1,6 +1,9 @@
 // GET /daemon/health: the one field `sessionCache`, the mode string ('off' | 'secret-store' | 'file')
-// this daemon parses from its environment. Memory only: health is polled constantly and must start no
-// OS tool and read no file for it.
+// this daemon parses from its environment. What the tests assert: the value follows the environment at the
+// time of the call (unknown values count as off), and answering health calls NO function of the session
+// cache's secret-store slot and NO file-system function of the session-cache module (both are replaced by
+// recording traps). They cannot see a file read made by some other module; health must stay memory-only
+// (it is polled constantly), and this pins the part that belongs to this feature.
 
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -67,11 +70,18 @@ describe('/daemon/health: sessionCache', () => {
     assert.equal((await health()).sessionCache, 'off');
   });
 
-  it('starts no OS tool and touches no store for it: the fake store is never called', async () => {
+  it('starts no OS tool and reads no file for it: the store functions and the session cache\'s fs are never called', async () => {
+    const touched = [];
+    const fsTrap = {};
+    for (const n of ['closeSync', 'fstatSync', 'lstatSync', 'mkdirSync', 'openSync', 'readdirSync', 'readSync', 'renameSync', 'rmSync', 'unlinkSync', 'writeSync']) {
+      fsTrap[n] = () => { touched.push(n); throw new Error(`health touched ${n}`); };
+    }
+    resetSessionCacheForTest({ ...fake.deps, fs: fsTrap });
     process.env.AIRTABLE_SESSION_CACHE = 'secret-store';
     await health();
     await health();
     assert.deepEqual(fake.calls, []);
+    assert.deepEqual(touched, []);
   });
 
   it('carries only the mode word: no path, secret or account in the field', async () => {

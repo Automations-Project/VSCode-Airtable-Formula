@@ -9,8 +9,36 @@
  * injected: a process that only proxies must not load the in-process server.
  */
 import { readStopSentinel as realReadStopSentinel, clearStopSentinel as realClearStopSentinel } from './stop-sentinel.js';
+import { sessionCacheMode } from '../session-cache.js';
 
 const oneLine = (value) => String(value ?? '').trim().replace(/\r?\n/g, ' | ');
+
+/**
+ * The ONE stderr line an attaching client writes when its own configuration is not the one that will be used:
+ * attaching makes this process a pipe, so every call runs under the DAEMON's environment and the client's own
+ * AIRTABLE_AUTH_MODE, AIRTABLE_HTTP_CLIENT and AIRTABLE_SESSION_CACHE are void. Only keys the daemon's health
+ * actually returned are compared (an older daemon reports undefined: unknown is not a mismatch), and
+ * `sessionCache` only when the daemon reported its `authMode` as `direct-login` (the other modes ignore the
+ * switch). Returns the line (with its newline) or null.
+ */
+export function attachMismatchLine({ daemon, env = process.env }) {
+  const mine = {
+    authMode: (env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
+    httpClient: env.AIRTABLE_HTTP_CLIENT || 'fetch',
+  };
+  const theirs = daemon?.health ?? {};
+  if (theirs.authMode === 'direct-login' && theirs.sessionCache !== undefined) mine.sessionCache = sessionCacheMode(env);
+  const differing = Object.keys(mine).filter((k) => theirs[k] !== undefined && theirs[k] !== mine[k]);
+  if (!differing.length) return null;
+  return (
+    `[airtable-mcp] attached to the daemon already running at pid ${daemon.pid} (port ${daemon.port}); ` +
+    `it was started with a different configuration, and ITS settings apply, not this client's: ` +
+    differing.map((k) => `${k}=${theirs[k]} (you configured ${mine[k]})`).join(', ') +
+    `. Daemon configDir=${theirs.configDir ?? 'unknown'}. ` +
+    `To run under your own settings instead, set AIRTABLE_NO_DAEMON=1 for this client, ` +
+    `or stop the daemon (\`npx airtable-user-mcp daemon stop\`) and let it restart from your env.\n`
+  );
+}
 
 /** True for a `tools/call manage_daemon {action: start|restart}` request. */
 function isDaemonStartRequest(msg) {

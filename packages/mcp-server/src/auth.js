@@ -229,6 +229,18 @@ export class AirtableAuth {
     this._mintInFlight = null;
     this._sessionCacheState = { state: 'none', reason: null };
     this._lastLoginEmail = null;
+    // Bumped by abandonSession(): a session that is being set up (a login, a probe, a save) when the user signs out.
+    this._sessionGeneration = 0;
+  }
+
+  /**
+   * The user signed out (the daemon's `clear` push calls this; a normal credential push does NOT: the editor
+   * pushes the same credentials about a second after every daemon start, and a login in flight then must still
+   * finish and be saved). It only bumps a counter: a saved-session mint that started before checks it at its
+   * three steps and, if it changed, keeps nothing and fails (see `_mintDirectSessionOnce`). Nothing else changes.
+   */
+  abandonSession() {
+    this._sessionGeneration += 1;
   }
 
   /**
@@ -447,7 +459,15 @@ export class AirtableAuth {
 
   async _mintDirectSessionOnce(refusedCookie) {
     const mode = sessionCacheMode();
+    // With the switch off this stays exactly what it was: no generation check (a login that was abandoned by a
+    // sign-out still completes, as it always did; only the saved session is something a sign-out must not outlive).
     if (mode === 'off') return this._loginGuarded();
+    const generation = this._sessionGeneration;
+    const abandoned = () => {
+      const err = new Error('SESSION_INVALID: signed out while the session was being set up; nothing was kept. Call again after signing in.');
+      err.sessionCacheUnchecked = true; // already a SESSION_INVALID: _recoverSession passes it through
+      return err;
+    };
 
     let email = null;
     try {
@@ -465,6 +485,7 @@ export class AirtableAuth {
       } else {
         const verdict = await this._probeSavedSession(saved);
         if (verdict === 'ok') {
+          if (generation !== this._sessionGeneration) throw abandoned();
           // `restored` means the saved session REPLACES what this process runs on (nothing, or another
           // cookie). A probe that only confirms the session it already runs on (this process logged in
           // and saved it, then a network error asked for a check) leaves the state as it was.
@@ -491,7 +512,14 @@ export class AirtableAuth {
     }
 
     const minted = await this._loginGuarded();
+    if (generation !== this._sessionGeneration) throw abandoned(); // signed out meanwhile: save nothing
     await this._saveSession(minted, mode);
+    if (generation !== this._sessionGeneration) {
+      // Signed out while the save was in flight: what was just saved must not outlive the sign-out.
+      await deleteCachedSession({ configDir: this.configDir, force: true });
+      this._sessionCacheState = { state: 'none', reason: null };
+      throw abandoned();
+    }
     return minted;
   }
 
@@ -531,19 +559,35 @@ export class AirtableAuth {
     return verdictOf(r);
   }
 
-  /** The answer to the last probe, as text for an error (never the cookie, the csrf token or the e-mail, even when the body echoes them). */
+  /**
+   * The answer to the last probe, as text for the `unknown` error. It never carries a response BODY: for an HTTP
+   * answer it says only the status. For no answer (status 0) it carries the transport's error text (the CA /
+   * proxy advice there is the only clue), redacted BEFORE it is cut to length (a cut first would leave half a
+   * secret that no later replacement can match): the whole Cookie header, every cookie value of 8 characters or
+   * more, the csrf token, and the e-mail (any case, `@` also written `%40`).
+   */
   _probeDetail(session) {
     const r = this._lastProbe ?? {};
-    let text = r.status === 0
-      ? `airtable.com could not be reached, a network/TLS/proxy failure and not an expired login: ${sessionErrorDetail(r)}`
-      : `Airtable answered ${r.status}: ${sessionErrorDetail(r)}`;
-    for (const secret of [session?.cookieHeader, session?.csrfToken]) {
-      if (typeof secret === 'string' && secret.length > 0) text = text.split(secret).join('[redacted]');
+    if (r.status !== 0) return `Airtable answered HTTP ${r.status}`;
+    const secrets = [];
+    const header = typeof session?.cookieHeader === 'string' ? session.cookieHeader : '';
+    if (header) {
+      secrets.push(header);
+      for (const part of header.split(';')) {
+        const eq = part.indexOf('=');
+        const value = (eq === -1 ? part : part.slice(eq + 1)).trim();
+        if (value.length >= 8) secrets.push(value);
+      }
     }
-    // The saved e-mail is stored lower-cased; a body may echo it in any case.
+    if (typeof session?.csrfToken === 'string' && session.csrfToken) secrets.push(session.csrfToken);
+    let text = String(r.error ?? '').slice(0, 20_000); // a bound for the work below, far past what is shown
+    for (const secret of secrets.sort((a, b) => b.length - a.length)) text = text.split(secret).join('[redacted]');
     const email = typeof session?.email === 'string' ? session.email : '';
-    if (email) text = text.replace(new RegExp(email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '[redacted]');
-    return text;
+    if (email) {
+      const pattern = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('@', '(?:@|%40)');
+      text = text.replace(new RegExp(pattern, 'gi'), '[redacted]');
+    }
+    return `airtable.com could not be reached, a network/TLS/proxy failure and not an expired login: ${text.substring(0, 200) || '(no error text)'}`;
   }
 
   /** Save the session a login just minted, bound to the account that logged in. Never throws, never prints a value. */
@@ -1585,6 +1629,8 @@ export class AirtableAuth {
 
       // Only Airtable's own 401 / 403 answer to the health request says the session was refused; no
       // answer, a throttle or a 5xx is not a reason to throw away a saved session and log in.
+      // (_apiCall normally turns a 403 into a thrown error first, after its backoff and re-authentication, so a
+      // 403 status reaching this line is rare; the comparison is kept because it is the honest definition.)
       await this._recoverSession({ refused: probe?.status === 401 || probe?.status === 403 });
       const reprobe = await this.checkSessionHealth();
       return { healthy: !!(reprobe && reprobe.valid), recovered: true };

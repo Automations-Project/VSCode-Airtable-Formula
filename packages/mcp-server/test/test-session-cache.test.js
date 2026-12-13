@@ -393,14 +393,15 @@ describe('loadCachedSession', () => {
       assert.ok(reads.length > 0);
     });
 
-    it('open is called with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, each left out where the platform has none', async () => {
+    it('open is called with O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY, each left out where the platform has none', async () => {
       await put();
       const C = fs.constants;
       const opened = [];
       const deps = { fs: { openSync: (p, flags, mode) => { opened.push(flags); return fs.openSync(p, flags, mode); } } };
       assert.ok(await load({ mode: 'file', deps }));
       assert.equal(opened.length, 1);
-      assert.equal(opened[0], (C.O_RDONLY | 0) | (C.O_NOFOLLOW | 0) | (C.O_NONBLOCK | 0));
+      assert.equal(opened[0], (C.O_RDONLY | 0) | (C.O_NOFOLLOW | 0) | (C.O_NONBLOCK | 0) | (C.O_NOCTTY | 0));
+      if (C.O_NOCTTY) assert.ok(opened[0] & C.O_NOCTTY);
       if (C.O_NOFOLLOW) assert.ok(opened[0] & C.O_NOFOLLOW);
       if (C.O_NONBLOCK) assert.ok(opened[0] & C.O_NONBLOCK);
     });
@@ -577,16 +578,6 @@ describe('loadCachedSession', () => {
       assert.throws(() => fs.lstatSync(tmpName(4)), { code: 'ENOENT' });
       assert.equal(fs.readFileSync(target, 'utf8'), 'keep me');
     });
-
-    it('a save in progress keeps its own temp file (the sweep skips it)', async () => {
-      // The temp file of THIS call exists while the sweep of a concurrent save runs: simulate with two saves.
-      const results = await Promise.all([
-        saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION, deps: clock }),
-        saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION, deps: clock }),
-      ]);
-      assert.deepEqual(results.map((r) => r.saved), [true, true]);
-      assert.deepEqual(fs.readdirSync(dir), [SESSION_CACHE_FILE]);
-    });
   });
 });
 
@@ -639,6 +630,37 @@ describe('deleteCachedSession', () => {
     await deleteCachedSession({ configDir: dir });
     assert.ok(!fs.existsSync(pointer()));
     assert.equal(fs.readFileSync(target, 'utf8'), 'keep me');
+  });
+});
+
+describe('deleteCachedSession: the first failure wins', () => {
+  const eacces = () => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); };
+  async function putFile() {
+    failWrite = code('SECURE_STORE_UNAVAILABLE');
+    await saveCachedSession({ configDir: dir, mode: 'file', session: SESSION });
+    failWrite = null;
+  }
+
+  it('a plaintext file that cannot be removed is FILE_WRITE_FAILED even when the store answers UNAVAILABLE (a machine with no secret store)', async () => {
+    await putFile();
+    failDelete = code('SECURE_STORE_UNAVAILABLE');
+    const r = await deleteCachedSession({ configDir: dir, force: true, deps: { fs: { unlinkSync: eacces, rmSync: eacces } } });
+    assert.equal(r.error, 'FILE_WRITE_FAILED');
+    assert.ok(exists(), 'the file really is still there');
+  });
+
+  it('a store error comes second: with the file removed, the store code is the error', async () => {
+    await putFile();
+    failDelete = code('SECURE_STORE_FAILED');
+    assert.deepEqual(await deleteCachedSession({ configDir: dir, force: true }), { removed: true, error: 'SECURE_STORE_FAILED' });
+    assert.ok(!exists());
+  });
+
+  it('ENOENT while unlinking (another process removed it first) is not a failure', async () => {
+    await putFile();
+    const gone = () => { throw Object.assign(new Error('no such file'), { code: 'ENOENT' }); };
+    const r = await deleteCachedSession({ configDir: dir, deps: { fs: { unlinkSync: gone, rmSync: gone } } });
+    assert.equal(r.error, undefined);
   });
 });
 

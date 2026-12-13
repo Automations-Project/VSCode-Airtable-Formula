@@ -12,6 +12,9 @@ import assert from 'node:assert/strict';
 import { handOverCredentials, takeHandOverSnapshot } from '../src/daemon/credential-handoff.js';
 import { impossiblePid } from './own-pid.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 const PASSWORD = 'pw-SECRET-1f9c';
 const EMAIL = 'someone@example.invalid';
 const TOTP = 'TOTPSECRET-7d2e';

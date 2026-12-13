@@ -646,6 +646,9 @@ export async function startDaemonServer(options = {}) {
         }
         // Forget everything. clearInjectedCredentials() also closes the push
         // grace window and releases anyone waiting on it, so no waiter hangs.
+        // A session that is being set up right now (a login or a restore in flight) must not outlive the
+        // sign-out: abandon it once, before the first reset. A normal credential push never does this.
+        auth?.abandonSession?.();
         clearInjectedCredentials();
         resetAuthSession();
         const reply = { ok: true, cleared: true, storeCleared: false };

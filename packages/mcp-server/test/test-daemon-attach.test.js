@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { ensureDaemon, getDaemonStatus, stopDaemon } from '../src/daemon/launcher.js';
 import { writeStopSentinel } from '../src/daemon/stop-sentinel.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 // Real processes: the stdio entry point (src/index.js) against real detached
 // daemons. Each test has its own temp home; the real ~/.airtable-user-mcp is never
 // touched. No credentials, no network: initialize and tools/list never reach Airtable.

@@ -12,6 +12,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { manageDaemon } from '../src/daemon/manage.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 const CONFIG_DIR = process.platform === 'win32' ? 'C:\\Users\\someone\\.airtable-user-mcp' : '/home/someone/.airtable-user-mcp';
 const BEARER = 'BEARER-TOKEN-MUST-NEVER-APPEAR';
 const SECRETS = ['leak-me@example.test', 'LEAK-PASSWORD-123', 'LEAK-TOTP-SECRET', 'LEAK-COOKIE-VALUE', 'LEAK-CSRF', BEARER];

@@ -8,6 +8,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { manageDaemon } from '../src/daemon/manage.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 const CONFIG_DIR = process.platform === 'win32' ? 'C:\\Users\\someone\\.airtable-user-mcp' : '/home/someone/.airtable-user-mcp';
 const noDaemon = () => ({ running: false, healthy: false, stale: false, healed: false, record: null, health: null });
 const enoent = () => { throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }); };
@@ -137,6 +140,53 @@ describe('status: session.sessionCache', () => {
     assert.equal(out.session.sessionCache.backend, null);
     assert.equal(out.session.sessionCache.savedAt, null);
     assert.equal(out.session.sessionCache.state, 'none');
+  });
+
+  const LEFTOVER = 'The session cache is off, but a session saved earlier is still on this machine: the next daemon start removes it, and so do "credentials clear" and "logout".';
+  const OFF_NOTE = 'The session cache is off: each new server process logs in again.';
+
+  it('off with a saved session still on the machine: the note says so and what removes it', async () => {
+    for (const info of [SAVED_INFO, { present: true, backend: 'file', savedAt: '2026-12-13T09:05:00.000Z' }, { present: true, backend: null, savedAt: null }]) {
+      const { out } = await status({ auth: authWith({ mode: 'off', state: 'off', reason: null }), readSessionCacheInfo: async () => info });
+      assert.equal(out.session.sessionCache.state, 'off');
+      assert.equal(out.session.sessionCache.note, LEFTOVER, JSON.stringify(info));
+    }
+  });
+
+  it('off with nothing saved (or no reader): the note for off stays as it is', async () => {
+    for (const readSessionCacheInfo of [async () => NO_INFO, undefined, async () => { throw new Error('x'); }]) {
+      const { out } = await status({ auth: authWith({ mode: 'off', state: 'off', reason: null }), readSessionCacheInfo });
+      assert.equal(out.session.sessionCache.note, OFF_NOTE);
+    }
+  });
+
+  it('the leftover note is only for state off: a session saved while the cache is on keeps its own note', async () => {
+    const { out } = await status({ auth: authWith({ mode: 'secret-store', state: 'saved', reason: null }), readSessionCacheInfo: async () => SAVED_INFO });
+    assert.notEqual(out.session.sessionCache.note, LEFTOVER);
+    assert.doesNotMatch(out.session.sessionCache.note, /still on this machine/);
+  });
+
+  it('savedAt is passed on only when it parses as a date', async () => {
+    for (const [savedAt, expected] of [
+      ['2026-12-13T09:00:00.000Z', '2026-12-13T09:00:00.000Z'],
+      ['not a date', null], ['', null], ['<script>', null], ['/home/someone/.airtable-user-mcp', null], [12345, null], [null, null],
+    ]) {
+      const { out } = await status({ readSessionCacheInfo: async () => ({ present: true, backend: 'file', savedAt }) });
+      assert.equal(out.session.sessionCache.savedAt, expected, String(savedAt));
+    }
+  });
+
+  it('a reason that is not an upper-case code is never echoed: reason and note say UNKNOWN', async () => {
+    const leaky = 'could not write C:\\Users\\someone\\.airtable-user-mcp for brwConn=SECRET';
+    const { out } = await status({ auth: authWith({ mode: 'file', state: 'not-saved', reason: leaky }), readSessionCacheInfo: async () => NO_INFO });
+    const sc = out.session.sessionCache;
+    assert.equal(sc.reason, 'UNKNOWN');
+    assert.match(sc.note, /\(UNKNOWN\)/);
+    assert.ok(!JSON.stringify(out).includes('SECRET') && !JSON.stringify(sc).includes('someone'));
+    for (const reason of ['lower_case', 'WITH SPACE', '', 'X'.repeat(80), 42]) {
+      const r = await status({ auth: authWith({ mode: 'file', state: 'not-saved', reason }), readSessionCacheInfo: async () => NO_INFO });
+      assert.equal(r.out.session.sessionCache.reason, 'UNKNOWN', String(reason));
+    }
   });
 
   it('status starts no OS tool: only the injected reader runs, the secret-store slot is never primed', async () => {

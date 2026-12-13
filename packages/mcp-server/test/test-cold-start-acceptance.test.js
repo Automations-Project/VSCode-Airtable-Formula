@@ -27,6 +27,9 @@ import { deleteSecureCredentials, describeSecureStore, secureStoreKey, writeSecu
 import { scrubbedEnv } from './scrub-env.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 keepEventLoopAlive();
 
 const ENTRY = fileURLToPath(new URL('../src/index.js', import.meta.url));

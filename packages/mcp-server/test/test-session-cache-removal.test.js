@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { removeSavedCredentials, runCredentialsCommand } from '../src/credentials-cli.js';
 import { startDaemonServer } from '../src/daemon/server.js';
-import { resetSessionCacheForTest, saveCachedSession, SESSION_CACHE_FILE } from '../src/session-cache.js';
+import { resetSessionCacheForTest, saveCachedSession, deleteCachedSession, SESSION_CACHE_FILE } from '../src/session-cache.js';
 import { createFakeSessionStore } from './fake-session-store.js';
 import { isolateCredentials } from './isolate-credentials.js';
 import { keepEventLoopAlive } from './keep-alive.js';
@@ -73,7 +73,9 @@ const leaky = (code) => Object.assign(new Error(`store said: ${LEAKY}`), { code 
 describe('an unavailable store is silent and a failed store is reported without a secret (all three removal paths)', () => {
   it('credentials clear: UNAVAILABLE thrown by the store: no line, exit 0; FAILED: the code only, exit 1', async () => {
     const quiet = await runCli(['clear'], { sessionCache: fakeSessionCache({ throws: leaky('SECURE_STORE_UNAVAILABLE') }) });
-    // a thrown error is reported by its code; UNAVAILABLE as a thrown error is still not a secret leak
+    // a THROWN UNAVAILABLE (a store this machine does not have) is silent too: exit 0 and no error line
+    assert.equal(quiet.exitCode, 0);
+    assert.equal(quiet.err, '');
     assert.ok(!(quiet.out + quiet.err).includes('FAKE-COOKIE'));
     const quiet2 = await runCli(['clear'], { sessionCache: fakeSessionCache({ result: { removed: false, error: 'SECURE_STORE_UNAVAILABLE' } }) });
     assert.equal(quiet2.exitCode, 0);
@@ -94,10 +96,40 @@ describe('an unavailable store is silent and a failed store is reported without 
     const quiet = await run(fakeSessionCache({ result: { removed: false, error: 'SECURE_STORE_UNAVAILABLE' } }));
     assert.equal(quiet.result.ok, true);
     assert.equal(quiet.out, '');
+    const quietThrown = await run(fakeSessionCache({ throws: leaky('SECURE_STORE_UNAVAILABLE') }));
+    assert.equal(quietThrown.result.ok, true);
+    assert.equal(quietThrown.out, '');
     const failed = await run(fakeSessionCache({ throws: leaky('SECURE_STORE_FAILED') }));
     assert.equal(failed.result.ok, false);
     assert.match(failed.out, /SECURE_STORE_FAILED/);
     assert.ok(!failed.out.includes('FAKE-COOKIE') && !failed.out.includes('user.leak@example.test'));
+  });
+});
+
+describe('a saved session in the plaintext file that cannot be removed is reported even on a machine with no secret store (M-1)', () => {
+  const eacces = () => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); };
+  /** A real deleteCachedSession over a file-backed pointer it cannot unlink, next to a store that is UNAVAILABLE. */
+  async function stuck() {
+    const store = createFakeSessionStore();
+    store.fail.write = 'SECURE_STORE_UNAVAILABLE';
+    resetSessionCacheForTest(store.deps);
+    await saveCachedSession({ configDir: home, mode: 'file', session: { email: 'a@example.test', cookieHeader: 'c=fake-cookie-1', csrfToken: 't', userId: 'u' } });
+    assert.ok(fs.existsSync(path.join(home, SESSION_CACHE_FILE)));
+    const deps = { deleteSecure: async () => { throw storeError('SECURE_STORE_UNAVAILABLE'); }, fs: { unlinkSync: eacces, rmSync: eacces } };
+    return { delete: (opts) => deleteCachedSession({ ...opts, deps }) };
+  }
+
+  it('credentials clear: exit 1 and "could not remove the saved login session"', async () => {
+    const r = await runCli(['clear'], { sessionCache: await stuck() });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.err, /Could not remove the saved login session: FILE_WRITE_FAILED/);
+  });
+
+  it('logout: ok false and a warning naming the saved login session', async () => {
+    const out = [];
+    const r = await removeSavedCredentials({ secureStore: fakeSecureStore(), sessionCache: await stuck(), stdout: { write: (s) => out.push(s) }, home });
+    assert.equal(r.ok, false);
+    assert.match(out.join(''), /the saved login session could not be removed \(FILE_WRITE_FAILED\)/);
   });
 });
 
@@ -235,6 +267,28 @@ describe('the daemon', () => {
       assert.deepEqual(sc.deletes, [{ configDir: home, force: true }]);
     });
 
+    it('clear: true abandons a session that is being set up, once, BEFORE the first reset; a normal push does not', async () => {
+      const { AirtableAuth } = await import('../src/auth.js');
+      const auth = new AirtableAuth({ idleParkMs: 0, killBrowserTree: async () => ({ killed: false, pids: [] }) });
+      const seen = [];
+      const original = auth.abandonSession.bind(auth);
+      auth.abandonSession = () => { seen.push({ loggedInAtCall: auth.isLoggedIn, generation: auth._sessionGeneration }); return original(); };
+      srv = await startDaemonServer({ port: 0, configDir: home, auth, secureStore: fakeSecureStore(), sessionCache: sessionCacheFake() });
+      auth.isLoggedIn = true;
+      auth._credentials = { cookieHeader: 'brw=live', csrfToken: 'T' };
+      const push = await post({ authMode: 'direct-login', email: 'a@example.test', password: 'fake-password-123' });
+      assert.equal(push.status, 200);
+      assert.deepEqual(seen, [], 'a normal credential push does not abandon');
+      auth.isLoggedIn = true;
+      auth._credentials = { cookieHeader: 'brw=live', csrfToken: 'T' };
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].loggedInAtCall, true, 'called before the first resetAuthSession()');
+      assert.equal(auth._sessionGeneration, seen[0].generation + 1);
+      assert.equal(auth.isLoggedIn, false);
+    });
+
     it('resets the auth session after the saved session was removed too (a call that logged in during that await is not left running)', async () => {
       const { AirtableAuth } = await import('../src/auth.js');
       const auth = new AirtableAuth({ idleParkMs: 0, killBrowserTree: async () => ({ killed: false, pids: [] }) });
@@ -275,6 +329,21 @@ describe('the daemon', () => {
       assert.match(r.body.persistError, /SECURE_STORE_FAILED/);
       const text = JSON.stringify(r.body);
       assert.ok(!text.includes('FAKE-COOKIE') && !text.includes('user.leak@example.test'));
+    });
+
+    it('a plaintext file that cannot be removed next to an UNAVAILABLE store: the reply carries FILE_WRITE_FAILED in persistError', async () => {
+      const eacces = () => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); };
+      const store = createFakeSessionStore();
+      store.fail.write = 'SECURE_STORE_UNAVAILABLE';
+      resetSessionCacheForTest(store.deps);
+      await saveCachedSession({ configDir: home, mode: 'file', session: { email: 'a@example.test', cookieHeader: 'c=fake-cookie-1', csrfToken: 't', userId: 'u' } });
+      const deps = { deleteSecure: async () => { throw storeError('SECURE_STORE_UNAVAILABLE'); }, fs: { unlinkSync: eacces, rmSync: eacces } };
+      const sc = sessionCacheFake();
+      sc.delete = (opts) => deleteCachedSession({ ...opts, deps });
+      srv = await startDaemonServer({ port: 0, configDir: home, secureStore: fakeSecureStore(), sessionCache: sc });
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.match(r.body.persistError, /FILE_WRITE_FAILED/);
     });
 
     it('an UNAVAILABLE store that throws is not reported either', async () => {

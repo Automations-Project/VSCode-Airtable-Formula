@@ -561,6 +561,8 @@ describe('ensureSessionHealthy keeps a saved session it could not check (I1 / A9
     ['no answer (status 0)', () => ({ status: 0, body: '', error: 'ECONNRESET' })],
     ['429', () => ({ status: 429, body: '' })],
     ['503', () => ({ status: 503, body: '' })],
+    // The only case where the health check really gets an HTTP status back that is not 401: _apiCall returns it.
+    ['500 (an answer with a status of its own)', () => ({ status: 500, body: '' })],
   ]) {
     it(`the health request gets ${label}: the saved copy stays and directLogin is not called again`, async () => {
       const a = await loggedIn();
@@ -580,6 +582,109 @@ describe('ensureSessionHealthy keeps a saved session it could not check (I1 / A9
     await a.auth.ensureSessionHealthy();
     assert.ok(a.login.n >= 2);
     assert.ok(store.calls.some((c) => c[0] === 'delete'));
+  });
+});
+
+describe('signing out while a session is being set up (M-2: abandonSession)', () => {
+  const ABANDONED = /^SESSION_INVALID: signed out while the session was being set up; nothing was kept\. Call again after signing in\.$/;
+  const gate = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
+
+  it('a login that resolves after abandonSession(): nothing saved, the error is thrown, this mint sets no credentials', async () => {
+    setMode('secret-store');
+    const g = gate();
+    const a = makeAuth();
+    const inner = a.login.fn;
+    a.auth._directLogin = async (args) => { await g.promise; return inner(args); };
+    const pending = a.auth.ensureLoggedIn().then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    a.auth.abandonSession();
+    g.release();
+    const err = await pending;
+    assert.match(err.message, ABANDONED);
+    assert.equal(a.login.n, 1, 'the login itself ran (it was in flight)');
+    assert.equal(a.auth._credentials, null);
+    assert.equal(a.auth.isLoggedIn, false);
+    assert.deepEqual(store.calls.filter((c) => c[0] === 'write'), [], 'nothing was saved');
+    assert.ok(!fs.existsSync(pointer()));
+  });
+
+  it('a probe that answers ok after abandonSession(): the saved session is not adopted', async () => {
+    setMode('secret-store');
+    await makeAuth().auth.ensureLoggedIn(); // saved
+    const g = gate();
+    const b = makeAuth();
+    b.transport.probe = async () => { await g.promise; return { status: 200, body: '{}' }; };
+    const pending = b.auth.ensureLoggedIn().then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    b.auth.abandonSession();
+    g.release();
+    const err = await pending;
+    assert.match(err.message, ABANDONED);
+    assert.equal(b.auth._credentials, null);
+    assert.equal(b.login.n, 0);
+  });
+
+  it('a save that is in flight when abandonSession() is called: the saved copy is deleted afterwards (force) and the error is thrown', async () => {
+    setMode('secret-store');
+    const g = gate();
+    resetSessionCacheForTest({
+      ...store.deps,
+      writeSecure: async (...args) => { await g.promise; return store.deps.writeSecure(...args); },
+      stderr: (l) => lines.push(l),
+    });
+    const a = makeAuth();
+    const pending = a.auth.ensureLoggedIn().then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 30));
+    a.auth.abandonSession();
+    g.release();
+    const err = await pending;
+    assert.match(err.message, ABANDONED);
+    assert.equal(a.auth._credentials, null);
+    assert.ok(!store.items.has(home()), 'the item that was written is gone');
+    assert.ok(!fs.existsSync(pointer()), 'and so is the pointer');
+    assert.ok(store.calls.some((c) => c[0] === 'delete'));
+  });
+
+  it('a credential push (the route resets the fields but does not abandon) during a login: the session is saved as before', async () => {
+    setMode('secret-store');
+    const g = gate();
+    const a = makeAuth();
+    const inner = a.login.fn;
+    a.auth._directLogin = async (args) => { await g.promise; return inner(args); };
+    const pending = a.auth.ensureLoggedIn().then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    // what POST /daemon/auth-credentials does to the auth object
+    a.auth.isLoggedIn = false; a.auth._credentials = null; a.auth.csrfToken = null; a.auth.resetSessionHealth();
+    g.release();
+    assert.equal(await pending, null);
+    assert.equal(a.auth.getSessionCacheState().state, 'saved');
+    assert.ok(store.items.has(home()));
+    assert.equal(cookieOf(a.auth), 'brwConn=login-cookie-1');
+  });
+
+  it('abandonSession() does nothing else: no state, credentials or file changes', async () => {
+    setMode('secret-store');
+    const a = makeAuth();
+    await a.auth.ensureLoggedIn();
+    const before = { creds: a.auth._credentials, state: a.auth.getSessionCacheState(), calls: store.calls.length };
+    a.auth.abandonSession();
+    assert.equal(a.auth._credentials, before.creds);
+    assert.deepEqual(a.auth.getSessionCacheState(), before.state);
+    assert.equal(store.calls.length, before.calls);
+    assert.equal(a.auth.isLoggedIn, true);
+  });
+
+  it('with the switch off nothing changes: an abandoned login still completes as it always did', async () => {
+    const g = gate();
+    const a = makeAuth();
+    const inner = a.login.fn;
+    a.auth._directLogin = async (args) => { await g.promise; return inner(args); };
+    const pending = a.auth.ensureLoggedIn().then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    a.auth.abandonSession();
+    g.release();
+    assert.equal(await pending, null);
+    assert.equal(cookieOf(a.auth), 'brwConn=login-cookie-1');
   });
 });
 
@@ -623,26 +728,82 @@ describe('concurrency', () => {
   });
 });
 
-describe('nothing secret is returned in an error either (M6c)', () => {
-  it('the unknown-verdict error never carries the cookie, the csrf token or the e-mail, even when the response body echoes them', async () => {
+describe('nothing secret is returned in an error either (M6c / I-1)', () => {
+  // A realistic Cookie header: three cookies, about 1.5 KB, every value unique so a window of one is a real match.
+  const word = (seed, n) => { let out = ''; let x = seed; while (out.length < n) { x = (x * 1103515245 + 12345) % 2147483648; out += x.toString(36); } return out.slice(0, n); };
+  const V1 = `A${word(11, 480)}`;
+  const V2 = `B${word(22, 480)}`;
+  const V3 = `C${word(33, 480)}`;
+  const HEADER = `brwConn=${V1}; __Host-airtable-session=${V2}; AWSALB=${V3}`;
+  const CSRF_TOKEN = `CSRF${word(44, 40)}`;
+  const WINDOW = 16;
+
+  /** True when any WINDOW-character window of `secret` (compared lower-cased when `ci`) appears in `text`. */
+  function leaksWindow(text, secret, ci = false) {
+    const hay = ci ? text.toLowerCase() : text;
+    const needle = ci ? secret.toLowerCase() : secret;
+    for (let i = 0; i + WINDOW <= needle.length; i++) if (hay.includes(needle.slice(i, i + WINDOW))) return true;
+    return false;
+  }
+
+  async function runWith(probe) {
     setMode('secret-store');
-    await makeAuth().auth.ensureLoggedIn();
+    await saveCachedSession({ configDir: home(), mode: 'secret-store', session: { email: EMAIL_NORM, cookieHeader: HEADER, csrfToken: CSRF_TOKEN, userId: 'usrP' } });
     const b = makeAuth();
-    b.transport.probe = (req) => ({ status: 500, body: `oops: ${req.headers.Cookie} csrf=csrf-1 user=${EMAIL}` });
-    const errors = [];
-    for (let i = 0; i < 2; i++) {
-      const err = await b.auth.ensureLoggedIn().then(() => null, (e) => e);
-      assert.ok(err);
-      errors.push(err.message, String(err.stack));
-    }
-    b.transport.probe = () => ({ status: 0, body: '', error: `connect failed for brwConn=login-cookie-1 and ${EMAIL}` });
+    b.transport.probe = probe;
     const err = await b.auth.ensureLoggedIn().then(() => null, (e) => e);
-    errors.push(err.message);
-    const text = [...errors, ...lines, ...errLines].join('\n');
-    for (const secret of ['login-cookie-1', 'csrf-1', EMAIL, EMAIL_NORM]) {
-      assert.ok(!text.includes(secret), `leaked ${secret}`);
+    assert.ok(err, 'the call must fail with the unchecked-session error');
+    assert.match(err.message, /^SESSION_INVALID: the saved session could not be checked/);
+    assert.equal(b.login.n, 0);
+    return { err, all: [err.message, String(err.stack), ...lines, ...errLines].join('\n') };
+  }
+
+  function assertClean(all) {
+    for (const v of [V1, V2, V3]) assert.ok(!leaksWindow(all, v), `a ${WINDOW}-character window of a cookie value leaked`);
+    assert.ok(!leaksWindow(all, HEADER), 'the header leaked');
+    assert.ok(!leaksWindow(all, CSRF_TOKEN), 'the csrf token leaked');
+    assert.ok(!all.includes(CSRF_TOKEN));
+    for (const spelling of [EMAIL, EMAIL_NORM, EMAIL_NORM.replace('@', '%40'), EMAIL.replace('@', '%40')]) {
+      assert.ok(!leaksWindow(all, spelling, true), `the e-mail leaked as ${spelling}`);
     }
-    assert.ok(errors[0].includes('[redacted]'), 'the echoed cookie was redacted');
+  }
+
+  it('no answer: an error text that echoes the whole header starting near character 100 (it straddles the 200-character cut)', async () => {
+    const { err, all } = await runWith(() => ({ status: 0, body: '', error: `${'x'.repeat(100)}${HEADER} (end)` }));
+    assertClean(all);
+    assert.match(err.message, /could not be reached/);
+    assert.ok(err.message.includes('[redacted]'));
+  });
+
+  it('no answer: an error text that echoes ONE cookie value only', async () => {
+    const { all } = await runWith(() => ({ status: 0, body: '', error: `invalid session token ${V2} rejected` }));
+    assertClean(all);
+  });
+
+  it('no answer: an error text that echoes the e-mail with the @ written as %40 (any case), and the csrf token', async () => {
+    const { all } = await runWith(() => ({ status: 0, body: '', error: `lookup failed for ${EMAIL.replace('@', '%40')} and ${EMAIL_NORM.replace('@', '%40')} csrf=${CSRF_TOKEN}` }));
+    assertClean(all);
+  });
+
+  it('no answer: a value that straddles the cut is redacted before the cut, not after', async () => {
+    const { err, all } = await runWith(() => ({ status: 0, body: '', error: `${'y'.repeat(150)}${V3}` }));
+    assertClean(all);
+    assert.ok(err.message.length < 700);
+  });
+
+  it('an HTTP answer: only the status is named, never the body, even a body that echoes the header', async () => {
+    const { err, all } = await runWith(() => ({ status: 500, body: JSON.stringify({ error: 'SERVER_ERROR', request: { cookie: HEADER, csrf: CSRF_TOKEN, user: EMAIL } }) }));
+    assertClean(all);
+    assert.match(err.message, /Airtable answered HTTP 500/);
+    assert.ok(!err.message.includes('SERVER_ERROR'), 'no response body in the text');
+  });
+
+  it('every other unknown status says only its number', async () => {
+    for (const status of [408, 429, 502, 302]) {
+      const { err } = await runWith(() => ({ status, body: `echo ${HEADER}` }));
+      assert.match(err.message, new RegExp(`Airtable answered HTTP ${status}\\)`));
+      assert.ok(!err.message.includes('echo'));
+    }
   });
 });
 

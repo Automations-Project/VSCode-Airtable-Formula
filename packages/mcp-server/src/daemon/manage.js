@@ -314,10 +314,12 @@ function reasonCode(reason) {
 }
 
 /** The sentence `status` gives for each state of the cache; also the base of what `doctor` says. Plain words, no value. */
-function sessionCacheNote({ mode, state, reason }) {
+function sessionCacheNote({ mode, state, reason, leftover = false }) {
   switch (state) {
     case 'off':
-      return 'The session cache is off: each new server process logs in again.';
+      return leftover
+        ? 'The session cache is off, but a session saved earlier is still on this machine: the next daemon start removes it, and so do "credentials clear" and "logout".'
+        : 'The session cache is off: each new server process logs in again.';
     case 'none':
       return 'The session cache is on; this process has not restored or saved a session yet.';
     case 'restored':
@@ -359,8 +361,10 @@ async function readSessionCacheForStatus(configDir, env, auth, deps) {
     state,
     reason,
     backend: info?.backend === 'secret-store' || info?.backend === 'file' ? info.backend : null,
-    savedAt: typeof info?.savedAt === 'string' ? info.savedAt : null,
-    note: sessionCacheNote({ mode, state, reason }),
+    // Only what parses as a date: the field is read by people and, for a tunnel caller, by models.
+    savedAt: typeof info?.savedAt === 'string' && Number.isFinite(Date.parse(info.savedAt)) ? info.savedAt : null,
+    // A file the reader found (even one it could not read) while the cache is off: a leftover of earlier use.
+    note: sessionCacheNote({ mode, state, reason, leftover: info?.present === true }),
   };
 }
 

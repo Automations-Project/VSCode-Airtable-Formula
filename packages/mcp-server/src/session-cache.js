@@ -59,8 +59,8 @@ function realDeps() {
     fs: {
       closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, unlinkSync, writeSync,
     },
-    // O_NOFOLLOW and O_NONBLOCK do not exist on Windows: a missing constant is simply left out.
-    readFlags: (fsConstants.O_RDONLY | 0) | (fsConstants.O_NOFOLLOW | 0) | (fsConstants.O_NONBLOCK | 0),
+    // O_NOFOLLOW, O_NONBLOCK and O_NOCTTY do not exist on Windows: a missing constant is simply left out.
+    readFlags: (fsConstants.O_RDONLY | 0) | (fsConstants.O_NOFOLLOW | 0) | (fsConstants.O_NONBLOCK | 0) | (fsConstants.O_NOCTTY | 0),
     platform: process.platform,
     getuid: typeof process.getuid === 'function' ? () => process.getuid() : null,
     now: () => Date.now(),
@@ -169,8 +169,6 @@ function statPointer(d, file) {
 /** Temp files of an interrupted save (they can hold a session): `session-cache.json.<pid>.<rand>.tmp`. */
 const TEMP_PREFIX = `${SESSION_CACHE_FILE}.`;
 const STALE_TEMP_MS = 60_000;
-/** Temp files THIS process is writing right now: no sweep may touch them. */
-const inFlightTemps = new Set();
 
 /**
  * Remove temp files of an interrupted save from the config dir, by name, with `unlink` (a link named like
@@ -184,7 +182,6 @@ function sweepTemps(d, configDir, olderThanMs) {
     for (const name of d.fs.readdirSync(configDir)) {
       if (!name.startsWith(TEMP_PREFIX) || !name.endsWith('.tmp') || name.length <= TEMP_PREFIX.length + 4) continue;
       const full = path.join(configDir, name);
-      if (inFlightTemps.has(full)) continue;
       try {
         if (olderThanMs !== null) {
           const st = d.fs.lstatSync(full);
@@ -267,7 +264,6 @@ function writePointerAtomic(d, configDir, object) {
   d.fs.mkdirSync(configDir, { recursive: true });
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   sweepTemps(d, configDir, STALE_TEMP_MS); // leftovers of an interrupted save hold a session in plaintext
-  inFlightTemps.add(tmp);
   let fd = null;
   try {
     fd = d.fs.openSync(tmp, 'wx', 0o600);
@@ -279,19 +275,22 @@ function writePointerAtomic(d, configDir, object) {
     if (fd !== null) { try { d.fs.closeSync(fd); } catch { /* best effort */ } }
     try { d.fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
     throw e;
-  } finally {
-    inFlightTemps.delete(tmp);
   }
 }
 
-/** Unlink the pointer path itself (never what a symlink points at). true when something was removed. */
+/**
+ * Unlink the pointer path itself (never what a symlink points at). { removed, failed }: ENOENT (someone else
+ * removed it first) is neither; any other failure that `rm` cannot clear either is `failed`.
+ */
 function removePointer(d, file) {
   try {
     d.fs.unlinkSync(file);
-    return true;
+    return { removed: true, failed: false };
   } catch (e) {
-    if (e && e.code === 'ENOENT') return false;
-    try { d.fs.rmSync(file, { force: true }); return true; } catch { return false; }
+    if (e && e.code === 'ENOENT') return { removed: false, failed: false };
+    try { d.fs.rmSync(file, { force: true }); return { removed: true, failed: false }; } catch (e2) {
+      return e2 && e2.code === 'ENOENT' ? { removed: false, failed: false } : { removed: false, failed: true };
+    }
   }
 }
 
@@ -338,8 +337,9 @@ export async function deleteCachedSession({ configDir, force = false, deps } = {
       // Anything that is not a readable pointer of ours may have an item behind it: touch the store then.
       const read = readPointer(d, file);
       if (read.kind !== 'ok' || read.pointer.backend === 'secret-store') touchStore = true;
-      removed = removePointer(d, file);
-      if (!removed) error = 'FILE_WRITE_FAILED';
+      const gone = removePointer(d, file);
+      removed = gone.removed;
+      if (gone.failed) error = 'FILE_WRITE_FAILED';
     } else if (found.state === 'error') {
       touchStore = true;
     }
@@ -350,7 +350,9 @@ export async function deleteCachedSession({ configDir, force = false, deps } = {
       try {
         if (await d.deleteSecure({ configDir, slot: 'session' })) removed = true;
       } catch (e) {
-        error = STORE_CODES.has(e?.code) ? e.code : 'SECURE_STORE_FAILED';
+        // The FIRST failure wins: a plaintext file that could not be removed must not be hidden behind the
+        // UNAVAILABLE a machine with no secret store answers to every forced delete.
+        error = error ?? (STORE_CODES.has(e?.code) ? e.code : 'SECURE_STORE_FAILED');
       }
     }
     return error ? { removed, error } : { removed };

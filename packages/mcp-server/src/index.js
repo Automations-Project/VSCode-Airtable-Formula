@@ -16,7 +16,7 @@ if (cliArgs.length > 0 && !isDaemonStart) {
 if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
   const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
-  const { reacquireDaemon, createDaemonProxy } = await import('./daemon/attach-proxy.js');
+  const { reacquireDaemon, createDaemonProxy, attachMismatchLine } = await import('./daemon/attach-proxy.js');
   const { getHomeDir } = await import('./paths.js');
 
   const configDir = getHomeDir();
@@ -61,27 +61,9 @@ if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
       // mis-reported as "session dead". A silent config override is a much smaller
       // problem than a crash loop — but silent is the part worth fixing, so make it
       // visible. `manage_daemon action="status"` and /daemon/health report the same
-      // three fields for anyone who reads this later.
-      const mine = {
-        authMode: (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
-        httpClient: process.env.AIRTABLE_HTTP_CLIENT || 'fetch',
-      };
-      const theirs = daemon.health ?? {};
-      const differing = Object.keys(mine).filter(
-        // Only report what the daemon actually told us. An older daemon predating
-        // these health fields returns undefined — unknown is not a mismatch.
-        (k) => theirs[k] !== undefined && theirs[k] !== mine[k],
-      );
-      if (differing.length) {
-        process.stderr.write(
-          `[airtable-mcp] attached to the daemon already running at pid ${daemon.pid} (port ${daemon.port}); ` +
-          `it was started with a different configuration, and ITS settings apply, not this client's: ` +
-          differing.map((k) => `${k}=${theirs[k]} (you configured ${mine[k]})`).join(', ') +
-          `. Daemon configDir=${theirs.configDir ?? 'unknown'}. ` +
-          `To run under your own settings instead, set AIRTABLE_NO_DAEMON=1 for this client, ` +
-          `or stop the daemon (\`npx airtable-user-mcp daemon stop\`) and let it restart from your env.\n`
-        );
-      }
+      // fields (authMode, httpClient, sessionCache) for anyone who reads this later.
+      const mismatch = attachMismatchLine({ daemon });
+      if (mismatch) process.stderr.write(mismatch);
 
       const stdioTransport = new StdioServerTransport(process.stdin, process.stdout);
       // A daemon restart (the user or the extension restarting it after a settings
