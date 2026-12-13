@@ -365,15 +365,20 @@ describe('the probe verdicts', () => {
   }
 
   it('an unchecked session during recovery leaves the working credentials in place', async () => {
+    // (changed: a no-answer request in a process that runs on a session checks THAT session, not the saved copy,
+    // so the error is the "request got no answer" one; the saved copy is neither read nor deleted)
     await saved();
     const b = makeAuth();
     await b.auth.ensureLoggedIn(); // restores
     const before = b.auth._credentials;
+    store.calls.length = 0;
     b.transport.api = () => ({ status: 0, body: '', error: 'ECONNRESET' });
     b.transport.probe = () => ({ status: 503, body: '' });
-    await assert.rejects(b.auth.get('/v0.3/x', 'app1'), /SESSION_INVALID: the saved session could not be checked/);
+    await assert.rejects(b.auth.get('/v0.3/x', 'app1'), /SESSION_INVALID: the request got no answer and the session could not be checked \(Airtable answered HTTP 503\)/);
     assert.equal(b.auth._credentials, before);
     assert.equal(b.login.n, 0);
+    assert.deepEqual(store.calls, [], 'the saved copy was not touched');
+    assert.ok(fs.existsSync(pointer()));
   });
 });
 
@@ -435,7 +440,7 @@ describe('recovery with the cache on', () => {
     assert.equal(a.login.n, 2);
   });
 
-  it('a transport error (no HTTP answer): the saved session is probed, answers 200, no login, the call is retried', async () => {
+  it('a transport error (no HTTP answer): the session in use is checked (not the saved copy), answers 200, no login, the call is retried', async () => {
     const a = await loggedIn();
     let n = 0;
     a.transport.api = () => (++n === 1 ? { status: 0, body: '', error: 'ECONNRESET' } : { status: 200, body: '{}' });
@@ -447,7 +452,8 @@ describe('recovery with the cache on', () => {
     assert.equal(n, 2, 'the call was retried');
     // this process logged in and saved this very session: confirming it is not a restore
     assert.equal(a.auth.getSessionCacheState().state, 'saved');
-    assert.ok(errLines.some((l) => l.includes('checked and is still accepted')));
+    assert.ok(errLines.some((l) => l.includes('the request got no answer from Airtable; the session was checked and is still accepted (no login)')));
+    assert.ok(!errLines.some((l) => l.includes('the saved session was checked')), 'the saved copy was not the one checked');
     assert.ok(!errLines.some((l) => l.includes('reusing the saved session')));
   });
 
@@ -481,7 +487,7 @@ describe('recovery with the cache on', () => {
     assert.equal(a.auth.getSessionCacheState().state, 'restored', 'a different saved session REPLACES what this process runs on');
   });
 
-  it('the log says what is true: a refusal re-runs the login, no answer checks the saved session', async () => {
+  it('the log says what is true: a refusal re-runs the login, no answer checks the session in use', async () => {
     const a = await loggedIn();
     let n = 0;
     a.transport.api = () => (++n === 1 ? { status: 401, body: '' } : { status: 200, body: '{}' });
@@ -492,7 +498,8 @@ describe('recovery with the cache on', () => {
     a.transport.api = () => (++n === 1 ? { status: 0, body: '', error: 'ECONNRESET' } : { status: 200, body: '{}' });
     await a.auth.get('/v0.3/x', 'app1');
     assert.ok(!errLines.some((l) => l.includes('session rejected')));
-    assert.ok(errLines.some((l) => l.includes('got no answer') && l.includes('Checking the saved session')));
+    assert.ok(errLines.some((l) => l.includes('got no answer') && l.includes('the session was checked and is still accepted (no login)')));
+    assert.ok(!errLines.some((l) => l.includes('Checking the saved session')), 'no saved copy is looked at while a session is in memory');
   });
 
   it('after a restore init says it is ready on the saved session, after a login it says complete', async () => {

@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AirtableAuth } from '../src/auth.js';
-import { resetSessionCacheForTest } from '../src/session-cache.js';
+import { resetSessionCacheForTest, SESSION_CACHE_FILE } from '../src/session-cache.js';
 import { isolateCredentials } from './isolate-credentials.js';
 import { createFakeSessionStore } from './fake-session-store.js';
 
 /**
  * direct-login: a request that got NO answer (a timeout, a network error) must never cause a login by
- * itself. With no saved-session path in play (the cache off, or on with nothing saved) the session in use is
- * checked with one request: accepted -> kept; refused -> a login, as for a 401; not answered -> the call
- * fails and the session is kept. With a saved copy the existing saved-session path decides (pinned in
- * test-auth-session-cache.test.js and once more here). Every login is a fake `directLogin`, every Airtable
- * answer comes from a fake transport, the home is a temp directory: nothing reaches airtable.com.
+ * itself. In a process that has a session in memory, whatever AIRTABLE_SESSION_CACHE says and whatever was
+ * saved, the session in use is checked with one request: accepted -> kept; refused -> a login, as for a 401;
+ * not answered -> the call fails and the session (and any saved copy) is kept. The saved copy is not read on
+ * that path. Every login is a fake `directLogin`, every Airtable answer comes from a fake transport, the home
+ * is a temp directory: nothing reaches airtable.com.
  */
 
 isolateCredentials();
@@ -48,6 +48,7 @@ afterEach(() => {
 
 const home = () => process.env.AIRTABLE_USER_MCP_HOME;
 const guardFile = () => path.join(home(), 'login-guard.json');
+const pointer = () => path.join(home(), SESSION_CACHE_FILE);
 const setMode = (v) => { process.env.AIRTABLE_SESSION_CACHE = v; };
 
 /** A fake login that counts, and mints a distinct session each time (`sessionOf(n)` overrides the session). */
@@ -197,6 +198,7 @@ describe('cache off: a request with no answer checks the session in use and does
     a.transport.api = once(NO_ANSWER);
     a.transport.probe = () => ({ status: 404, body: '' });
     assert.equal((await a.auth.get('/v0.3/x', 'app1')).status, 200);
+    assert.equal(a.transport.probes().length, 1, 'one check (the old code logged in with none)');
     assert.equal(a.login.n, 2);
   });
 
@@ -240,19 +242,68 @@ describe('cache off: a request with no answer checks the session in use and does
     }
   });
 
-  it('a credential push that replaced the session during the check is not overwritten', async () => {
+  it('a credential push or sign-out that CLEARED the session during the check (what the daemon\'s resetAuthSession does): nothing is assigned and no "still accepted" line', async () => {
     const a = await loggedIn();
     a.transport.api = once(NO_ANSWER);
     a.transport.probe = () => {
-      a.auth._credentials = { cookieHeader: 'brwConn=pushed-meanwhile', csrfToken: 'csrf-pushed', userId: 'usrPUSHED' };
+      // daemon/server.js resetAuthSession(): isLoggedIn = false, _credentials = null, csrfToken = null
+      a.auth.isLoggedIn = false;
+      a.auth._credentials = null;
+      a.auth.csrfToken = null;
+      return { status: 200, body: '{}' };
+    };
+    await a.auth.get('/v0.3/x', 'app1');
+    assert.equal(a.auth._credentials, null, 'nothing was assigned over the reset');
+    assert.equal(a.auth.csrfToken, null);
+    assert.equal(a.auth.isLoggedIn, false);
+    assert.equal(a.login.n, 1, 'this recovery made no login');
+    assert.ok(!errLines.some((l) => l.includes('still accepted')), errLines.join('\n'));
+  });
+
+  it('a credential push that REPLACED the session during the check is not overwritten and no "still accepted" line', async () => {
+    const a = await loggedIn();
+    const pushed = { cookieHeader: 'brwConn=pushed-meanwhile', csrfToken: 'csrf-pushed', userId: 'usrPUSHED' };
+    a.transport.api = once(NO_ANSWER);
+    a.transport.probe = () => {
+      a.auth._credentials = pushed;
       a.auth.csrfToken = 'csrf-pushed';
       return { status: 200, body: '{}' };
     };
     const res = await a.auth.get('/v0.3/x', 'app1');
     assert.equal(res.status, 200);
-    assert.equal(cookieOf(a.auth), 'brwConn=pushed-meanwhile');
+    assert.equal(a.auth._credentials, pushed);
     assert.equal(a.auth.csrfToken, 'csrf-pushed');
     assert.equal(a.login.n, 1);
+    assert.ok(!errLines.some((l) => l.includes('still accepted')), errLines.join('\n'));
+    assert.equal(cookieSent(a.transport.apiRequests().at(-1)), 'brwConn=pushed-meanwhile', 'the retry runs on what is there now');
+  });
+
+  it('a refused check hands the mint the cookie that was CHECKED, even when a push replaced the session meanwhile', async () => {
+    const a = await loggedIn();
+    const checked = cookieOf(a.auth);
+    const seen = [];
+    const mint = a.auth._mintDirectSession.bind(a.auth);
+    a.auth._mintDirectSession = (opts) => { seen.push(opts); return mint(opts); };
+    a.transport.api = once(NO_ANSWER);
+    a.transport.probe = () => {
+      assert.equal(cookieSent(a.transport.probes().at(-1)), checked, 'the check carried the session in use');
+      a.auth._credentials = { cookieHeader: 'brwConn=pushed-meanwhile', csrfToken: 'csrf-pushed', userId: 'usrPUSHED' };
+      return { status: 401, body: '' };
+    };
+    await a.auth.get('/v0.3/x', 'app1');
+    assert.deepEqual(seen, [{ refusedCookie: checked }]);
+    assert.equal(a.login.n, 2);
+  });
+
+  it('a refusal of the API request itself still hands the mint the cookie in use', async () => {
+    const a = await loggedIn();
+    const inUse = cookieOf(a.auth);
+    const seen = [];
+    const mint = a.auth._mintDirectSession.bind(a.auth);
+    a.auth._mintDirectSession = (opts) => { seen.push(opts); return mint(opts); };
+    a.transport.api = once({ status: 401, body: '' });
+    await a.auth.get('/v0.3/x', 'app1');
+    assert.deepEqual(seen, [{ refusedCookie: inUse }]);
   });
 
   it('a 401 to the API request itself is a refusal: exactly one login and NO check request', async () => {
@@ -318,28 +369,80 @@ describe('cache off: ensureSessionHealthy', () => {
 });
 
 describe('cache on', () => {
-  it('a saved copy of the session in use: the EXISTING path checks it (one check, its own log line), no login', async () => {
+  it('a saved copy exists: the session IN MEMORY is checked (one check, its cookie), no login, and the saved copy is not read', async () => {
     setMode('file');
     const a = await loggedIn();
     assert.equal(a.auth.getSessionCacheState().state, 'saved');
+    const before = cookieOf(a.auth);
+    const callsBefore = store.calls.length;
     a.transport.api = once(NO_ANSWER);
     const res = await a.auth.get('/v0.3/x', 'app1');
     assert.equal(res.status, 200);
     assert.equal(a.login.n, 1);
-    assert.equal(a.transport.probes().length, 1, 'one check, not two');
-    assert.ok(errLines.some((l) => l.includes(SAVED_LOG)), errLines.join('\n'));
-    assert.ok(!errLines.some((l) => l.includes(NEW_LOG)), 'the new path was not taken');
-    assert.ok(errLines.some((l) => l.includes('Checking the saved session')));
+    assert.equal(a.transport.probes().length, 1, 'exactly one check');
+    assert.equal(cookieSent(a.transport.probes()[0]), before, 'it carries the cookie in memory');
+    assert.ok(errLines.some((l) => l.includes(NEW_LOG)), errLines.join('\n'));
+    assert.ok(!errLines.some((l) => l.includes(SAVED_LOG)), 'the saved-copy line is not the one logged');
+    assert.deepEqual(store.calls.slice(callsBefore), [], 'the fake secret store recorded no call (no read) during the recovery');
+    assert.equal(a.auth.getSessionCacheState().state, 'saved');
   });
 
-  it('a saved copy that is refused: deleted, one login (existing behaviour)', async () => {
+  it('REGRESSION (review I1): a saved copy that cannot be read at the moment (a locked keyring: SECURE_STORE_FAILED on read) no longer leads to a login', async () => {
     setMode('file');
     const a = await loggedIn();
+    store.fail.read = 'SECURE_STORE_FAILED';
+    const callsBefore = store.calls.length;
+    a.transport.api = once(NO_ANSWER);
+    const res = await a.auth.get('/v0.3/x', 'app1');
+    assert.equal(res.status, 200);
+    assert.equal(a.login.n, 1, 'no further login (the review measured 2 logins and 0 checks)');
+    assert.equal(a.transport.probes().length, 1, 'one check');
+    assert.deepEqual(store.calls.slice(callsBefore), [], 'the store was not asked at all');
+  });
+
+  it('a saved copy exists and the check answers 401: exactly one login, the refused copy is deleted, the new session is saved, the retry carries the new cookie', async () => {
+    setMode('file');
+    const a = await loggedIn();
+    assert.equal(store.items.get(home()).cookieHeader, 'brwConn=login-cookie-1');
+    const callsBefore = store.calls.length;
     a.transport.api = once(NO_ANSWER);
     a.transport.probe = () => ({ status: 401, body: '' });
-    assert.equal((await a.auth.get('/v0.3/x', 'app1')).status, 200);
+    const res = await a.auth.get('/v0.3/x', 'app1');
+    assert.equal(res.status, 200);
     assert.equal(a.login.n, 2);
-    assert.equal(a.transport.probes().length, 1);
+    assert.equal(a.transport.probes().length, 1, 'the refused copy was deleted unprobed: only the one check');
+    const after = store.calls.slice(callsBefore).map((c) => c[0]);
+    assert.ok(after.includes('delete'), JSON.stringify(after));
+    assert.ok(after.lastIndexOf('delete') < after.lastIndexOf('write'), `the old copy goes before the new one is written: ${after}`);
+    assert.equal(store.items.get(home()).cookieHeader, 'brwConn=login-cookie-2', 'the newly minted session is what is saved');
+    assert.equal(a.auth.getSessionCacheState().state, 'saved');
+    assert.deepEqual(a.transport.apiRequests().map(cookieSent), ['brwConn=login-cookie-1', 'brwConn=login-cookie-2']);
+  });
+
+  it('a saved copy exists and the check gets no answer: the N1 error, no login, the saved copy is still there and untouched', async () => {
+    setMode('file');
+    const a = await loggedIn();
+    const callsBefore = store.calls.length;
+    a.transport.api = () => NO_ANSWER;
+    a.transport.probe = () => ({ status: 0, body: '', error: 'ECONNRESET' });
+    const err = await a.auth.get('/v0.3/x', 'app1').then(() => null, (e) => e);
+    assert.ok(err?.message.startsWith('SESSION_INVALID: the request got no answer and the session could not be checked ('), err?.message);
+    assert.ok(err.message.includes('no login was attempted'));
+    assert.equal(a.login.n, 1);
+    assert.ok(fs.existsSync(pointer()));
+    assert.equal(store.items.get(home()).cookieHeader, 'brwConn=login-cookie-1');
+    assert.deepEqual(store.calls.slice(callsBefore), [], 'nothing was read, written or deleted');
+  });
+
+  it('a process with NO session in memory still uses the saved copy (process start is unchanged): restored, no login', async () => {
+    setMode('file');
+    await loggedIn();
+    const b = makeAuth();
+    b.transport.api = once(NO_ANSWER);
+    const res = await b.auth.get('/v0.3/x', 'app1');
+    assert.equal(res.status, 200);
+    assert.equal(b.login.n, 0, 'restored at start, never logged in');
+    assert.equal(b.auth.getSessionCacheState().state, 'restored');
   });
 
   it('on but nothing saved (the store is unavailable, state not-saved): the new path checks the session in use, no login', async () => {
@@ -366,6 +469,7 @@ describe('cache on', () => {
     a.transport.api = once(NO_ANSWER);
     a.transport.probe = () => ({ status: 401, body: '' });
     assert.equal((await a.auth.get('/v0.3/x', 'app1')).status, 200);
+    assert.equal(a.transport.probes().length, 1, 'one check (the old code logged in with none)');
     assert.equal(a.login.n, 2);
     assert.equal(a.auth.getSessionCacheState().state, 'saved');
   });

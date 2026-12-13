@@ -255,12 +255,6 @@ export class AirtableAuth {
     return { mode, state: this._sessionCacheState.state, reason: this._sessionCacheState.reason };
   }
 
-  /** True when the saved-session path will check a saved copy of the session this process runs on. */
-  _runsOnSavedSession() {
-    const { state } = this.getSessionCacheState();
-    return state === 'saved' || state === 'restored';
-  }
-
   /**
    * Reset the dead-session circuit-breaker (e.g., after the user re-authenticates).
    * Deliberately does NOT touch the login guard: the records job calls this at the
@@ -1122,8 +1116,8 @@ export class AirtableAuth {
    * own Chromium launch.
    *
    * `refused`: Airtable ANSWERED that the session is not accepted (401, a persisting 403). false when
-   * there was no HTTP answer (a network error, a thrown request): the session may be perfectly good, and
-   * with the saved-session cache on it is probed and kept rather than replaced by a login.
+   * there was no HTTP answer (a network error, a thrown request): the session may be perfectly good, so in
+   * direct-login the session in memory is checked with one request and kept rather than replaced by a login.
    */
   async _recoverSession({ refused = true } = {}) {
     if (this._recovering) return;
@@ -1156,15 +1150,22 @@ export class AirtableAuth {
       // flow to mint fresh cookies/csrf.
       if (this._authMode === 'direct-login') {
         // A request that got no answer says nothing about the session, so it must never cause a login by
-        // itself (frequent logins are what Airtable's bot protection challenges). Unless the saved-session
-        // path below is about to check a saved copy of it, ask ONCE whether Airtable still accepts the
-        // session this process runs on: accepted -> keep it, no login; refused -> log in, as for a 401;
-        // not answered -> fail this call, keep the session, attempt no login.
-        if (!refused && this._credentials?.cookieHeader && !this._runsOnSavedSession()) {
+        // itself (frequent logins are what Airtable's bot protection challenges). Whatever the session-cache
+        // switch says, and whatever was saved, ask ONCE whether Airtable still accepts the session this
+        // process runs on (the saved copy is not read on this path): accepted -> keep it, no login; refused
+        // -> log in, as for a 401 (the mint then deletes a saved copy of exactly this session, or adopts a
+        // different saved one); not answered -> fail this call, keep the session and any saved copy, attempt
+        // no login. With no session in memory there is nothing to check: the mint below runs as before.
+        let checkedCookie = null;
+        if (!refused && this._credentials?.cookieHeader) {
           const current = this._credentials;
           const verdict = await this._probeSavedSession(current);
           if (verdict === 'ok') {
-            console.error('[auth] direct-login: the request got no answer from Airtable; the session was checked and is still accepted (no login).');
+            // A credential push or a sign-out that landed during the check replaced or cleared the session:
+            // then nothing is claimed here, and the caller's retry runs on whatever is there now.
+            if (this._credentials === current) {
+              console.error('[auth] direct-login: the request got no answer from Airtable; the session was checked and is still accepted (no login).');
+            }
             return;
           }
           if (verdict === 'unknown') {
@@ -1173,13 +1174,14 @@ export class AirtableAuth {
             );
           }
           refused = true; // Airtable answered the check, and not with "accepted"
+          checkedCookie = current.cookieHeader; // the cookie that was CHECKED, whatever this._credentials holds by now
         }
         console.error(refused
           ? '[auth] direct-login session rejected. Re-running login for fresh cookies...'
           : sessionCacheMode() === 'off'
             ? '[auth] direct-login: the request got no answer from Airtable. Re-running login for fresh cookies...'
             : '[auth] direct-login: the request got no answer from Airtable. Checking the saved session, or logging in again for fresh cookies...');
-        const refusedCookie = refused ? (this._credentials?.cookieHeader ?? null) : null;
+        const refusedCookie = refused ? (checkedCookie ?? this._credentials?.cookieHeader ?? null) : null;
         this.isLoggedIn = false;
         try {
           this._credentials = await this._mintDirectSession({ refusedCookie });
