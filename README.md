@@ -214,7 +214,7 @@ Manage Airtable bases with capabilities **not available through the official RES
 | **Extension Management** | 7 | Create, install, enable/disable, rename, duplicate, remove extensions |
 | **Tool Management** | 1 | List profiles, switch profile, toggle tools/categories (meta-tool, always enabled — not part of any profile) |
 | **Base Sync** | 1 | `sync_base` — copy a base's schema, views, and records to another base. `mode=plan`/`diff`/`status` are read-only; `mode=apply` mutates the destination and, with `policy=mirror` plus the confirmation flags, can delete tables, fields, views, sections and records; `mode=reconcile` updates local mapping state. Drift-guarded and resumable via journal. |
-| **Daemon Control** | 1 | `manage_daemon` — `action=status` is read-only self-diagnosis (and `action=doctor` interprets it, one verdict and one fix per check): daemon liveness, transport, uptime, tunnel URL, and the live session state (dead session, last breaker trip with Airtable's own response body, browser busy queue) that tells "daemon gone" from "session dead" from "browser busy". `action=status` and `action=doctor` work in every tool profile (a profile without the `daemon` category lists the tool with only those two actions). Also `start` / `restart` / `stop` / `tunnel_enable` / `tunnel_disable` / `token_rotate`, which need the `daemon` category: `full` profile only, off by default for `custom`. |
+| **Daemon Control** | 1 | `manage_daemon` — `action=status` is read-only self-diagnosis (and `action=doctor` interprets it, one verdict and one fix per check): daemon liveness, transport, uptime, tunnel URL, and the live session state (dead session, last breaker trip with Airtable's own response body, browser busy queue) that tells "daemon gone" from "session dead" from "browser busy". In `direct-login` mode `action=status` also reports the opt-in saved login session (`session.sessionCache`). `action=status` and `action=doctor` work in every tool profile (a profile without the `daemon` category lists the tool with only those two actions). Also `start` / `restart` / `stop` / `tunnel_enable` / `tunnel_disable` / `token_rotate`, which need the `daemon` category: `full` profile only, off by default for `custom`. |
 
 See the full tool reference in [`packages/mcp-server/README.md`](packages/mcp-server/README.md).
 
@@ -243,6 +243,22 @@ Secret Service); `npx airtable-user-mcp credentials set` does the same without t
 read by any program running as your user, as with the editor's own storage. Turning the setting off or signing out
 removes it. See [Authentication](packages/mcp-server/README.md#authentication) for the order credentials are read
 in and the limits on login attempts.
+
+#### Keeping the session across restarts (opt-in)
+
+In `direct-login` mode every new server process logs in to Airtable again: after an upgrade, a kill or a reboot. Airtable's bot protection can challenge a machine that logs in often, and while it does the server cannot log in at all. Set `AIRTABLE_SESSION_CACHE` and the server saves the session after a login; a new process reuses it and logs in again only when Airtable no longer accepts it.
+
+| Value | Where the session is kept |
+|:--|:--|
+| unset or `off` | Nowhere (default). |
+| `secret-store` | The operating system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service). On a machine without one nothing is saved. |
+| `file` | The secret store when the machine has one; otherwise `~/.airtable-user-mcp/session-cache.json`, created readable only by your user account (mode 0600; Windows has no mode bits, so there the folder's permissions apply). This is the value for a headless Linux machine with no `secret-tool`. |
+
+- The saved session is a cookie that gives access to your Airtable account until Airtable ends it. Any program that runs as your user can read it, in the secret store as well as in the file.
+- It is bound to the e-mail it was created with and checked with one request to Airtable's JSON API (repeated once after an HTTP 403) before it is used. A session of another account, or one Airtable refuses, is deleted. If that request gets no usable answer (no network, a rate limit, a server error), the call fails with `SESSION_INVALID`, the saved session is kept and no login is attempted.
+- `npx airtable-user-mcp credentials clear` and `logout` remove it. Turning the switch off removes it the next time the daemon starts.
+- It does not change the login limits: a login that is needed still counts, and a wait after a challenge still applies. It only makes logins rarer.
+- The variable must be in the environment of the process that starts the daemon. `manage_daemon` with `action="status"` shows `session.sessionCache`. Details: [Keeping the session across restarts](packages/mcp-server/README.md#keeping-the-session-across-restarts-opt-in).
 
 ### LSP Server
 

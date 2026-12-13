@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+### Added — an opt-in cache of the login session for `direct-login` (2026-12-13)
+
+In `direct-login` mode every new server process logged in to Airtable again (an upgrade, a kill or a reboot is one
+login each), and Airtable's bot protection can challenge a machine that logs in often. **`AIRTABLE_SESSION_CACHE`**
+makes the server save the session after a login and reuse it in a new process until Airtable no longer accepts it.
+**It is off by default**: with it unset (or `off`) nothing is stored, read or started for it, and nothing about
+logging in changes. Only `direct-login` uses it; the other modes ignore it.
+
+- **Values.** `secret-store` (also `on`, `1`, `true`, `yes`): the operating system's secret store only (Windows DPAPI,
+  macOS Keychain, Linux Secret Service); on a machine without one nothing is saved, and one stderr line says so.
+  `file`: the secret store when the machine has one, and only when it has none, the private file
+  `session-cache.json` in the config directory, created with mode 0600 (Windows has no mode bits: the folder's
+  permissions apply). A store that exists but fails never falls back to the file. Any other value counts as `off`.
+- **What is reused.** A saved session is used only when the switch allows its backend, it was created with the same
+  e-mail as the credentials this process would log in with, and one request to Airtable's JSON API (`getUserProperties`,
+  repeated once after an HTTP 403) answered 2xx. A session of another account, or one Airtable refuses, is deleted. If
+  that request gets no usable answer, the call fails with `SESSION_INVALID`, the saved session is kept and no login is
+  attempted. Reusing a saved session is not a login: the login guard is not consulted for it.
+- **What it does not change.** The login limits (five failed password submissions per rolling hour, the cooldowns and the
+  challenge wait in `login-guard.json`) are unchanged; a login that is needed still goes through them. The cache only
+  makes logins rarer. The saved session is a cookie that gives access to the account until Airtable ends it, and any
+  program running as the user can read it, in the secret store as well as in the file. There is no expiry kept locally:
+  Airtable's answer to the check decides.
+- **What removes it.** `credentials clear`, `logout` and the daemon's `clear` push remove it whatever the switch says. A
+  daemon that does not use the cache (switch off, or an auth mode other than `direct-login`) removes a saved session
+  when it starts; a server with no daemon does not, so run `credentials clear` or `logout` after turning the switch off.
+- **See it.** `manage_daemon` `action="status"` has `session.sessionCache` (null unless the mode is `direct-login`):
+  `mode`, `state` (`off`, `none`, `restored`, `saved` or `not-saved`), `reason` (a code, for `not-saved`), `backend` and
+  `savedAt` of the saved session and a one-sentence `note`. It reads this process's memory and one small file; it starts
+  no OS tool and holds no value, path or e-mail. `doctor`'s `session` check adds one sentence when this process runs on
+  a saved session or could not save one (its status and fix are unchanged). `/daemon/health` has a new field
+  `sessionCache`: the mode this daemon parsed from its environment.
+- **Not covered.** Two processes that save at the same time can interleave (the last rename wins; a lock file around
+  the save is the upgrade). The POSIX owner and permission checks of the file, and the macOS and Linux secret-store
+  slot, have been run by CI only. Tested against fakes only; nothing was run against a live Airtable account.
+
 ### Fixed — a login challenge now outlives a restart, shows in `manage_daemon status`, and its advice fits (2026-12-13)
 
 A user's machine was challenged by Airtable's bot protection on `GET /login` (the "Verify it's you" page, HTTP 403),

@@ -6,6 +6,19 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Added — the bundled MCP server can keep the login session across restarts, opt-in (2026-12-13)
+
+In `direct-login` mode every new server process logged in to Airtable again, and a machine that logs in often can be
+challenged by Airtable's bot protection. Setting `AIRTABLE_SESSION_CACHE` in the environment of the process that starts
+the daemon makes the server save the session after a login (`secret-store`: the operating system's secret store;
+`file`: the secret store, or a private file in the config directory when the machine has none) and reuse it in a new
+process until Airtable no longer accepts it. **Off by default**; nothing is stored or read without it. It does not
+change the login limits or a wait after a challenge, it only makes logins rarer. `credentials clear` and `logout` remove
+the saved session, and so does a daemon that starts without the switch. `manage_daemon` `status` shows it as
+`session.sessionCache` and `/daemon/health` reports the switch as `sessionCache`. Details, the exposure of a saved
+session and what is not covered are in `packages/mcp-server/CHANGELOG.md`. Tested against fakes only; not run against a
+live Airtable account.
+
 ### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
 
 When Airtable's bot protection challenged `GET /login`, the bundled MCP server set a wait but kept it only in the memory
