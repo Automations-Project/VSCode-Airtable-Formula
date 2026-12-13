@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, existsSync, readdirSync, writeFileSync, utimesSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import {
   secureStoreKey,
@@ -125,11 +125,20 @@ describe('secure-store slot: where the session item lives', () => {
     assert.deepEqual(await readSecureCredentials({ configDir: dir, slot: 'session', deps: f.deps() }), big);
   });
 
-  it('the account name for the default home is session-default', async () => {
-    // secureStoreKey is 'default' only for the real default home, which no test may write to:
-    // check the naming rule through a different dir instead.
-    assert.match(`session-${secureStoreKey(path.join(root, 'x'))}`, /^session-home-/);
-  });
+  for (const kind of ['linux', 'mac']) {
+    it(`${kind}: for the default home the session account is exactly session-default and the credentials account is default`, async () => {
+      // The default home path is only NAMED here; with the fake tools nothing touches the real home or the real store.
+      const defaultHome = path.join(homedir(), '.airtable-user-mcp');
+      assert.equal(secureStoreKey(defaultHome), 'default');
+      const f = makeFake(kind);
+      await writeSecureCredentials(SESSION, { configDir: defaultHome, slot: 'session', deps: f.deps() });
+      const heads = () => [...new Set([...f.items.keys()].map((a) => a.replace(/\.\d+$/, '')))].sort(); // macOS adds pieces <account>.<i>
+      assert.deepEqual(heads(), ['session-default']);
+      await writeSecureCredentials(CREDS, { configDir: defaultHome, deps: f.deps() });
+      assert.deepEqual(heads(), ['default', 'session-default']);
+      assert.deepEqual(await readSecureCredentials({ configDir: defaultHome, slot: 'session', deps: f.deps() }), SESSION);
+    });
+  }
 });
 
 describe('secure-store slot: the two items are independent', () => {

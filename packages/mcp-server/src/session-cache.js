@@ -23,7 +23,8 @@
  * not locked across processes). A lock file around save is the upgrade.
  */
 import {
-  closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync,
+  closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync,
+  unlinkSync, writeSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -55,7 +56,11 @@ function realDeps() {
     writeSecure: writeSecureCredentials,
     readSecure: readSecureCredentials,
     deleteSecure: deleteSecureCredentials,
-    fs: { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync },
+    fs: {
+      closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, unlinkSync, writeSync,
+    },
+    // O_NOFOLLOW and O_NONBLOCK do not exist on Windows: a missing constant is simply left out.
+    readFlags: (fsConstants.O_RDONLY | 0) | (fsConstants.O_NOFOLLOW | 0) | (fsConstants.O_NONBLOCK | 0),
     platform: process.platform,
     getuid: typeof process.getuid === 'function' ? () => process.getuid() : null,
     now: () => Date.now(),
@@ -161,6 +166,38 @@ function statPointer(d, file) {
   }
 }
 
+/** Temp files of an interrupted save (they can hold a session): `session-cache.json.<pid>.<rand>.tmp`. */
+const TEMP_PREFIX = `${SESSION_CACHE_FILE}.`;
+const STALE_TEMP_MS = 60_000;
+/** Temp files THIS process is writing right now: no sweep may touch them. */
+const inFlightTemps = new Set();
+
+/**
+ * Remove temp files of an interrupted save from the config dir, by name, with `unlink` (a link named like
+ * one is removed itself, never followed). `olderThanMs` null removes all of them (a deliberate delete);
+ * a number removes those older than that (a save sweeps before it writes). Best effort, never throws.
+ * Resolves how many were removed.
+ */
+function sweepTemps(d, configDir, olderThanMs) {
+  let removed = 0;
+  try {
+    for (const name of d.fs.readdirSync(configDir)) {
+      if (!name.startsWith(TEMP_PREFIX) || !name.endsWith('.tmp') || name.length <= TEMP_PREFIX.length + 4) continue;
+      const full = path.join(configDir, name);
+      if (inFlightTemps.has(full)) continue;
+      try {
+        if (olderThanMs !== null) {
+          const st = d.fs.lstatSync(full);
+          if (!(d.now() - st.mtimeMs > olderThanMs)) continue;
+        }
+        d.fs.unlinkSync(full);
+        removed += 1;
+      } catch { /* best effort: a directory, a vanished file */ }
+    }
+  } catch { /* the directory may not exist yet */ }
+  return removed;
+}
+
 /** Parse the pointer text into `{ backend, savedAt, session? }` or null when it is not ours. Never returns a thrown message. */
 function parsePointer(text) {
   let value;
@@ -176,17 +213,52 @@ function parsePointer(text) {
   return { backend: 'secret-store', savedAt: value.savedAt };
 }
 
-/** Read the pointer file. { kind: 'ok', pointer } | { kind: 'malformed' } | { kind: 'unreadable' } */
+/**
+ * Read the pointer file THROUGH A DESCRIPTOR, so what is checked is what is read: the file is opened
+ * without following a symlink and without blocking on a FIFO (`O_NOFOLLOW | O_NONBLOCK`, each left out
+ * where the platform has none), `fstat` on that descriptor must say regular file, (POSIX) the user's own,
+ * no group or other bits, and no more than MAX_POINTER_BYTES, all BEFORE anything is read.
+ * { kind: 'ok', pointer } | { kind: 'malformed' } | { kind: 'unreadable' } | { kind: 'refused', word }
+ * (`word` says why, for stderr).
+ */
 function readPointer(d, file) {
-  let text;
+  let fd;
   try {
-    text = d.fs.readFileSync(file, 'utf8');
-  } catch {
+    fd = d.fs.openSync(file, d.readFlags);
+  } catch (e) {
+    // ELOOP (EMLINK on some BSDs): a symlink took the place of the file after it was looked at.
+    if (e && (e.code === 'ELOOP' || e.code === 'EMLINK')) return { kind: 'refused', word: 'not a regular file' };
     return { kind: 'unreadable' };
   }
-  if (typeof text !== 'string' || text.length > MAX_POINTER_BYTES) return { kind: 'malformed' };
-  const pointer = parsePointer(text);
-  return pointer ? { kind: 'ok', pointer } : { kind: 'malformed' };
+  try {
+    let st;
+    try { st = d.fs.fstatSync(fd); } catch { return { kind: 'unreadable' }; }
+    if (!st.isFile()) return { kind: 'refused', word: 'not a regular file' };
+    if (d.platform !== 'win32') {
+      if (typeof d.getuid === 'function' && st.uid !== d.getuid()) return { kind: 'refused', word: 'owned by another user' };
+      if ((st.mode & 0o077) !== 0) return { kind: 'refused', word: 'readable by others' };
+    }
+    if (!(st.size <= MAX_POINTER_BYTES)) return { kind: 'refused', word: 'too large' };
+
+    // Bounded read: at most one byte more than allowed, so a file that grew after the fstat is caught.
+    const buffer = Buffer.alloc(MAX_POINTER_BYTES + 1);
+    let length = 0;
+    try {
+      for (;;) {
+        const n = d.fs.readSync(fd, buffer, length, buffer.length - length, null);
+        if (!n) break;
+        length += n;
+        if (length >= buffer.length) break;
+      }
+    } catch {
+      return { kind: 'unreadable' };
+    }
+    if (length > MAX_POINTER_BYTES) return { kind: 'refused', word: 'too large' };
+    const pointer = parsePointer(buffer.toString('utf8', 0, length));
+    return pointer ? { kind: 'ok', pointer } : { kind: 'malformed' };
+  } finally {
+    try { d.fs.closeSync(fd); } catch { /* best effort */ }
+  }
 }
 
 /** Atomic private write: unique temp name in the same directory, flag wx, mode 0o600, then rename. Throws on failure. */
@@ -194,6 +266,8 @@ function writePointerAtomic(d, configDir, object) {
   const file = pointerPath(configDir);
   d.fs.mkdirSync(configDir, { recursive: true });
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  sweepTemps(d, configDir, STALE_TEMP_MS); // leftovers of an interrupted save hold a session in plaintext
+  inFlightTemps.add(tmp);
   let fd = null;
   try {
     fd = d.fs.openSync(tmp, 'wx', 0o600);
@@ -205,6 +279,8 @@ function writePointerAtomic(d, configDir, object) {
     if (fd !== null) { try { d.fs.closeSync(fd); } catch { /* best effort */ } }
     try { d.fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
     throw e;
+  } finally {
+    inFlightTemps.delete(tmp);
   }
 }
 
@@ -230,7 +306,7 @@ export function readSessionCacheInfo({ configDir, deps } = {}) {
     const file = pointerPath(configDir);
     const found = statPointer(d, file);
     if (found.state === 'absent') return { present: false, backend: null, savedAt: null };
-    if (found.state === 'error' || !found.st.isFile()) return { present: true, backend: null, savedAt: null };
+    if (found.state === 'error') return { present: true, backend: null, savedAt: null };
     const read = readPointer(d, file);
     if (read.kind !== 'ok') return { present: true, backend: null, savedAt: null };
     return { present: true, backend: read.pointer.backend, savedAt: read.pointer.savedAt };
@@ -259,17 +335,16 @@ export async function deleteCachedSession({ configDir, force = false, deps } = {
     let error;
 
     if (found.state === 'present') {
-      if (!found.st.isFile()) {
-        touchStore = true;
-      } else {
-        const read = readPointer(d, file);
-        if (read.kind !== 'ok' || read.pointer.backend === 'secret-store') touchStore = true;
-      }
+      // Anything that is not a readable pointer of ours may have an item behind it: touch the store then.
+      const read = readPointer(d, file);
+      if (read.kind !== 'ok' || read.pointer.backend === 'secret-store') touchStore = true;
       removed = removePointer(d, file);
       if (!removed) error = 'FILE_WRITE_FAILED';
     } else if (found.state === 'error') {
       touchStore = true;
     }
+    // Temp files of an interrupted save can hold a session in plaintext: they go too.
+    if (sweepTemps(d, configDir, null) > 0) removed = true;
 
     if (touchStore) {
       try {
@@ -302,23 +377,19 @@ async function dropAndSay(d, configDir, word) {
 export async function loadCachedSession({ configDir, mode, email, deps } = {}) {
   try {
     if (mode !== 'secret-store' && mode !== 'file') return null;
+    // The account binding is mandatory: a caller that has no e-mail has nothing to compare a session with.
+    if (!normalizeEmail(email)) return null;
     const d = resolveDeps(deps);
     const file = pointerPath(configDir);
     const found = statPointer(d, file);
     if (found.state !== 'present') return null; // absent or unreadable by lstat: no OS tool, nothing to judge
 
-    // The file may hold a session: a regular file (a symlink is never followed), on POSIX also the
-    // user's own and closed to everyone else (Windows has no mode bits; its ACLs come from the home).
+    // The lstat above only says that something is there. Whether it may be read (a regular file, never a
+    // followed symlink, on POSIX the user's own and closed to everyone else) is decided on the descriptor
+    // it is read from. A symlink or a FIFO at the path is refused here without being read.
     if (!found.st.isFile()) { await dropAndSay(d, configDir, 'not a regular file'); return null; }
-    if (d.platform !== 'win32') {
-      if (typeof d.getuid === 'function' && found.st.uid !== d.getuid()) {
-        await dropAndSay(d, configDir, 'owned by another user');
-        return null;
-      }
-      if ((found.st.mode & 0o077) !== 0) { await dropAndSay(d, configDir, 'readable by others'); return null; }
-    }
-
     const read = readPointer(d, file);
+    if (read.kind === 'refused') { await dropAndSay(d, configDir, read.word); return null; }
     if (read.kind === 'unreadable') return null; // cannot be judged now; nothing is changed
     if (read.kind === 'malformed') { await dropAndSay(d, configDir, 'malformed'); return null; }
     const pointer = read.pointer;
@@ -351,7 +422,7 @@ export async function loadCachedSession({ configDir, mode, email, deps } = {}) {
       if (!session) { await dropAndSay(d, configDir, 'malformed'); return null; }
     }
 
-    if (email !== undefined && email !== null && normalizeEmail(email) !== session.email) {
+    if (normalizeEmail(email) !== session.email) {
       await dropAndSay(d, configDir, 'another account');
       return null;
     }
@@ -419,9 +490,4 @@ export function noteSessionNotSaved({ reason, mode, deps } = {}) {
     ? ' This machine has no secret store; AIRTABLE_SESSION_CACHE=file allows a private file instead.'
     : '';
   sayOnce(d, 'not-saved', `[session-cache] the login session was not saved (${String(reason)}).${hint}`);
-}
-
-/** The stderr helpers for auth.js: one place that owns the line texts and the writer. */
-export function sessionCacheSay(line, deps) {
-  say(resolveDeps(deps), line);
 }

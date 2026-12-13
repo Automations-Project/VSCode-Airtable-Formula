@@ -285,7 +285,7 @@ async function removeSavedSession(d) {
       failure: code && code !== 'SECURE_STORE_UNAVAILABLE' ? String(code) : null,
     };
   } catch (error) {
-    return { removed: false, failure: error?.code ? String(error.code) : 'FAILED' };
+    return { removed: false, failure: error?.code === 'SECURE_STORE_UNAVAILABLE' ? null : (error?.code ? String(error.code) : 'FAILED') };
   }
 }
 

@@ -68,7 +68,7 @@ function makeTransport() {
     async request(req) {
       t.requests.push(req);
       const isProbe = req.url.endsWith(PROBE);
-      const r = isProbe ? t.probe(req, t.requests.filter((x) => x.url.endsWith(PROBE)).length) : t.api(req);
+      const r = await (isProbe ? t.probe(req, t.requests.filter((x) => x.url.endsWith(PROBE)).length) : t.api(req));
       if (r instanceof Error) throw r;
       return r;
     },
@@ -102,6 +102,26 @@ describe('switch off: nothing changes', () => {
     assert.equal(b.login.n, 1, 'the second instance had to log in');
     assert.deepEqual(store.calls, []);
     assert.equal(b.transport.probes().length, 0);
+  });
+
+  it('with the switch off no file and no store function of the feature is touched at all (instrumented, anything throws)', async () => {
+    const touched = [];
+    const trap = (name) => () => { touched.push(name); throw new Error(`the session cache touched ${name} with the switch off`); };
+    const fsTrap = {};
+    for (const n of ['closeSync', 'fstatSync', 'lstatSync', 'mkdirSync', 'openSync', 'readdirSync', 'readSync', 'renameSync', 'rmSync', 'unlinkSync', 'writeSync']) fsTrap[n] = trap(`fs.${n}`);
+    resetSessionCacheForTest({
+      writeSecure: trap('writeSecure'), readSecure: trap('readSecure'), deleteSecure: trap('deleteSecure'),
+      fs: fsTrap, stderr: (l) => lines.push(l),
+    });
+    const a = makeAuth();
+    await a.auth.ensureLoggedIn();
+    a.auth.getSessionCacheState();
+    let n = 0;
+    a.transport.api = () => (++n === 1 ? { status: 401, body: '' } : { status: 200, body: '{}' });
+    assert.equal((await a.auth.get('/v0.3/x', 'app1')).status, 200); // a recovery login too
+    assert.equal(a.login.n, 2);
+    assert.deepEqual(touched, []);
+    assert.deepEqual(lines, []);
   });
 
   it('an off value ("off", "0", "false") behaves the same, and an unknown value is off with one stderr line', async () => {
@@ -231,6 +251,14 @@ describe('switch on: save, then restore without a login', () => {
   });
 });
 
+/** The store saw a delete of the session item before the write of the next one (the refused copy really went). */
+function assertDeletedBeforeWrite() {
+  const names = store.calls.map((c) => c[0]);
+  const del = names.indexOf('delete');
+  assert.ok(del !== -1, `no delete in ${names}`);
+  assert.ok(del < names.lastIndexOf('write'), `delete must come before the next write: ${names}`);
+}
+
 describe('the probe verdicts', () => {
   async function saved() {
     setMode('secret-store');
@@ -248,6 +276,7 @@ describe('the probe verdicts', () => {
     assert.equal(b.auth.getSessionCacheState().state, 'saved');
     assert.equal(store.items.get(home()).cookieHeader, 'brwConn=login-cookie-1');
     assert.ok(errLines.some((l) => l.includes('no longer accepted')));
+    assertDeletedBeforeWrite();
   });
 
   it('403 then 200: restored, one sleep through _rlSleep, two probe requests', async () => {
@@ -283,7 +312,32 @@ describe('the probe verdicts', () => {
     assert.equal(b.login.n, 0);
   });
 
+  for (const status of [404, 400, 410, 422]) {
+    it(`any other 4xx (${status}): refused, the saved copy is deleted and a login runs`, async () => {
+      await saved();
+      const b = makeAuth();
+      b.transport.probe = () => ({ status, body: '{}' });
+      await b.auth.ensureLoggedIn();
+      assert.equal(b.login.n, 1);
+      assert.equal(b.transport.probes().length, 1, 'no second request for a 4xx other than 403');
+      assertDeletedBeforeWrite();
+      assert.equal(b.auth.getSessionCacheState().state, 'saved');
+    });
+  }
+
+  it('403 then 404: refused (the table applies to the second answer too)', async () => {
+    await saved();
+    const b = makeAuth();
+    b.transport.probe = (req, n) => ({ status: n === 1 ? 403 : 404, body: '' });
+    await b.auth.ensureLoggedIn();
+    assert.equal(b.login.n, 1);
+    assertDeletedBeforeWrite();
+  });
+
   const unknowns = [
+    ['status 408', () => ({ status: 408, body: '' }), /408/],
+    ['a redirect (302)', () => ({ status: 302, body: '' }), /302/],
+    ['status 503', () => ({ status: 503, body: '' }), /503/],
     ['status 0', () => ({ status: 0, body: '', error: 'fetch failed: UNABLE_TO_VERIFY_LEAF_SIGNATURE' }), /not an expired login|could not be reached|network/i],
     ['status 500', () => ({ status: 500, body: 'oops' }), /500/],
     ['status 429', () => ({ status: 429, body: '' }), /429/],
@@ -301,6 +355,7 @@ describe('the probe verdicts', () => {
       assert.match(err.message, detail);
       assert.match(err.message, /kept/);
       assert.match(err.message, /no login was attempted/);
+      assert.ok(err.message.endsWith('try again shortly. If this persists, turning AIRTABLE_SESSION_CACHE off and restarting the daemon removes the saved session.'), err.message);
       assert.equal(b.login.n, 0);
       assert.equal(b.auth._credentials, null);
       assert.ok(fs.existsSync(pointer()));
@@ -333,6 +388,7 @@ describe('the e-mail binding', () => {
     assert.equal(b.transport.probes().length, 0, 'the other account\'s session is never sent anywhere');
     assert.equal(store.items.get(home()).email, 'someone.else@example.test');
     assert.equal(b.auth.getSessionCacheState().state, 'saved');
+    assertDeletedBeforeWrite();
   });
 
   it('an injected login with no credentials saves nothing and reports not-saved', async () => {
@@ -389,7 +445,10 @@ describe('recovery with the cache on', () => {
     assert.equal(a.transport.probes().length, 1);
     assert.equal(cookieOf(a.auth), 'brwConn=login-cookie-1');
     assert.equal(n, 2, 'the call was retried');
-    assert.equal(a.auth.getSessionCacheState().state, 'restored');
+    // this process logged in and saved this very session: confirming it is not a restore
+    assert.equal(a.auth.getSessionCacheState().state, 'saved');
+    assert.ok(errLines.some((l) => l.includes('checked and is still accepted')));
+    assert.ok(!errLines.some((l) => l.includes('reusing the saved session')));
   });
 
   it('a request that throws counts as no HTTP answer as well', async () => {
@@ -419,6 +478,32 @@ describe('recovery with the cache on', () => {
     assert.equal(a.transport.probes().length, 1);
     assert.equal(cookieOf(a.auth), 'brwConn=other-process');
     assert.equal(a.auth.csrfToken, 'csrf-o');
+    assert.equal(a.auth.getSessionCacheState().state, 'restored', 'a different saved session REPLACES what this process runs on');
+  });
+
+  it('the log says what is true: a refusal re-runs the login, no answer checks the saved session', async () => {
+    const a = await loggedIn();
+    let n = 0;
+    a.transport.api = () => (++n === 1 ? { status: 401, body: '' } : { status: 200, body: '{}' });
+    await a.auth.get('/v0.3/x', 'app1');
+    assert.ok(errLines.some((l) => l.includes('direct-login session rejected')));
+    errLines.length = 0;
+    n = 0;
+    a.transport.api = () => (++n === 1 ? { status: 0, body: '', error: 'ECONNRESET' } : { status: 200, body: '{}' });
+    await a.auth.get('/v0.3/x', 'app1');
+    assert.ok(!errLines.some((l) => l.includes('session rejected')));
+    assert.ok(errLines.some((l) => l.includes('got no answer') && l.includes('Checking the saved session')));
+  });
+
+  it('after a restore init says it is ready on the saved session, after a login it says complete', async () => {
+    const a = await loggedIn();
+    assert.ok(errLines.some((l) => l.includes('direct-login complete.')));
+    assert.ok(!errLines.some((l) => l.includes('ready on the saved session')));
+    errLines.length = 0;
+    const b = makeAuth();
+    await b.auth.ensureLoggedIn();
+    assert.ok(errLines.some((l) => l.includes('direct-login ready on the saved session (no login made).')));
+    assert.ok(!errLines.some((l) => l.includes('direct-login complete.')));
   });
 
   it('a recovery login that is refused by the guard leaves the refused copy deleted and throws the guard error', async () => {
@@ -430,6 +515,71 @@ describe('recovery with the cache on', () => {
     assert.match(String(err.code ?? err.message), /LOGIN_BACKOFF/);
     assert.equal(a.login.n, 1);
     assert.ok(!fs.existsSync(pointer()));
+  });
+});
+
+describe('the probe never touches this._credentials (M1)', () => {
+  it('while the probe request is pending the credentials in use are what they were, and the request carries the candidate', async () => {
+    const a = makeAuth();
+    const before = { cookieHeader: 'brwConn=in-use', csrfToken: 'csrf-in-use', userId: 'usrUSE' };
+    a.auth._credentials = before;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    a.transport.probe = async () => { await gate; return { status: 200, body: '{}' }; };
+    const pending = a.auth._probeSavedSession({ email: EMAIL_NORM, cookieHeader: 'brwConn=candidate', csrfToken: 'csrf-cand', userId: 'usrC' });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(a.transport.requests.length, 1);
+    assert.equal(a.transport.requests[0].headers.Cookie, 'brwConn=candidate');
+    assert.equal(a.auth._credentials, before, 'unchanged while the request is pending');
+    release();
+    assert.equal(await pending, 'ok');
+    assert.equal(a.auth._credentials, before);
+  });
+
+  it('a candidate without a csrf token does not borrow the csrf token of the session in use', async () => {
+    const a = makeAuth();
+    a.auth.csrfToken = 'csrf-of-another-session';
+    a.auth._credentials = { cookieHeader: 'brwConn=in-use', csrfToken: 'csrf-in-use', userId: 'u' };
+    const sent = [];
+    a.auth._httpTransport = { request: async (req) => { sent.push(req); return { status: 200, body: '{}' }; } };
+    await a.auth._rawApiCall('POST', '/v0.3/x', { a: 1 }, null, 'json', 15_000, { cookieHeader: 'brwConn=candidate', csrfToken: null, userId: null });
+    assert.ok(!String(sent[0].body).includes('csrf-of-another-session') && !String(sent[0].body).includes('csrf-in-use'));
+    assert.equal(sent[0].headers.Cookie, 'brwConn=candidate');
+  });
+});
+
+describe('ensureSessionHealthy keeps a saved session it could not check (I1 / A9)', () => {
+  async function loggedIn() {
+    setMode('secret-store');
+    const a = makeAuth();
+    await a.auth.ensureLoggedIn();
+    store.calls.length = 0;
+    return a;
+  }
+
+  for (const [label, answer] of [
+    ['no answer (status 0)', () => ({ status: 0, body: '', error: 'ECONNRESET' })],
+    ['429', () => ({ status: 429, body: '' })],
+    ['503', () => ({ status: 503, body: '' })],
+  ]) {
+    it(`the health request gets ${label}: the saved copy stays and directLogin is not called again`, async () => {
+      const a = await loggedIn();
+      a.transport.probe = answer;
+      const r = await a.auth.ensureSessionHealthy();
+      assert.equal(r.healthy, false);
+      assert.equal(a.login.n, 1, 'no second login');
+      assert.ok(fs.existsSync(pointer()));
+      assert.ok(store.items.has(home()));
+      assert.ok(store.calls.every((c) => c[0] !== 'delete'), `no delete: ${JSON.stringify(store.calls)}`);
+    });
+  }
+
+  it('the health request gets 401: the refused copy is deleted and a login runs', async () => {
+    const a = await loggedIn();
+    a.transport.probe = () => ({ status: 401, body: '' });
+    await a.auth.ensureSessionHealthy();
+    assert.ok(a.login.n >= 2);
+    assert.ok(store.calls.some((c) => c[0] === 'delete'));
   });
 });
 
@@ -470,6 +620,29 @@ describe('concurrency', () => {
     assert.equal(b.login.n, 0);
     assert.equal(store.calls.filter((c) => c[0] === 'read').length, 1, 'one load');
     assert.equal(b.transport.probes().length, 1, 'one probe');
+  });
+});
+
+describe('nothing secret is returned in an error either (M6c)', () => {
+  it('the unknown-verdict error never carries the cookie, the csrf token or the e-mail, even when the response body echoes them', async () => {
+    setMode('secret-store');
+    await makeAuth().auth.ensureLoggedIn();
+    const b = makeAuth();
+    b.transport.probe = (req) => ({ status: 500, body: `oops: ${req.headers.Cookie} csrf=csrf-1 user=${EMAIL}` });
+    const errors = [];
+    for (let i = 0; i < 2; i++) {
+      const err = await b.auth.ensureLoggedIn().then(() => null, (e) => e);
+      assert.ok(err);
+      errors.push(err.message, String(err.stack));
+    }
+    b.transport.probe = () => ({ status: 0, body: '', error: `connect failed for brwConn=login-cookie-1 and ${EMAIL}` });
+    const err = await b.auth.ensureLoggedIn().then(() => null, (e) => e);
+    errors.push(err.message);
+    const text = [...errors, ...lines, ...errLines].join('\n');
+    for (const secret of ['login-cookie-1', 'csrf-1', EMAIL, EMAIL_NORM]) {
+      assert.ok(!text.includes(secret), `leaked ${secret}`);
+    }
+    assert.ok(errors[0].includes('[redacted]'), 'the echoed cookie was redacted');
   });
 });
 

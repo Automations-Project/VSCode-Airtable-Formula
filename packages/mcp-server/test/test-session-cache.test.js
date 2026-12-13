@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { scrubbedEnv } from './scrub-env.js';
 import {
   sessionCacheMode,
   readSessionCacheInfo,
@@ -353,15 +356,28 @@ describe('loadCachedSession', () => {
     });
   }
 
-  it('without an e-mail the binding is not checked', async () => {
+  it('without an e-mail the account binding cannot be checked: null, and nothing is read or removed', async () => {
     await saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION });
-    assert.ok(await loadCachedSession({ configDir: dir, mode: 'secret-store' }));
+    calls = [];
+    for (const missing of [undefined, null, '', '   ']) {
+      assert.equal(await loadCachedSession({ configDir: dir, mode: 'secret-store', email: missing }), null);
+    }
+    noStoreCalls();
+    assert.ok(exists(), 'the saved copy is untouched');
   });
 
-  describe('the POSIX checks (an injected lstat and platform, so they run everywhere)', () => {
-    const statOf = (over) => ({ isFile: () => true, uid: 1000, mode: 0o100600, ...over });
-    const fsWith = (over) => ({ lstatSync: () => statOf(over) });
-    const posix = (over) => ({ platform: 'linux', getuid: () => 1000, fs: fsWith(over) });
+  describe('the private file is read through a descriptor (injected fs and platform: runs everywhere)', () => {
+    const fstatOf = (over) => () => ({ isFile: () => true, uid: 1000, mode: 0o100600, size: 100, ...over });
+    /** deps with an injected fstat; `reads` records every read of file content. */
+    function posix(over, extra = {}) {
+      const reads = [];
+      const deps = {
+        platform: 'linux',
+        getuid: () => 1000,
+        fs: { fstatSync: fstatOf(over), readSync: (...a) => { reads.push(a); return fs.readSync(...a); }, ...extra },
+      };
+      return { reads, deps };
+    }
 
     async function put() {
       failWrite = code('SECURE_STORE_UNAVAILABLE');
@@ -372,46 +388,108 @@ describe('loadCachedSession', () => {
 
     it('a clean file passes', async () => {
       await put();
-      assert.ok(await load({ mode: 'file', deps: posix({}) }));
+      const { deps, reads } = posix({});
+      assert.ok(await load({ mode: 'file', deps }));
+      assert.ok(reads.length > 0);
     });
 
-    it('not a regular file (a symlink): refused and removed', async () => {
+    it('open is called with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, each left out where the platform has none', async () => {
       await put();
-      assert.equal(await load({ mode: 'file', deps: posix({ isFile: () => false }) }), null);
-      assert.ok(!exists());
+      const C = fs.constants;
+      const opened = [];
+      const deps = { fs: { openSync: (p, flags, mode) => { opened.push(flags); return fs.openSync(p, flags, mode); } } };
+      assert.ok(await load({ mode: 'file', deps }));
+      assert.equal(opened.length, 1);
+      assert.equal(opened[0], (C.O_RDONLY | 0) | (C.O_NOFOLLOW | 0) | (C.O_NONBLOCK | 0));
+      if (C.O_NOFOLLOW) assert.ok(opened[0] & C.O_NOFOLLOW);
+      if (C.O_NONBLOCK) assert.ok(opened[0] & C.O_NONBLOCK);
+    });
+
+    it('a flag set with the constants missing still opens the file (the Windows case)', async () => {
+      await put();
+      assert.ok(await load({ mode: 'file', deps: { readFlags: 0 } }));
+    });
+
+    it('an open that fails with ELOOP (a symlink appeared after the lstat) is refused, and nothing is read', async () => {
+      await put();
+      const { deps, reads } = posix({}, { openSync: () => { throw Object.assign(new Error('too many links'), { code: 'ELOOP' }); } });
+      assert.equal(await load({ mode: 'file', deps }), null);
+      assert.equal(reads.length, 0);
       assert.equal(lines.length, 1);
+      assert.match(lines[0], /not a regular file/);
     });
 
-    it('another owner: refused and removed', async () => {
+    it('an open that fails for another reason: null, nothing changed', async () => {
       await put();
-      assert.equal(await load({ mode: 'file', deps: posix({ uid: 0 }) }), null);
-      assert.ok(!exists());
+      const { deps } = posix({}, { openSync: () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); } });
+      assert.equal(await load({ mode: 'file', deps }), null);
+      assert.ok(exists());
     });
 
-    for (const bits of [0o040, 0o004, 0o020, 0o001, 0o070]) {
-      it(`mode bits ${bits.toString(8)} for group or others: refused and removed`, async () => {
+    const refusals = [
+      ['not a regular file', { isFile: () => false }, /not a regular file/],
+      ['another owner', { uid: 0 }, /another user/],
+      ['group read', { mode: 0o100640 }, /readable by others/],
+      ['group write', { mode: 0o100620 }, /readable by others/],
+      ['other read', { mode: 0o100604 }, /readable by others/],
+      ['other execute', { mode: 0o100601 }, /readable by others/],
+      ['a size over the bound', { size: 256 * 1024 + 1 }, /too large/],
+    ];
+    for (const [label, over, word] of refusals) {
+      it(`fstat says ${label}: refused BEFORE any read, and the copy is removed`, async () => {
         await put();
-        assert.equal(await load({ mode: 'file', deps: posix({ mode: 0o100600 | bits }) }), null);
+        const { deps, reads } = posix(over);
+        assert.equal(await load({ mode: 'file', deps }), null);
+        assert.equal(reads.length, 0, 'the content was never read');
         assert.ok(!exists());
+        assert.equal(lines.length, 1);
+        assert.match(lines[0], word);
       });
     }
 
+    it('a file that grew past the bound after the fstat is caught while reading', async () => {
+      await put();
+      const big = Buffer.alloc(300 * 1024, 0x20);
+      const { deps } = posix({}, { readSync: (fd, buf, off, len) => { big.copy(buf, off, 0, len); return len; } });
+      assert.equal(await load({ mode: 'file', deps }), null);
+      assert.ok(!exists());
+    });
+
     it('on win32 the owner and mode checks are not applied', async () => {
       await put();
-      assert.ok(await load({ mode: 'file', deps: { platform: 'win32', getuid: () => 1000, fs: fsWith({ uid: 0, mode: 0o100666 }) } }));
+      const deps = { platform: 'win32', getuid: () => 1000, fs: { fstatSync: fstatOf({ uid: 0, mode: 0o100666 }) } };
+      assert.ok(await load({ mode: 'file', deps }));
+    });
+
+    it('readSessionCacheInfo and deleteCachedSession use the same checks (info: present with no backend; delete: touches the store)', async () => {
+      await put();
+      const { deps, reads } = posix({ mode: 0o100644 });
+      assert.deepEqual(readSessionCacheInfo({ configDir: dir, deps }), { present: true, backend: null, savedAt: null });
+      assert.equal(reads.length, 0);
+      const r = await deleteCachedSession({ configDir: dir, deps });
+      assert.equal(r.removed, true);
+      assert.ok(!exists());
+      assert.equal(reads.length, 0);
+      assert.deepEqual(calls.filter((c) => c[0] === 'delete'), [['delete', 'session']], 'a refused file may have an item behind it');
     });
   });
 
   describe('the POSIX checks against the real file system', () => {
-    const posixOnly = process.platform === 'win32' ? 'skipped on Windows: it has no POSIX owner or mode bits and symlinks need privileges; CI runs this on Linux and macOS' : false;
+    const posixOnly = process.platform === 'win32' ? 'skipped on Windows: it has no POSIX owner or mode bits and symlinks and FIFOs need privileges or do not exist; CI runs this on Linux and macOS' : false;
+    const hasMkfifo = process.platform !== 'win32' && spawnSync('sh', ['-c', 'command -v mkfifo'], { stdio: 'ignore' }).status === 0;
+    const noFifo = posixOnly || (hasMkfifo ? false : 'mkfifo is not available on this machine');
+    const FILE_POINTER = (over = {}) => JSON.stringify({
+      v: 1, backend: 'file', savedAt: '2026-12-13T10:00:00.000Z',
+      session: { email: EMAIL.toLowerCase(), cookieHeader: COOKIE, csrfToken: CSRF, userId: USER, ...over },
+    });
 
-    it('a symlink at the path is refused, removed, and its target is untouched', { skip: posixOnly }, async () => {
+    it('a symlink to a valid 0600 session file is refused; only the link is removed, the target stays', { skip: posixOnly }, async () => {
       const target = path.join(dir, 'elsewhere.json');
-      fs.writeFileSync(target, JSON.stringify({ v: 1, backend: 'secret-store', savedAt: 'x' }), { mode: 0o600 });
+      fs.writeFileSync(target, FILE_POINTER(), { mode: 0o600 });
       fs.symlinkSync(target, pointer());
-      assert.equal(await load(), null);
-      assert.ok(!fs.existsSync(pointer()) && !fs.lstatSync(dir).isSymbolicLink());
-      assert.ok(fs.existsSync(target), 'the target of the link was not deleted');
+      assert.equal(await load({ mode: 'file' }), null);
+      assert.throws(() => fs.lstatSync(pointer()), { code: 'ENOENT' });
+      assert.equal(fs.readFileSync(target, 'utf8'), FILE_POINTER(), 'the target of the link is untouched');
     });
 
     it('a file readable by group or others is refused and removed', { skip: posixOnly }, async () => {
@@ -425,6 +503,89 @@ describe('loadCachedSession', () => {
       failWrite = code('SECURE_STORE_UNAVAILABLE');
       await saveCachedSession({ configDir: dir, mode: 'file', session: SESSION });
       assert.ok(await load({ mode: 'file' }));
+    });
+
+    it('a FIFO at the path is refused without blocking, and removed (run in a child with a hard timeout)', { skip: noFifo }, () => {
+      execFileSync('mkfifo', [pointer()]);
+      const modulePath = pathToFileURL(path.resolve(import.meta.dirname, '../src/session-cache.js')).href;
+      // A child, because a regression here BLOCKS the thread forever: a timer in this process could not fire.
+      const script = `
+        import { loadCachedSession, readSessionCacheInfo, resetSessionCacheForTest } from ${JSON.stringify(modulePath)};
+        resetSessionCacheForTest({ readSecure: async () => null, writeSecure: async () => ({}), deleteSecure: async () => false, stderr: () => {} });
+        const dir = process.argv[1];
+        const t0 = Date.now();
+        const info = readSessionCacheInfo({ configDir: dir });
+        const got = await loadCachedSession({ configDir: dir, mode: 'file', email: 'someone@example.test' });
+        console.log(JSON.stringify({ info, got, ms: Date.now() - t0 }));
+      `;
+      const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, dir], {
+        env: scrubbedEnv(), encoding: 'utf8', timeout: 15_000, killSignal: 'SIGKILL',
+      });
+      assert.equal(r.error, undefined, `the child must finish (a hang is a regression): ${r.error?.message}`);
+      assert.equal(r.status, 0, r.stderr);
+      const out = JSON.parse(r.stdout.trim().split('\n').pop());
+      assert.deepEqual(out.info, { present: true, backend: null, savedAt: null });
+      assert.equal(out.got, null);
+      assert.ok(out.ms < 1000, `took ${out.ms} ms`);
+      assert.throws(() => fs.lstatSync(pointer()), { code: 'ENOENT' }, 'the FIFO was removed');
+    });
+  });
+
+  describe('temp files of an interrupted save (they can hold a session)', () => {
+    const symlinkOk = process.platform === 'win32' ? 'symlinks need privileges on Windows; CI runs this on Linux and macOS' : false;
+    const tmpName = (n) => path.join(dir, `${SESSION_CACHE_FILE}.${n}.abc123.tmp`);
+    const age = (file, ms) => { const t = new Date(Date.now() - ms); fs.utimesSync(file, t, t); };
+    const clock = { now: () => Date.now() };
+
+    it('a save first removes those older than a minute, and leaves fresh ones and other files alone', async () => {
+      fs.writeFileSync(tmpName(1), 'stale session');
+      age(tmpName(1), 5 * 60_000);
+      fs.writeFileSync(tmpName(2), 'fresh session');
+      fs.writeFileSync(path.join(dir, 'other.tmp'), 'x');
+      fs.writeFileSync(path.join(dir, `${SESSION_CACHE_FILE}.bak`), 'x');
+      const r = await saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION, deps: clock });
+      assert.equal(r.saved, true);
+      assert.ok(!fs.existsSync(tmpName(1)), 'the stale temp file is gone');
+      assert.ok(fs.existsSync(tmpName(2)), 'a fresh one may belong to a save in progress');
+      assert.ok(fs.existsSync(path.join(dir, 'other.tmp')));
+      assert.ok(fs.existsSync(path.join(dir, `${SESSION_CACHE_FILE}.bak`)));
+    });
+
+    it('a delete removes ALL of them, fresh or stale, even with no pointer and no force (no store call)', async () => {
+      fs.writeFileSync(tmpName(1), 'stale');
+      age(tmpName(1), 5 * 60_000);
+      fs.writeFileSync(tmpName(2), 'fresh');
+      fs.writeFileSync(path.join(dir, 'other.tmp'), 'x');
+      assert.deepEqual(await deleteCachedSession({ configDir: dir }), { removed: true });
+      assert.ok(!fs.existsSync(tmpName(1)) && !fs.existsSync(tmpName(2)));
+      assert.ok(fs.existsSync(path.join(dir, 'other.tmp')));
+      noStoreCalls();
+    });
+
+    it('a link named like a temp file is unlinked itself and its target stays', { skip: symlinkOk }, async () => {
+      const target = path.join(dir, 'precious.txt');
+      fs.writeFileSync(target, 'keep me');
+      fs.symlinkSync(target, tmpName(3));
+      await deleteCachedSession({ configDir: dir });
+      assert.throws(() => fs.lstatSync(tmpName(3)), { code: 'ENOENT' });
+      assert.equal(fs.readFileSync(target, 'utf8'), 'keep me');
+
+      fs.symlinkSync(target, tmpName(4));
+      const old = new Date(Date.now() - 5 * 60_000);
+      fs.lutimesSync(tmpName(4), old, old);
+      await saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION, deps: clock });
+      assert.throws(() => fs.lstatSync(tmpName(4)), { code: 'ENOENT' });
+      assert.equal(fs.readFileSync(target, 'utf8'), 'keep me');
+    });
+
+    it('a save in progress keeps its own temp file (the sweep skips it)', async () => {
+      // The temp file of THIS call exists while the sweep of a concurrent save runs: simulate with two saves.
+      const results = await Promise.all([
+        saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION, deps: clock }),
+        saveCachedSession({ configDir: dir, mode: 'secret-store', session: SESSION, deps: clock }),
+      ]);
+      assert.deepEqual(results.map((r) => r.saved), [true, true]);
+      assert.deepEqual(fs.readdirSync(dir), [SESSION_CACHE_FILE]);
     });
   });
 });
@@ -483,7 +644,7 @@ describe('deleteCachedSession', () => {
 
 describe('nothing throws and nothing leaks', () => {
   const boom = () => { throw Object.assign(new Error(`failure naming ${COOKIE} and ${EMAIL}`), { code: 'EIO' }); };
-  const failingFs = { lstatSync: boom, readFileSync: boom, openSync: boom, writeSync: boom, closeSync: boom, renameSync: boom, rmSync: boom, unlinkSync: boom, mkdirSync: boom };
+  const failingFs = { lstatSync: boom, fstatSync: boom, readSync: boom, readdirSync: boom, openSync: boom, writeSync: boom, closeSync: boom, renameSync: boom, rmSync: boom, unlinkSync: boom, mkdirSync: boom };
   const failingStore = {
     writeSecure: async () => { throw Object.assign(new Error(`store failed with ${CSRF}`), { code: 'SECURE_STORE_FAILED' }); },
     readSecure: async () => { throw Object.assign(new Error(`store failed with ${CSRF}`), { code: 'SECURE_STORE_FAILED' }); },

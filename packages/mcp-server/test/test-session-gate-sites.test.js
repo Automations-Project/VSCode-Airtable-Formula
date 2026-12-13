@@ -4,6 +4,9 @@ import { AirtableAuth } from '../src/auth.js';
 import { sessionVerdict } from '../src/health-check.js';
 import { pollForSessionUser } from '../src/session-user.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 /**
  * SITE-level tests for issue #21's fix. test-session-user.test.js pins the shared
  * helpers; these pin the four places that decide something with them, because a

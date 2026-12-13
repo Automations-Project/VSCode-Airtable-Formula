@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { AirtableAuth, resolveIdleParkMs } from "../src/auth.js";
 import { PageScheduler } from "../src/page-scheduler.js";
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 describe("AirtableAuth idle park", () => {
   it("parkBrowser closes context but keeps credentials and isLoggedIn", async () => {
     const killed = [];

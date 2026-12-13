@@ -658,8 +658,11 @@ export async function startDaemonServer(options = {}) {
           const code = removed?.error;
           if (code && code !== 'SECURE_STORE_UNAVAILABLE') addPersistError(`${String(code)}: the saved login session could not be removed`);
         } catch (error) {
-          addPersistError(`${error?.code ? String(error.code) : 'FAILED'}: the saved login session could not be removed`);
+          if (error?.code !== 'SECURE_STORE_UNAVAILABLE') addPersistError(`${error?.code ? String(error.code) : 'FAILED'}: the saved login session could not be removed`);
         }
+        // A tool call that arrived during the awaits above may have built a new session from what was
+        // still there: reset once more now that the saved credentials and the saved session are gone.
+        resetAuthSession();
         res.json(reply);
         return;
       }

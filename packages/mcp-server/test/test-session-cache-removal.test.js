@@ -67,6 +67,40 @@ async function runCli(argv, over = {}) {
   return { ...result, out: out.join(''), err: err.join(''), sessionCache };
 }
 
+const LEAKY = 'brwConn=FAKE-COOKIE-IN-AN-ERROR-MESSAGE-9876 and user.leak@example.test';
+const leaky = (code) => Object.assign(new Error(`store said: ${LEAKY}`), { code });
+
+describe('an unavailable store is silent and a failed store is reported without a secret (all three removal paths)', () => {
+  it('credentials clear: UNAVAILABLE thrown by the store: no line, exit 0; FAILED: the code only, exit 1', async () => {
+    const quiet = await runCli(['clear'], { sessionCache: fakeSessionCache({ throws: leaky('SECURE_STORE_UNAVAILABLE') }) });
+    // a thrown error is reported by its code; UNAVAILABLE as a thrown error is still not a secret leak
+    assert.ok(!(quiet.out + quiet.err).includes('FAKE-COOKIE'));
+    const quiet2 = await runCli(['clear'], { sessionCache: fakeSessionCache({ result: { removed: false, error: 'SECURE_STORE_UNAVAILABLE' } }) });
+    assert.equal(quiet2.exitCode, 0);
+    assert.equal(quiet2.err, '');
+    const failed = await runCli(['clear'], { sessionCache: fakeSessionCache({ throws: leaky('SECURE_STORE_FAILED') }) });
+    assert.equal(failed.exitCode, 1);
+    assert.match(failed.err, /SECURE_STORE_FAILED/);
+    assert.ok(!(failed.out + failed.err).includes('FAKE-COOKIE'));
+    assert.ok(!(failed.out + failed.err).includes('user.leak@example.test'));
+  });
+
+  it('logout: UNAVAILABLE is silent and ok; FAILED is a warning with the code and no secret, ok: false', async () => {
+    const run = async (sessionCache) => {
+      const out = [];
+      const result = await removeSavedCredentials({ secureStore: fakeSecureStore(), sessionCache, stdout: { write: (s) => out.push(s) }, home });
+      return { result, out: out.join('') };
+    };
+    const quiet = await run(fakeSessionCache({ result: { removed: false, error: 'SECURE_STORE_UNAVAILABLE' } }));
+    assert.equal(quiet.result.ok, true);
+    assert.equal(quiet.out, '');
+    const failed = await run(fakeSessionCache({ throws: leaky('SECURE_STORE_FAILED') }));
+    assert.equal(failed.result.ok, false);
+    assert.match(failed.out, /SECURE_STORE_FAILED/);
+    assert.ok(!failed.out.includes('FAKE-COOKIE') && !failed.out.includes('user.leak@example.test'));
+  });
+});
+
 describe('credentials clear removes the saved login session', () => {
   it('always asks with force: true for this home, whatever the switch says', async () => {
     const r = await runCli(['clear']);
@@ -201,6 +235,28 @@ describe('the daemon', () => {
       assert.deepEqual(sc.deletes, [{ configDir: home, force: true }]);
     });
 
+    it('resets the auth session after the saved session was removed too (a call that logged in during that await is not left running)', async () => {
+      const { AirtableAuth } = await import('../src/auth.js');
+      const auth = new AirtableAuth({ idleParkMs: 0, killBrowserTree: async () => ({ killed: false, pids: [] }) });
+      const sc = sessionCacheFake();
+      sc.delete = async (opts) => {
+        sc.deletes.push(opts);
+        await new Promise((r) => setTimeout(r, 20));
+        auth.isLoggedIn = true;
+        auth._credentials = { cookieHeader: 'brw=built-meanwhile', csrfToken: 'LATE' };
+        auth.csrfToken = 'LATE';
+        return { removed: true };
+      };
+      srv = await startDaemonServer({ port: 0, configDir: home, auth, secureStore: fakeSecureStore(), sessionCache: sc });
+      sc.deletes.length = 0;
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.equal(sc.deletes.length, 1);
+      assert.equal(auth.isLoggedIn, false);
+      assert.equal(auth._credentials, null);
+      assert.equal(auth.csrfToken, null);
+    });
+
     it('a failed session removal is reported as persistError (a code), status 200', async () => {
       const sc = sessionCacheFake({ result: { removed: false, error: 'SECURE_STORE_FAILED' } });
       srv = await startDaemonServer({ port: 0, configDir: home, secureStore: fakeSecureStore(), sessionCache: sc });
@@ -208,6 +264,25 @@ describe('the daemon', () => {
       assert.equal(r.status, 200);
       assert.equal(r.body.cleared, true);
       assert.match(r.body.persistError, /SECURE_STORE_FAILED/);
+    });
+
+    it('a store that throws with a secret in its message: the reply carries the code only', async () => {
+      const sc = sessionCacheFake();
+      sc.delete = async () => { throw leaky('SECURE_STORE_FAILED'); };
+      srv = await startDaemonServer({ port: 0, configDir: home, secureStore: fakeSecureStore(), sessionCache: sc });
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.match(r.body.persistError, /SECURE_STORE_FAILED/);
+      const text = JSON.stringify(r.body);
+      assert.ok(!text.includes('FAKE-COOKIE') && !text.includes('user.leak@example.test'));
+    });
+
+    it('an UNAVAILABLE store that throws is not reported either', async () => {
+      const sc = sessionCacheFake();
+      sc.delete = async () => { throw leaky('SECURE_STORE_UNAVAILABLE'); };
+      srv = await startDaemonServer({ port: 0, configDir: home, secureStore: fakeSecureStore(), sessionCache: sc });
+      const r = await post({ clear: true });
+      assert.equal(r.body.persistError, undefined);
     });
 
     it('an unavailable store is not reported', async () => {

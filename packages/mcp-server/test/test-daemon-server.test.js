@@ -20,6 +20,9 @@ import { keepEventLoopAlive } from './keep-alive.js';
 import { resetSessionCacheForTest } from '../src/session-cache.js';
 import { createFakeSessionStore } from './fake-session-store.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 keepEventLoopAlive();
 // The saved-session item is removed by the clear / logout paths this file drives: keep it on a fake store.
 resetSessionCacheForTest(createFakeSessionStore().deps);
@@ -450,6 +453,24 @@ describe('POST /daemon/auth-credentials — secure store (persist / clear)', () 
       assert.equal(auth.isSessionDead(), false);
       assert.equal(auth._recoveryStreak, 0);
       assertNoSecretInReplies();
+    });
+
+    it('resets the auth session AGAIN after the saved credentials were removed (a call that built a session during the awaits is not left running)', async () => {
+      dirtyAuth();
+      // A tool call that arrives while the store delete is awaited logs in and leaves a live session behind.
+      fake.delete = async (arg) => {
+        fake.calls.push(['delete', arg]);
+        await new Promise((r) => setTimeout(r, 20));
+        dirtyAuth();
+        auth._credentials = { cookieHeader: 'brw=built-meanwhile', csrfToken: 'LATE' };
+        return true;
+      };
+      const r = await post({ clear: true });
+      assert.equal(r.status, 200);
+      assert.equal(auth.isLoggedIn, false);
+      assert.equal(auth._credentials, null);
+      assert.equal(auth.csrfToken, null);
+      assert.equal(auth.isSessionDead(), false);
     });
 
     it('needs no authMode and no credential fields', async () => {

@@ -465,8 +465,15 @@ export class AirtableAuth {
       } else {
         const verdict = await this._probeSavedSession(saved);
         if (verdict === 'ok') {
-          this._sessionCacheState = { state: 'restored', reason: null };
-          console.error('[auth] direct-login: reusing the saved session (no login).');
+          // `restored` means the saved session REPLACES what this process runs on (nothing, or another
+          // cookie). A probe that only confirms the session it already runs on (this process logged in
+          // and saved it, then a network error asked for a check) leaves the state as it was.
+          if (this._credentials?.cookieHeader !== saved.cookieHeader) {
+            this._sessionCacheState = { state: 'restored', reason: null };
+            console.error('[auth] direct-login: reusing the saved session (no login).');
+          } else {
+            console.error('[auth] direct-login: the saved session was checked and is still accepted (no login).');
+          }
           return { cookieHeader: saved.cookieHeader, csrfToken: saved.csrfToken, userId: saved.userId };
         }
         if (verdict === 'refused') {
@@ -475,7 +482,7 @@ export class AirtableAuth {
         } else {
           // Not answered: neither a refusal nor proof it works. Keep it, and do not log in on a guess.
           const err = new Error(
-            `SESSION_INVALID: the saved session could not be checked (${this._probeDetail(saved)}) — it was kept and no login was attempted; try again shortly.`,
+            `SESSION_INVALID: the saved session could not be checked (${this._probeDetail(saved)}) — it was kept and no login was attempted; try again shortly. If this persists, turning AIRTABLE_SESSION_CACHE off and restarting the daemon removes the saved session.`,
           );
           err.sessionCacheUnchecked = true;
           throw err;
@@ -490,38 +497,41 @@ export class AirtableAuth {
 
   /**
    * ONE `GET /v0.3/getUserProperties` with the saved session's cookie and csrf (a JSON route, not
-   * bot-protected; a cookieless caller gets 401). 2xx -> 'ok', 401 -> 'refused'; a 403 is retried once after
-   * about a second (a throttle looks the same) and then 2xx -> 'ok', 401 or 403 -> 'refused'; anything else
-   * (no answer, a throw, 429, 5xx) -> 'unknown'. `this._credentials` is put back whatever the verdict.
+   * bot-protected; a cookieless caller gets 401). The candidate session is handed to the request
+   * explicitly: `this._credentials` is never touched, so a call running meanwhile never sends an
+   * unchecked session. Verdicts: 2xx -> 'ok'; 401 -> 'refused'; 403 -> once more after about a second (a
+   * throttle looks the same), then 2xx -> 'ok', 401/403 -> 'refused', else by the next line; any other 4xx
+   * except 408 and 429 -> 'refused' (the route answered, and not with "accepted": fall back to a login);
+   * no answer, a throw, a timeout, 408, 429, 5xx, 3xx -> 'unknown'.
    */
   async _probeSavedSession(session) {
-    const previous = this._credentials;
+    const candidate = { cookieHeader: session.cookieHeader, csrfToken: session.csrfToken ?? null, userId: session.userId ?? null };
     const send = async () => {
-      this._credentials = { cookieHeader: session.cookieHeader, csrfToken: session.csrfToken, userId: session.userId };
       try {
-        return await this._rawApiCall('GET', '/v0.3/getUserProperties');
+        const r = await this._rawApiCall('GET', '/v0.3/getUserProperties', null, null, 'form', 15_000, candidate);
+        this._lastProbe = r;
+        return r;
       } catch (err) {
-        return { status: 0, body: '', error: String(err?.message ?? err) };
+        const r = { status: 0, body: '', error: String(err?.message ?? err) };
+        this._lastProbe = r;
+        return r;
       }
     };
-    const accepted = (r) => r.status >= 200 && r.status < 300 && !r.error;
-    try {
-      let r = await send();
-      this._lastProbe = r;
-      if (accepted(r)) return 'ok';
+    const verdictOf = (r) => {
+      if (r.error) return 'unknown';
+      if (r.status >= 200 && r.status < 300) return 'ok';
       if (r.status === 401) return 'refused';
-      if (r.status !== 403) return 'unknown';
-      await this._rlSleep(1000 + Math.floor(Math.random() * 500));
-      r = await send();
-      this._lastProbe = r;
-      if (accepted(r)) return 'ok';
-      return r.status === 401 || r.status === 403 ? 'refused' : 'unknown';
-    } finally {
-      this._credentials = previous;
-    }
+      if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) return 'refused';
+      return 'unknown';
+    };
+    let r = await send();
+    if (r.status !== 403 || r.error) return verdictOf(r);
+    await this._rlSleep(1000 + Math.floor(Math.random() * 500));
+    r = await send();
+    return verdictOf(r);
   }
 
-  /** The answer to the last probe, as text for an error (never the cookie or the csrf token). */
+  /** The answer to the last probe, as text for an error (never the cookie, the csrf token or the e-mail, even when the body echoes them). */
   _probeDetail(session) {
     const r = this._lastProbe ?? {};
     let text = r.status === 0
@@ -530,6 +540,9 @@ export class AirtableAuth {
     for (const secret of [session?.cookieHeader, session?.csrfToken]) {
       if (typeof secret === 'string' && secret.length > 0) text = text.split(secret).join('[redacted]');
     }
+    // The saved e-mail is stored lower-cased; a body may echo it in any case.
+    const email = typeof session?.email === 'string' ? session.email : '';
+    if (email) text = text.replace(new RegExp(email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '[redacted]');
     return text;
   }
 
@@ -820,7 +833,12 @@ export class AirtableAuth {
     this.csrfToken = this._credentials?.csrfToken ?? null;
     this.userId = this._credentials?.userId ?? null;
     this.isLoggedIn = true;
-    console.error('[auth] direct-login complete.', this.userId ? `User: ${this.userId}` : '');
+    console.error(
+      this._sessionCacheState.state === 'restored' && sessionCacheMode() !== 'off'
+        ? '[auth] direct-login ready on the saved session (no login made).'
+        : '[auth] direct-login complete.',
+      this.userId ? `User: ${this.userId}` : '',
+    );
   }
 
   /**
@@ -1087,7 +1105,11 @@ export class AirtableAuth {
       // Direct-login mode has no browser to relaunch. Re-run the HTTP login
       // flow to mint fresh cookies/csrf.
       if (this._authMode === 'direct-login') {
-        console.error('[auth] direct-login session rejected. Re-running login for fresh cookies...');
+        console.error(refused
+          ? '[auth] direct-login session rejected. Re-running login for fresh cookies...'
+          : sessionCacheMode() === 'off'
+            ? '[auth] direct-login: the request got no answer from Airtable. Re-running login for fresh cookies...'
+            : '[auth] direct-login: the request got no answer from Airtable. Checking the saved session, or logging in again for fresh cookies...');
         const refusedCookie = refused ? (this._credentials?.cookieHeader ?? null) : null;
         this.isLoggedIn = false;
         try {
@@ -1242,7 +1264,7 @@ export class AirtableAuth {
 
   // ─── Raw API Call (no queue, no recovery) ─────────────────────
 
-  async _rawApiCall(method, urlPath, body = null, appId = null, contentType = 'form', evalTimeoutMs = 15_000) {
+  async _rawApiCall(method, urlPath, body = null, appId = null, contentType = 'form', evalTimeoutMs = 15_000, credentialsOverride = null) {
     const url = urlPath.startsWith('http') ? urlPath : `https://airtable.com${urlPath}`;
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     // Generate page-load-id Node-side — `Math.random()` is not cryptographically
@@ -1251,9 +1273,11 @@ export class AirtableAuth {
 
     // Direct HTTP now carries the session explicitly: the browser is no longer
     // the transport, so the profile's cookies + CSRF must ride on every request.
-    const creds = this._credentials || {};
+    // `credentialsOverride`: a session that is being CHECKED (the saved-session probe) rides on this one
+    // request only; nothing is stored, and it never borrows the csrf token of the session in use.
+    const creds = credentialsOverride || this._credentials || {};
     const cookieHeader = creds.cookieHeader || '';
-    const csrfToken = creds.csrfToken ?? this.csrfToken;
+    const csrfToken = credentialsOverride ? (creds.csrfToken ?? null) : (creds.csrfToken ?? this.csrfToken);
 
     // Build the SAME headers the in-page fetch sent, plus an explicit Cookie.
     let headers;
@@ -1559,7 +1583,9 @@ export class AirtableAuth {
       const browserFree = this._authMode === 'direct-login' || this._authMode === 'byo';
       if (!browserFree) return { healthy: false, recovered: false };
 
-      await this._recoverSession();
+      // Only Airtable's own 401 / 403 answer to the health request says the session was refused; no
+      // answer, a throttle or a 5xx is not a reason to throw away a saved session and log in.
+      await this._recoverSession({ refused: probe?.status === 401 || probe?.status === 403 });
       const reprobe = await this.checkSessionHealth();
       return { healthy: !!(reprobe && reprobe.valid), recovered: true };
     } catch (err) {
