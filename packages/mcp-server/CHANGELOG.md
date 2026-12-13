@@ -55,8 +55,9 @@ the "Not verified" list at the end of this section names what that leaves open. 
   `count` and `rowIds` keys are gone, so anything that read the old reply breaks. A request with no definite answer
   (no answer, or a status of 500 or above) is listed in `failed` with `possiblyCreatedRowId` (the row may exist). What
   Airtable answers for a source id that does not exist was not recorded: whatever error comes back is that record's
-  failure (the table is not read first). `createRecords` gained an optional per-row `copyFromRowId` for this; rows
-  without it send what they always sent, and the sync engine does not use it.
+  failure (the table is not read first). `createRecords` gained an optional per-row `copyFromRowId` for this, honoured only when the caller passes
+  `allowCopyFrom: true` (`duplicate_records` does; a `create_records` row that carries the key is an ordinary row and
+  sends no copy request); rows without it send what they always sent, and the sync engine does not use it.
 - **`delete_field` gives a short refusal when other objects depend on the field.** The reply used to carry the
   whole dependency graph of the base (about 165 KB in the benchmark) and a summary whose ids were always `null`. It
   is now `{ deleted: false, fieldId, name, reason, dependents, dependentCount, hint }` (at most 50 dependents). When
@@ -112,9 +113,11 @@ the "Not verified" list at the end of this section names what that leaves open. 
   its header row through `view/<id>/updateShouldAutoWrapHeaders` with `{ shouldAutoWrapHeaders: true }`. The tool has a
   new optional parameter `shouldAutoWrapHeaders` that sends that request; `shouldWrapCellValues` is now optional, at
   least one of the two is required (otherwise it is refused before any request), and both may be given (cell wrap is
-  sent first). `shouldWrapCellValues` on a grid view is refused before any request with a sentence that points to
-  `update_view_row_height` and `shouldAutoWrapHeaders`; when a view's type cannot be read from the cached schema the
-  request is sent as before. For other view types the request is the one recorded in April 2026 and the 403 sentence now
+  sent first). `shouldWrapCellValues` alone on a grid view is refused before any request with a sentence that points to
+  `update_view_row_height` and `shouldAutoWrapHeaders`; with `shouldAutoWrapHeaders` too, only the header request is sent
+  and the reply carries a `note` saying so; when a view's type cannot be read from the cached schema the
+  request is sent as before. When one of two requests fails, the error says which setting was applied and which was not
+  ("may or may not have been applied" for a request that got no definite answer). For other view types the request is the one recorded in April 2026 and the 403 sentence now
   says what is known: the setting does not exist on grid views, Airtable refused it on a gallery view in a test on
   2026-12-11 (why is not known), and it was recorded working in April 2026 on a kanban or gallery view.
 - **`reorder_view_fields` documents its index:** the position counts all columns of the view (visible and hidden), the
@@ -153,8 +156,7 @@ Everything above was tested against fakes and recorded traffic. In particular:
 - `duplicate_records` sends the recorded web-app request but not all of it: it omits `afterOverallRowIndex` (the
   copy's position in the view) and the one select cell the web app sends (most likely the value of the group the
   record sits in), so where the copy lands, and whether a grouped view needs that cell, was not run. The recording
-  also does not show what Airtable answers for a source id that does not exist. That copied linked-record cells also
-  appear in the inverse link field of the other table is an expectation, not something seen.
+  also does not show what Airtable answers for a source id that does not exist. That Airtable copies linked-record cells like every other field (and fills the inverse link field of the other table) is expected, and was not checked against Airtable.
 - A Gantt view created through `create_view` (type `block`) was never created without the web app's follow-up
   configuration; what Airtable shows for such a view is not known. `shouldAutoWrapHeaders` was recorded from the
   web app on a grid view, but this server has never sent it to Airtable, and whether other view types accept it is not

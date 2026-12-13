@@ -65,7 +65,7 @@
     },
     {
       "name": "list_views",
-      "description": "List all views in a table with IDs, names, and types"
+      "description": "List all views in a table with IDs, names, and types. A Gantt view is listed with type block."
     },
     {
       "name": "get_view",
@@ -145,7 +145,7 @@
     },
     {
       "name": "update_field_config",
-      "description": "Update configuration of any computed field"
+      "description": "Update the configuration of any field, computed or not. dateFormat is accepted in any case (iso is sent as ISO)."
     },
     {
       "name": "update_formula_field",
@@ -205,7 +205,7 @@
     },
     {
       "name": "update_view_row_height",
-      "description": "Change row height (small, medium, large, xlarge)"
+      "description": "Change row height (small, medium, large, xlarge). Taller rows are how cell text wraps on a grid view (grid views have no cell-wrap setting)."
     },
     {
       "name": "list_view_sections",
@@ -257,7 +257,7 @@
     },
     {
       "name": "set_view_cell_wrap",
-      "description": "Wrap or truncate cell text on kanban and gallery views (shouldWrapCellValues; grid views have no such setting) and wrap the header row (shouldAutoWrapHeaders)."
+      "description": "Wrap or truncate cell text (shouldWrapCellValues) and wrap the header row (shouldAutoWrapHeaders). shouldWrapCellValues does not exist on grid views (refused before any request), was refused by Airtable on a gallery view in one test (2026-12-11), and was recorded working on a kanban or gallery view in April 2026; which view types accept it is not known."
     },
     {
       "name": "set_calendar_date_columns",
@@ -313,7 +313,7 @@
     },
     {
       "name": "duplicate_records",
-      "description": "Duplicate one or more existing records within a table, with the request Airtable's own Duplicate record sends."
+      "description": "Duplicate one or more existing records within a table, with the request Airtable's own Duplicate record sends. The reply is { duplicated: [{ sourceRowId, newRowId }], failed, skippedAttachments? } (before version 2.7.4 duplicated was true, with count and rowIds). The copy is added where a new record lands: the request leaves out the position in the view and the select cell that Airtable's web app also sends, and this has not been tried against Airtable."
     },
     {
       "name": "create_records",

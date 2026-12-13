@@ -111,7 +111,7 @@ const MULTI_SELECT_TYPES = new Set(['multiSelect', 'multipleSelects']);
 const ATTACHMENT_TYPES = new Set(['multipleAttachment', 'multipleAttachments']);
 const LINK_TYPES = new Set(['foreignKey', 'multipleRecordLinks']);
 // A single `collaborator` cell is a scalar (one user id; the sync engine writes it through updateRecords).
-// Only the multi kinds are arrays. Duplicate still skips both: no recording shows what row/create takes.
+// Only the multi kinds are arrays.
 const MULTI_COLLABORATOR_TYPES = new Set(['multiCollaborator', 'multipleCollaborators']);
 const COLLABORATOR_TYPES = new Set(['collaborator', ...MULTI_COLLABORATOR_TYPES]);
 const MAX_CHOICES_LISTED = 20;

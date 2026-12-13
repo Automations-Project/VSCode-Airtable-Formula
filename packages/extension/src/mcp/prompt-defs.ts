@@ -331,7 +331,7 @@ export const BUILTIN_PROMPT_DEFS: Omit<PromptDef, 'isBuiltin' | 'isModified'>[] 
     arguments: [
       { name: 'formula', description: 'Formula text to validate', required: true },
       { name: 'appId', description: 'Base ID (appXXX)', required: true },
-      { name: 'tableId', description: 'Table ID (tblXXX, optional)', required: false },
+      { name: 'tableId', description: 'Table ID (tblXXX)', required: true },
     ],
     template: [
       'Validate the following Airtable formula and report its result type.',
@@ -343,11 +343,11 @@ export const BUILTIN_PROMPT_DEFS: Omit<PromptDef, 'isBuiltin' | 'isModified'>[] 
       '',
       'Call `validate_formula` with:',
       '- appId: "{appId}"',
-      '- tableId: "{tableId}" (omit if blank)',
-      '- formula: the formula text above',
+      '- tableId: "{tableId}" (required: ask the user for it if it is blank)',
+      '- formulaText: the formula text above',
       '',
       'Report whether the formula is valid, what result type it produces, and any issues found.',
-      'If it is invalid, identify the error and suggest a corrected version.',
+      'Airtable gives no reason when a formula is invalid. Use `diagnostics` (findings of the offline linter) and `unknownFields` (`{Field}` names that match no field of the table) from the reply, and run `lint_airtable_code` if neither explains it; say so if none does. Then suggest a corrected version.',
     ].join('\n'),
   },
 ];

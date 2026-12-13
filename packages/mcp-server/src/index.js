@@ -365,7 +365,7 @@ const TOOLS = [
   },
   {
     name: 'list_views',
-    description: 'List all views in a specific table with their IDs, names, and types.',
+    description: 'List all views in a specific table with their IDs, names, and types. A Gantt view is listed with type block.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -379,7 +379,7 @@ const TOOLS = [
   },
   {
     name: 'get_view',
-    description: `Read a view's live configuration from the base. Returns filters, sorts, groupLevels, columnOrder (rich per-column visibility + width), frozenColumnCount, colorConfig, metadata (view-type specific, e.g. gallery cover, calendar date field), rowHeight, description. Use this before update_view_filters / apply_view_sorts / update_view_group_levels to audit current state and choose between replace and append modes.
+    description: `Read a view's live configuration from the base. Returns filters, sorts, groupLevels, columnOrder (rich per-column visibility + width), frozenColumnCount, colorConfig, metadata (view-type specific, e.g. gallery cover, calendar date field), rowHeight, description. Use this before update_view_filters / apply_view_sorts / update_view_group_levels to audit current state and choose between replace and append modes. A Gantt view has type block.
 
 Data source: internally hits /v0.3/table/{tableId}/readData with includeDataForViewIds=[viewId]. The application/read endpoint alone does NOT return filter/sort/group state — that's why the update tools need either "append" mode or a prior get_view call to merge safely.
 
@@ -1187,7 +1187,7 @@ EXAMPLES:
   },
   {
     name: 'update_view_row_height',
-    description: 'Change the row height of a grid view.',
+    description: 'Change the row height of a grid view. Taller rows are how cell text wraps on a grid view (grid views have no cell-wrap setting).',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1401,7 +1401,7 @@ At the top level the server assumes the sections come first and the ungrouped vi
   },
   {
     name: 'set_view_cell_wrap',
-    description: 'Wrap long text in a view. shouldWrapCellValues (true to wrap, false to truncate) sets the cell-wrap setting of kanban and gallery views (recorded working on a kanban or gallery view in April 2026; Airtable refused it on a gallery view in a test on 2026-12-11). Grid views have no cell-wrap setting: for a grid view the call is refused before any request, because cell text wraps there when rows are taller (use update_view_row_height). shouldAutoWrapHeaders (true or false) wraps the header row of a view (the "Wrap headers" setting of a grid view). Pass at least one of the two; both may be given.',
+    description: 'Wrap long text in a view. shouldWrapCellValues (true to wrap, false to truncate) is the cell-wrap setting. shouldWrapCellValues does not exist on grid views (refused before any request), was refused by Airtable on a gallery view in one test (2026-12-11), and was recorded working on a kanban or gallery view in April 2026; which view types accept it is not known. Grid views have no cell-wrap setting: cell text wraps there when rows are taller (use update_view_row_height), so shouldWrapCellValues alone on a grid view is refused before any request. shouldAutoWrapHeaders (true or false) wraps the header row (the "Wrap headers" setting of a grid view; recorded on a grid view, not yet sent to Airtable by this server). Pass at least one of the two; both may be given. With both parameters on a grid view, the header setting is applied, the cell-wrap request is not sent and the reply says so; on another view, when the second request fails, the error says which setting was applied and which was not.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1666,7 +1666,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   // ── Record Write Tools ──
   {
     name: 'duplicate_records',
-    description: 'Duplicate one or more existing records within a table, with the request Airtable\'s own "Duplicate record" sends: Airtable copies the record (every field it copies when you duplicate a record in its UI, attachments included), one request per record, and the copy is added to the given view. Returns { duplicated: [{ sourceRowId, newRowId }], failed: [{ sourceRowId, error, possiblyCreatedRowId? }] }, plus skippedAttachments: [{ sourceRowId, newRowId, skipped }] for any record whose attachments Airtable did not copy. A failed entry with possiblyCreatedRowId is a request that got no definite answer, so that record may exist: check before duplicating it again. Airtable\'s web app also sends the position of the copy in the view; this tool does not, so the copy lands where a new record lands (untested against Airtable).',
+    description: 'Duplicate one or more existing records within a table, with the request Airtable\'s own "Duplicate record" sends: Airtable copies the record (every field it copies when you duplicate a record in its UI, attachments included), one request per record, and the copy is added to the given view. The reply is { duplicated: [{ sourceRowId, newRowId }], failed, skippedAttachments? } (before version 2.7.4 duplicated was true, with count and rowIds). A failed entry is { sourceRowId, error, possiblyCreatedRowId? }: possiblyCreatedRowId means the request got no definite answer (no answer, or a status of 500 or above), so that record may exist: check before duplicating it again. skippedAttachments lists, per record, the attachments Airtable did not copy. The copy is added where a new record lands: the request leaves out the position in the view and the select cell that Airtable\'s web app also sends, and this has not been tried against Airtable.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',

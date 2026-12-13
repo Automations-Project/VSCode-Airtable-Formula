@@ -48,7 +48,8 @@ against a live Airtable account. No tool was added or removed and no tool count 
 ### Known issues (2026-12-11)
 
 - `set_view_cell_wrap`: a grid view has no cell-wrap setting (that is why Airtable answered 403 there); the tool now refuses
-  it on grid views and has `shouldAutoWrapHeaders` for the header row (recorded 2026-12-13). Airtable also refused it on a
+  `shouldWrapCellValues` alone on grid views and has `shouldAutoWrapHeaders` for the header row (recorded 2026-12-13); with
+  both on a grid view it applies the header setting and says the cell-wrap request was not sent. Airtable also refused it on a
   gallery view in a test on 2026-12-11, and it was recorded working in April 2026 on a kanban or gallery view.
 - A Gantt view made by `create_view` has no date fields; they are chosen in Airtable.
 - `update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells (a single
@@ -57,7 +58,7 @@ against a live Airtable account. No tool was added or removed and no tool count 
 ### Not verified against a live Airtable account (2026-12-11)
 
 `duplicate_records` (it omits the copy's position in the view and the one select cell the web app also sends;
-that copied linked-record cells also appear in the inverse link field of the other table is an expectation), a Gantt
+that Airtable copies linked-record cells like every other field, and fills the inverse link field of the other table, is expected but was not checked against Airtable), a Gantt
 view created without the web app's follow-up configuration, `shouldAutoWrapHeaders`, the `US` and `European` date format
 spellings, and the `move_view_to_section` retry (Airtable refused index 0 and accepted index 2 in the benchmark; that
 sections come first is the server's reading of that) have only been tested against fakes. `create_view` with

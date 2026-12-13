@@ -57,7 +57,7 @@ Read-only. Safe to call at any time. Always call a read tool before mutating.
 | `list_tables` | Lightweight table ID + name listing. Prefer over `get_base_schema` when you only need table names. |
 | `get_table_schema` | Full schema for one table (fields + views). Use when you know the table. |
 | `list_fields` | All fields with id, name, type (lightweight). Pass `includeOptions: true` for full typeOptions, or use `get_table_schema`. Call before creating formulas or mutations. |
-| `list_views` | All views with IDs, names, types. Call before modifying views. |
+| `list_views` | All views with IDs, names, types. Call before modifying views. A Gantt view is listed with type `block`. |
 | `get_view` | Live view state: filters, sorts, groups, column order, frozen cols, color config. |
 | `lint_airtable_code` | Offline static check of a formula, Scripting-extension script or automation script (`language`: `formula` / `script` / `automation`). Needs no base, login or browser, so it always answers. Run it first, fix every error, then call `validate_formula` when a base is available. |
 | `validate_formula` | **Always call before** `create_formula_field` or `update_formula_field`. Returns validity + result type. When invalid, Airtable gives no reason: the reply adds `diagnostics` (offline linter), `unknownFields` (`{Field}` refs matching no field) and `details` if Airtable sends them. |
@@ -125,7 +125,7 @@ Non-destructive field operations.
 | `create_field` | Create any field type (text, number, checkbox, formula, rollup, lookup, count, …). `dateFormat`: `Local`/`Friendly`/`ISO`/`US`/`European`, any case (`US`/`European` unverified). `rating` needs no options. Reply: `type` (as asked) + `storedType` (internal name, only when different; never pass it back). |
 | `create_formula_field` | Shorthand for creating a formula field. |
 | `update_formula_field` | Update the formula text of an existing formula field. |
-| `update_field_config` | Update config of any field type — computed (rollup, lookup, count, formula) or non-computed (singleSelect, multipleSelects, number, date, …). |
+| `update_field_config` | Update config of any field type — computed (rollup, lookup, count, formula) or non-computed (singleSelect, multipleSelects, number, date, …). `dateFormat` is accepted in any case (`iso` is sent as `ISO`). |
 | `rename_field` | Rename a field. |
 | `update_field_description` | Set or clear a field's description/documentation. |
 | `duplicate_field` | Clone a field. Pass `duplicateCells: true` to copy values too. |
@@ -200,10 +200,10 @@ Non-destructive view creation and configuration.
 | `update_view_filters` | Set filter conditions. Supports AND/OR conjunctions. |
 | `apply_view_sorts` | Set sort conditions. Pass `[]` to clear. |
 | `update_view_group_levels` | Set grouping. Pass `[]` to clear. |
-| `update_view_row_height` | Row height: `small`, `medium`, `large`, `xlarge`. |
+| `update_view_row_height` | Row height: `small`, `medium`, `large`, `xlarge`. Taller rows are how cell text wraps on a grid view (grid views have no cell-wrap setting). |
 | `set_view_cover` | Set gallery/kanban cover field. |
 | `set_view_color_config` | Set row coloring rules. |
-| `set_view_cell_wrap` | `shouldWrapCellValues`: wrap or truncate cell text on kanban and gallery views (not on grid views: they have no such setting, use `update_view_row_height`). `shouldAutoWrapHeaders`: wrap the header row. Pass at least one. |
+| `set_view_cell_wrap` | `shouldWrapCellValues` (true to wrap, false to truncate) is the cell-wrap setting. `shouldWrapCellValues` does not exist on grid views (refused before any request), was refused by Airtable on a gallery view in one test (2026-12-11), and was recorded working on a kanban or gallery view in April 2026; which view types accept it is not known. Grid views have no cell-wrap setting: cell text wraps there when rows are taller (use `update_view_row_height`). `shouldAutoWrapHeaders` wraps the header row (recorded on a grid view; this server has not sent it to Airtable yet). Pass at least one. With both parameters on a grid view, the header setting is applied, the cell-wrap request is not sent and the reply says so; on another view, when the second request fails, the error says which setting was applied and which was not. |
 | `set_calendar_date_columns` | Set the date columns for calendar views. |
 
 #### Column Layout
@@ -323,7 +323,7 @@ Configure legacy form views (public-facing, so gated separately from other view-
 
 | Tool | When to Use |
 |------|-------------|
-| `duplicate_records` | Duplicate records within the same table, as Airtable's own "Duplicate record" does: Airtable copies every field it copies in its UI, attachments included, one request per record. Pass `viewId` (the view the copies are added to) + `sourceRowIds`. Returns `{ duplicated: [{sourceRowId, newRowId}], failed: [{sourceRowId, error, possiblyCreatedRowId?}] }` plus `skippedAttachments` when Airtable did not copy some; a `failed` entry with `possiblyCreatedRowId` is a request that got no definite answer (no answer, or a status of 500 or above), so that row may exist. The copy lands where a new record lands. |
+| `duplicate_records` | Duplicate records within the same table, as Airtable's own "Duplicate record" does: Airtable copies every field it copies in its UI, attachments included, one request per record. Pass `viewId` (the view the copies are added to) + `sourceRowIds`. The reply is `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedAttachments? }` (before version 2.7.4 `duplicated` was `true`, with `count` and `rowIds`). A `failed` entry is `{ sourceRowId, error, possiblyCreatedRowId? }`: `possiblyCreatedRowId` marks a request that got no definite answer (no answer, or a status of 500 or above), so that row may exist. `skippedAttachments` lists, per record, the attachments Airtable did not copy. The copy is added where a new record lands: the request leaves out the position in the view and the select cell that Airtable's web app also sends, and this has not been tried against Airtable. |
 | `create_records` | Create one or more records via `cellValuesByColumnId` (computed fields are read-only — omit them). Prefer this over the Official MCP when a source field needs a value the Official MCP can't write. Cells are checked first when the schema can be read (select: choice id or exact choice name; multi-select: array of those); a row Airtable refused wrote nothing, and a failed entry with `mayExist: true` (no answer came back, or a status of 500 or above) carries the `rowId` that was sent: that row may exist. |
 | `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Cells are checked first: a select takes a choice id or an exact choice name. Does NOT set multiple-select, attachment, linked-record or multiple-collaborator cells (a single collaborator cell is written) — such a row is refused before sending (`create_records` sets multi-select on a new record; `upload_attachment` adds files; otherwise use an Official MCP record update). A row that fails part-way lists `writtenColumnIds` / `failedColumnId` / `notAttemptedColumnIds` (and `failedCellMayHaveBeenWritten: true` when the failing request got no answer or a status of 500 or above). |
 | `upload_attachment` | Set a `multipleAttachments` cell by URL — Airtable fetches the URL server-side. The only tool that can write attachment cells; `update_records` cannot. |

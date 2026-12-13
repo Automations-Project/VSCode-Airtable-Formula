@@ -139,4 +139,15 @@ describe('built-in prompts parity', () => {
     };
     expect(BUILTIN_PROMPT_DEFS.map(strip)).toEqual(server.BUILTIN_PROMPT_DEFS.map(strip));
   });
+
+  it('the validate-formula recipe uses validate_formula\'s real parameters and what it returns for an invalid formula', () => {
+    const def = BUILTIN_PROMPT_DEFS.find((p) => p.name === 'airtable-validate-formula');
+    expect(def).toBeDefined();
+    expect(def!.template).toContain('- formulaText: the formula text above');
+    expect(def!.template).not.toMatch(/^- formula:/m);
+    expect(def!.template).toContain('diagnostics');
+    expect(def!.template).toContain('unknownFields');
+    expect(def!.template).not.toContain('omit if blank');
+    expect(def!.arguments.find((a) => a.name === 'tableId')?.required).toBe(true);
+  });
 });
