@@ -6,15 +6,20 @@
 
 In `direct-login` mode every new server process logged in to Airtable again (an upgrade, a kill or a reboot is one
 login each), and Airtable's bot protection can challenge a machine that logs in often. **`AIRTABLE_SESSION_CACHE`**
-makes the server save the session after a login and reuse it in a new process until Airtable no longer accepts it.
-**It is off by default**: with it unset (or `off`) nothing is stored, read or started for it, and nothing about
-logging in changes. Only `direct-login` uses it; the other modes ignore it.
+makes the server save the session after a login. A new process reuses the saved session when it can: the server must
+still be given the credentials (their e-mail is what the session is bound to), the secret store must be readable, and
+Airtable must still accept it. Otherwise it logs in as before. **It is off by default**: with it unset (or `off`) the
+server's operation (login, calls, `status`) stores, reads and starts nothing for it, and nothing about logging in
+changes. A daemon with the switch off checks at its start whether a session saved earlier is there and removes it, and
+`credentials clear` / `logout` remove it whatever the switch says. Only `direct-login` uses it; the other modes ignore it.
 
 - **Values.** `secret-store` (also `on`, `1`, `true`, `yes`): the operating system's secret store only (Windows DPAPI,
   macOS Keychain, Linux Secret Service); on a machine without one nothing is saved, and one stderr line says so.
   `file`: the secret store when the machine has one, and only when it has none, the private file
   `session-cache.json` in the config directory, created with mode 0600 (Windows has no mode bits: the folder's
-  permissions apply). A store that exists but fails never falls back to the file. Any other value counts as `off`.
+  permissions apply). A store that exists but fails (a locked keyring) never falls back to the file: nothing is saved, and
+  `status` shows the reason code. In the file the session is stored unencrypted: keep `~/.airtable-user-mcp` out of
+  backups, cloud sync and dotfile repositories. Any other value counts as `off`.
 - **What is reused.** A saved session is used only when the switch allows its backend, it was created with the same
   e-mail as the credentials this process would log in with, and one request to Airtable's JSON API (`getUserProperties`,
   repeated once after an HTTP 403) answered 2xx. A session of another account, or one Airtable refuses (a 401, a
@@ -24,15 +29,23 @@ logging in changes. Only `direct-login` uses it; the other modes ignore it.
   restarting the daemon removes the saved session. The check never changes the credentials a running call uses, and a
   health check that gets no answer or a throttle (only a 401 or 403 counts as a refusal) does not throw a good saved
   session away. `status` shows `restored` only when a saved session replaced what the process ran on. Reusing a saved
-  session is not a login: the login guard is not consulted for it.
+  session is not a login: the login guard is not consulted for it. The text of the unchecked-session error carries no
+  response body: for an HTTP answer only its status; for no answer the transport's error text, with the Cookie header,
+  every cookie value of 8 characters or more, the csrf token and the e-mail (any case, also with `@` written `%40`)
+  replaced before the text is cut to length.
 - **What it does not change.** The login limits (five failed password submissions per rolling hour, the cooldowns and the
-  challenge wait in `login-guard.json`) are unchanged; a login that is needed still goes through them. The cache only
-  makes logins rarer. The saved session is a cookie that gives access to the account until Airtable ends it, and any
-  program running as the user can read it, in the secret store as well as in the file. There is no expiry kept locally:
-  Airtable's answer to the check decides.
+  challenge wait in `login-guard.json`) are unchanged. Every login still goes through the hourly limit and any wait; a
+  saved session that Airtable still accepts keeps working during a wait, because using it is not a login. The saved
+  session is a cookie that gives access to the account until Airtable ends it, and any program running as the user can
+  read it, in the secret store as well as in the file. Removing the saved copy deletes it from this machine only; it
+  does not end the session at Airtable. There is no expiry kept locally: Airtable's answer to the check decides.
 - **What removes it.** `credentials clear`, `logout` and the daemon's `clear` push remove it whatever the switch says. A
   daemon that does not use the cache (switch off, or an auth mode other than `direct-login`) removes a saved session
   when it starts; a server with no daemon does not, so run `credentials clear` or `logout` after turning the switch off.
+  `manage_daemon` `status` says so (a note) when it finds a saved session while the cache is off. A `clear` push that
+  reaches the daemon also abandons a login or restore that is in flight (nothing of it is saved; a copy saved a moment
+  earlier is deleted); a normal credential push does not. When removing the plaintext file fails, that failure is the
+  one reported, also on a machine with no secret store.
   The three removal commands call the store's delete whatever the switch says, so on macOS and Linux they can start the
   keychain tool once even for a user who never used the feature; a machine with no secret store stays silent there and
   a store that fails is reported (a code, no value). Leftover `session-cache.json.*.tmp` files of an interrupted save
@@ -40,20 +53,30 @@ logging in changes. Only `direct-login` uses it; the other modes ignore it.
 - **The variable must reach the daemon.** The switch is read by the process that starts the daemon. A daemon started by a
   client or shell without `AIRTABLE_SESSION_CACHE` does not use the cache and removes the saved session at its start, so
   set it in the server entry of every MCP client and in any shell command that starts the daemon (it is a switch, not
-  a secret; the extension's setting writes it only into the entries the extension itself creates).
+  a secret; the extension's setting writes it only into the entries the extension itself creates and rewrites when the
+  setting changes). A client that attaches to a daemon that is already running does not change that daemon's switch:
+  its one-line attach warning names `sessionCache` (when the daemon reports it and runs in `direct-login` mode), and
+  the way out is to stop the daemon and start it with the variable set.
 - **How the file is read.** The private file is opened without following a symlink and without blocking on a FIFO
-  (`O_NOFOLLOW`, `O_NONBLOCK`; each left out where the platform has none, as on Windows), and the checks (a regular file;
+  (`O_NOFOLLOW`, `O_NONBLOCK`, `O_NOCTTY`; each left out where the platform has none, as on Windows), and the checks (a regular file;
   on POSIX the user's own, no group or other permission bits, at most 256 KiB) are made on that open descriptor before
   anything is read, so what is checked is what is read.
 - **See it.** `manage_daemon` `action="status"` has `session.sessionCache` (null unless the mode is `direct-login`):
   `mode`, `state` (`off`, `none`, `restored`, `saved` or `not-saved`), `reason` (a code, for `not-saved`), `backend` and
-  `savedAt` of the saved session and a one-sentence `note`. It reads this process's memory and one small file; it starts
+  `savedAt` (only when it parses as a date) of the saved session and a one-sentence `note`. It reads this process's memory and one small file; it starts
   no OS tool and holds no value, path or e-mail. `doctor`'s `session` check adds one sentence when this process runs on
   a saved session or could not save one (its status and fix are unchanged). `/daemon/health` has a new field
   `sessionCache`: the mode this daemon parsed from its environment.
 - **Not covered.** Two processes that save at the same time can interleave (the last rename wins; a lock file around
   the save is the upgrade). The POSIX owner and permission checks of the file, and the macOS and Linux secret-store
   slot, have been run by CI only. Tested against fakes only; nothing was run against a live Airtable account.
+
+### Fixed — the daemon's port search no longer gives up after five browser-blocked ports (2026-12-13)
+
+`listenAvoidingBlockedPorts` retried an automatic port at most five times when the one it got was on the browser-blocked
+list. An operating system whose dynamic port range starts low (1024 to 15000 on one development machine) hands ports out
+in sequence, and the list holds five consecutive ports (6665 to 6669), so five blocked binds in a row can happen and the
+daemon then failed with "could not bind a usable (non-browser-blocked) port". It now tries ten.
 
 ### Fixed — a login challenge now outlives a restart, shows in `manage_daemon status`, and its advice fits (2026-12-13)
 

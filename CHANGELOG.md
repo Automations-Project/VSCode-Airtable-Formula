@@ -11,22 +11,28 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 In `direct-login` mode every new server process logged in to Airtable again, and a machine that logs in often can be
 challenged by Airtable's bot protection. Setting `AIRTABLE_SESSION_CACHE` in the environment of the process that starts
 the daemon makes the server save the session after a login (`secret-store`: the operating system's secret store;
-`file`: the secret store, or a private file in the config directory when the machine has none) and reuse it in a new
-process until Airtable no longer accepts it. **Off by default**; nothing is stored or read without it. It does not
-change the login limits or a wait after a challenge, it only makes logins rarer. `credentials clear` and `logout` remove
-the saved session, and so does a daemon that starts without the switch (so set the variable in every place that can start
-the daemon: each MCP client's server entry and any shell command that starts it). `manage_daemon` `status` shows it as
-`session.sessionCache` and `/daemon/health` reports the switch as `sessionCache`. Details, the exposure of a saved
-session and what is not covered are in `packages/mcp-server/CHANGELOG.md`. Tested against fakes only; not run against a
-live Airtable account.
+`file`: the secret store, or a private file in the config directory when the machine has none). A new process reuses
+the saved session when it can: the server must still be given the credentials (their e-mail is what the session is bound
+to), the secret store must be readable, and Airtable must still accept it; otherwise it logs in as before. **Off by
+default**: the server's operation (login, calls, `status`) stores, reads and starts nothing for it. It does not change
+the login limits or a wait after a challenge (using a saved session is not a login). `credentials clear` and `logout`
+remove the saved session, and so does a daemon that starts without the switch or whose auth mode is not `direct-login`
+(so set the variable in every place that can start the daemon: each MCP client's server entry and any shell command that
+starts it; a client that attaches to a daemon that is already running does not change that daemon's switch).
+`manage_daemon` `status` shows it as `session.sessionCache` and `/daemon/health` reports the switch as `sessionCache`.
+Details, the exposure of a saved session and what is not covered are in `packages/mcp-server/CHANGELOG.md`. Tested
+against fakes only; not run against a live Airtable account.
 
 The extension has a matching setting, `airtableFormula.mcp.sessionCache` (`off` by default, `secret-store` or `file`;
 machine scope, so a repository cannot set it), shown in the dashboard's Settings tab as **Keep the login session**. When
 it is not `off` the editor passes `AIRTABLE_SESSION_CACHE` to the daemon and the stdio server it starts and writes it into
-the MCP entries it creates for other clients; a change restarts a running daemon, and turning it off removes the saved session
-the next time the daemon starts. The saved session is a cookie that any program running as your user can read. The
-editor warns once when a daemon that another app started has a different value (direct-login mode only), and never
-restarts it for that.
+the MCP entries it creates for other clients. A change rewrites the entries the extension itself wrote (entries written by
+hand are not touched, and a variable added by hand to an entry the extension wrote is replaced by the setting's value at
+that rewrite, so use the setting) and restarts a running daemon; turning it off removes the saved session the next time
+a daemon starts. The saved session is a cookie that any program running as your user can read. The editor warns once
+when a daemon that another app started has a different value (direct-login mode only; the warning says that restarting
+from the editor removes the saved session when the editor has the setting off), and never restarts it for that.
+Signing out also removes the saved session; the sign-out warning names it when it could not be removed.
 
 ### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
 
