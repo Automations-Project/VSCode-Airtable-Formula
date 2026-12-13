@@ -101,7 +101,7 @@ The official Airtable MCP is a thin wrapper over the public Web API. That API �
 | Validate a formula before apply | ❌ | ✅ |
 | Rename / duplicate fields | Limited | ✅ |
 | Safe delete with dependency preview | ❌ | ✅ `expectedName` guard, and a refusal that lists the dependents (`dependents`, `dependentCount`, `hint`) |
-| Create views (7 types) | ❌ API has no endpoint | ✅ grid / form / kanban / calendar / gallery / timeline / list (Gantt views cannot be created yet) |
+| Create views (8 types) | ❌ API has no endpoint | ✅ grid / form / kanban / calendar / gallery / timeline / list / gantt (a Gantt view is created without its date fields) |
 | Set/append view filters (nested AND/OR) | ❌ | ✅ |
 | Set sorts / grouping / row height | ❌ | ✅ |
 | Change column order | ❌ | ✅ |
@@ -603,7 +603,7 @@ filterByFormula: "FIND('John Smith', {Name Lookup})"   // returns 0 results
 
 | Tool | Description |
 |:-----|:------------|
-| `duplicate_records` | Duplicate one or more existing records within the same table. Pass `viewId` (the view the source records are read through) and a `sourceRowIds` array. Reads the rows through the view (only the first 1000 rows of the view, and only rows its filters show, can be duplicated), creates new rows with the same cells and adds the linked-record cells. Attachments and collaborators are not copied (named in `skippedColumns`); computed fields recompute. Returns `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns }` (`duplicated` was `true` in 2.7.3 and earlier), plus `linkWarnings` (with `linksAdded` of `linksWanted`) / `cellWarnings` when there are any. A create that got no definite answer (no answer, or a status of 500 or above) is in `failed` with `possiblyCreatedRowId`: that row may exist; a link request with no definite answer is marked `lastLinkMayHaveBeenAdded`. |
+| `duplicate_records` | Duplicate one or more existing records within the same table, with the request Airtable's own "Duplicate record" sends: Airtable copies the record (every field it copies in its UI, attachments included), one request per record. Pass `viewId` (the view the copies are added to) and a `sourceRowIds` array. Returns `{ duplicated: [{ sourceRowId, newRowId }], failed: [{ sourceRowId, error, possiblyCreatedRowId? }] }` (`duplicated` was `true` in 2.7.3 and earlier), plus `skippedAttachments` for a record whose attachments Airtable did not copy. A request that got no definite answer (no answer, or a status of 500 or above) is in `failed` with `possiblyCreatedRowId`: that row may exist. The web app also sends the copy's position in the view; this tool does not, so the copy lands where a new record lands (untested against Airtable). |
 | `create_records` | Create one or more records in a table. Each item supplies `cellValuesByColumnId` (computed fields are read-only and must be omitted). Cells are checked against the table schema when it can be read, before sending (a select takes a choice id or an exact choice name, a multiple-select an array of those; the schema is read fresh once per call before a row is refused for an unknown field or choice). Returns created record IDs; a failing row is reported, not fatal. A row Airtable refused wrote nothing; a failed entry with `mayExist: true` (its request got no answer, or Airtable answered with a status of 500 or above) carries the `rowId` that was sent, and that row may exist. |
 | `update_records` | Update primitive / single-select cells of existing records via `cellValuesByColumnId`. Cells are checked before sending: a select takes a choice id or an exact choice name; unknown or computed fields and bad dates are refused. Multiple-select, attachment, linked-record and multiple-collaborator cells cannot be changed here and are refused up front (`create_records` sets multiple-select on a new record; `upload_attachment` adds files); a single collaborator cell (one user id) is written. Per-row isolation; when a row fails part-way, the failed entry lists `writtenColumnIds`, `failedColumnId` and `notAttemptedColumnIds`, and `failedCellMayHaveBeenWritten: true` when the failing request got no answer or a status of 500 or above. |
 | `upload_attachment` | Upload attachments into an attachment cell by URL — Airtable's servers fetch each URL directly (bytes are never proxied through this server). The only way to set `multipleAttachments` fields; `update_records` cannot. Appends to the cell (calling twice adds two). |
@@ -642,7 +642,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 
 | Tool | Description |
 |:-----|:------------|
-| `create_view` | Create grid, form, kanban, calendar, gallery, timeline, or list (`levels`) view. `gantt` is refused: its request has not been recorded |
+| `create_view` | Create grid, form, kanban, calendar, gallery, timeline, list (`levels`) or `gantt` view. A Gantt view is created and Airtable stores it as type `block` (what `list_views` shows), but this tool cannot configure it: choose its start and end date fields in Airtable |
 | `duplicate_view` | Clone a view with all configuration |
 | `rename_view` | Rename a view |
 | `delete_view` | Delete a view (cannot delete last view) |
@@ -660,7 +660,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 | `update_frozen_column_count` | Set the frozen-column divider position |
 | `set_view_cover` | Set or clear cover-image field and `fit` vs `crop` (Kanban + Gallery) |
 | `set_view_color_config` | Apply a color config (currently `selectColumn` type — cards colored by a single-select field's choice colors) |
-| `set_view_cell_wrap` | Toggle whether long cell values wrap or truncate. **Known issue:** Airtable currently refuses this request (HTTP 403) on at least grid and gallery views |
+| `set_view_cell_wrap` | `shouldWrapCellValues` wraps or truncates cell text on kanban and gallery views (refused on a gallery view in a test on 2026-12-11); grid views have no such setting and are refused before any request (rows taller wrap the text: `update_view_row_height`). `shouldAutoWrapHeaders` wraps the header row. At least one of the two is required |
 | `set_calendar_date_columns` | Set Calendar `dateColumnRanges` (single-date or range; multiple overlays supported) |
 
 ### Sidebar Sections (4)

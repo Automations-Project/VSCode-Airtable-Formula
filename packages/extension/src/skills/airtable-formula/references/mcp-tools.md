@@ -189,7 +189,7 @@ Non-destructive view creation and configuration.
 #### Creating & Cloning
 | Tool | When to Use |
 |------|-------------|
-| `create_view` | Create a view. Types: `grid`, `form`, `kanban`, `calendar`, `gallery`, `timeline`, `levels` (list). `gantt` is refused (cannot be created yet). |
+| `create_view` | Create a view. Types: `grid`, `form`, `kanban`, `calendar`, `gallery`, `timeline`, `levels` (list), `gantt` (created and stored by Airtable as type `block`; its date fields cannot be set by this tool). |
 | `duplicate_view` | Clone a view with all its config (filters, sorts, field visibility). |
 | `rename_view` | Rename a view. |
 | `update_view_description` | Set or clear a view's description. |
@@ -203,7 +203,7 @@ Non-destructive view creation and configuration.
 | `update_view_row_height` | Row height: `small`, `medium`, `large`, `xlarge`. |
 | `set_view_cover` | Set gallery/kanban cover field. |
 | `set_view_color_config` | Set row coloring rules. |
-| `set_view_cell_wrap` | Toggle cell text wrap. **Known issue:** Airtable currently refuses it (HTTP 403) on at least grid and gallery views. |
+| `set_view_cell_wrap` | `shouldWrapCellValues`: wrap or truncate cell text on kanban and gallery views (not on grid views: they have no such setting, use `update_view_row_height`). `shouldAutoWrapHeaders`: wrap the header row. Pass at least one. |
 | `set_calendar_date_columns` | Set the date columns for calendar views. |
 
 #### Column Layout
@@ -323,7 +323,7 @@ Configure legacy form views (public-facing, so gated separately from other view-
 
 | Tool | When to Use |
 |------|-------------|
-| `duplicate_records` | Duplicate records within the same table. Pass `viewId` (the view the records are read through) + `sourceRowIds`. Reads the rows through the view (first 1000 rows it shows), copies every writable cell incl. links; attachments and collaborators are skipped and named in `skippedColumns`. Returns `{ duplicated: [{sourceRowId, newRowId}], failed, skippedColumns }`; a `failed` entry with `possiblyCreatedRowId` is a create that got no definite answer (no answer, or a status of 500 or above), so that row may exist. |
+| `duplicate_records` | Duplicate records within the same table, as Airtable's own "Duplicate record" does: Airtable copies every field it copies in its UI, attachments included, one request per record. Pass `viewId` (the view the copies are added to) + `sourceRowIds`. Returns `{ duplicated: [{sourceRowId, newRowId}], failed: [{sourceRowId, error, possiblyCreatedRowId?}] }` plus `skippedAttachments` when Airtable did not copy some; a `failed` entry with `possiblyCreatedRowId` is a request that got no definite answer (no answer, or a status of 500 or above), so that row may exist. The copy lands where a new record lands. |
 | `create_records` | Create one or more records via `cellValuesByColumnId` (computed fields are read-only — omit them). Prefer this over the Official MCP when a source field needs a value the Official MCP can't write. Cells are checked first when the schema can be read (select: choice id or exact choice name; multi-select: array of those); a row Airtable refused wrote nothing, and a failed entry with `mayExist: true` (no answer came back, or a status of 500 or above) carries the `rowId` that was sent: that row may exist. |
 | `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Cells are checked first: a select takes a choice id or an exact choice name. Does NOT set multiple-select, attachment, linked-record or multiple-collaborator cells (a single collaborator cell is written) — such a row is refused before sending (`create_records` sets multi-select on a new record; `upload_attachment` adds files; otherwise use an Official MCP record update). A row that fails part-way lists `writtenColumnIds` / `failedColumnId` / `notAttemptedColumnIds` (and `failedCellMayHaveBeenWritten: true` when the failing request got no answer or a status of 500 or above). |
 | `upload_attachment` | Set a `multipleAttachments` cell by URL — Airtable fetches the URL server-side. The only tool that can write attachment cells; `update_records` cannot. |

@@ -112,7 +112,7 @@ This is a coverage map, not a "pick one" decision — the two servers are comple
 | **Update formula text of an existing field** | ❌ | ✅ |
 | **Validate a formula before applying** | ❌ | ✅ |
 | **Rename / duplicate / safely delete fields** | Partial (no duplicate, no dependency summary) | ✅ with `expectedName` guard + dependency preview |
-| **Create views (grid/form/kanban/calendar/gallery/timeline/list)** | ❌ (API has no create-view endpoint) | ✅ (Gantt views cannot be created yet) |
+| **Create views (grid/form/kanban/calendar/gallery/timeline/list/gantt)** | ❌ (API has no create-view endpoint) | ✅ (a Gantt view is created without its date fields; choose them in Airtable) |
 | **Set/append view filters (nested AND/OR)** | ❌ | ✅ |
 | **Set view sorts** | ❌ | ✅ |
 | **Set view grouping** | ❌ | ✅ |

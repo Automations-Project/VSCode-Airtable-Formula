@@ -109,7 +109,7 @@ export const TOOL_CATEGORIES: Record<string, keyof ToolCategories | ExtraCategor
   rename_extension:          'extension',
   duplicate_extension:       'extension',
   remove_extension:          'extension',
-  // Record write (duplicate via pasteCells + direct CRUD)
+  // Record write (duplicate via the web app's own row create + direct CRUD)
   duplicate_records:         'record-write',
   create_records:            'record-write',
   update_records:            'record-write',

@@ -39,19 +39,24 @@ the "Not verified" list at the end of this section names what that leaves open. 
   `FIELD_FORBIDDEN`, which is a 403) is a definite refusal and keeps its old entry. The reply `hint` explains both keys. The sync engine reads only
   `error`, `sourceKey` and `rowId` of these entries and behaves as before; the text of a warning it writes for such a
   row now ends with the added sentence.
-- **`duplicate_records` works again.** It always failed with `pasteCells failed (422) … Invalid data`. It no longer
-  uses `pasteCells`: it reads the source rows through the given view, creates new rows with the same cells, then adds
-  the linked-record cells to each new row. It copies every writable cell except attachments and collaborators (computed
-  fields recompute). Reply: `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedColumns }`, plus `linkWarnings`
-  (a link that could not be added to a duplicated record; it says how many links were added before the failure:
-  `linksAdded` of `linksWanted`) and `cellWarnings` when there are any. **The reply changed:** `duplicated` was `true`
-  and is now the list of `{ sourceRowId, newRowId }`, and the old `count` and `rowIds` keys are gone, so anything that
-  read the old reply breaks. A create with no definite answer is listed in `failed` with `possiblyCreatedRowId` (the row may
-  exist); a link request with no definite answer is marked `lastLinkMayHaveBeenAdded: true` and its `error` says the
-  link may or may not have been added. Limits: only the first 1000 rows of the view, and only rows its filters show, can be duplicated (a source id
-  outside them is reported as failed with that explanation). The new rows are created with the given view as the
-  active view, so they may show up in it. Copied linked-record cells are expected to add the new row
-  to the inverse link field of the other table; that has not been seen (see "Not verified").
+- **`duplicate_records` works again, with the request Airtable's own "Duplicate record" sends.** It always failed with
+  `pasteCells failed (422) … Invalid data`. A first rebuild on 2026-12-11 read the rows and created copies cell by cell;
+  on 2026-12-13 the owner recorded the web app duplicating a record, and the tool now sends exactly that: one
+  `row/<new id>/create` per source record, the ordinary row create with one extra key,
+  `serverShouldFillInMissingColumnsFromRowWithId` (the source record's id). Airtable itself copies every column the
+  request leaves out, attachments included, and its answer lists the attachments it skipped. So there is no read, no
+  1000-row limit and no per-column handling any more: the copy is whatever Airtable's own "Duplicate record" copies.
+  The web app also sends the copy's position in the view (`afterOverallRowIndex`) and the value of the group's select
+  cell; this tool sends neither, so the copy lands where a new record lands (see "Not verified"). The new records are
+  created with the given `viewId` as the active view. Reply: `{ duplicated: [{ sourceRowId, newRowId }], failed: [{
+  sourceRowId, error, possiblyCreatedRowId? }] }`, plus `skippedAttachments: [{ sourceRowId, newRowId, skipped }]` for a
+  record whose attachments Airtable did not copy (at most 20 entries per record; `skippedOmitted` counts the rest).
+  **The reply changed:** `duplicated` was `true` and is now the list of `{ sourceRowId, newRowId }`, and the old
+  `count` and `rowIds` keys are gone, so anything that read the old reply breaks. A request with no definite answer
+  (no answer, or a status of 500 or above) is listed in `failed` with `possiblyCreatedRowId` (the row may exist). What
+  Airtable answers for a source id that does not exist was not recorded: whatever error comes back is that record's
+  failure (the table is not read first). `createRecords` gained an optional per-row `copyFromRowId` for this; rows
+  without it send what they always sent, and the sync engine does not use it.
 - **`delete_field` gives a short refusal when other objects depend on the field.** The reply used to carry the
   whole dependency graph of the base (about 165 KB in the benchmark) and a summary whose ids were always `null`. It
   is now `{ deleted: false, fieldId, name, reason, dependents, dependentCount, hint }` (at most 50 dependents). When
@@ -83,9 +88,15 @@ the "Not verified" list at the end of this section names what that leaves open. 
   that does not contain them. It now reads them from the table's schema, fresh on every call (a template just created,
   renamed or deleted shows at once), and returns `{ id, name, description, createdTime, cellObjectsByColumnId,
   visibleColumnIds }` per template. Cell contents are returned as stored (a collaborator cell holds its user ids).
-- **`create_view` documents `timeline` and refuses `gantt`.** The description listed `gantt`, which Airtable does not
-  accept in that request; it now lists `timeline` and `levels`, and `gantt` is refused before any request with a
-  message that says so. `timeline` rests on one call that worked in the benchmark; `levels` was never recorded.
+- **`create_view` creates Gantt views and documents `timeline`.** On 2026-12-11 `gantt` was refused because
+  Airtable answers 422 to that name. The owner recorded the web app creating a Gantt view on 2026-12-13: it is the
+  ordinary view create with the internal type `block`. `create_view` now sends `type: "gantt"` as `block` (every
+  other type as typed, `block` included, which the sync engine may pass) and the reply carries a `note`: the view is
+  created, Airtable stores it as type `block` (that is what `list_views` shows), and its start and end date fields have
+  to be chosen in Airtable itself. The web app configures a Gantt through a block installation (a
+  `blockInstallation/bli…/updateMultipleKvStorePaths` request), and the id of the new view's installation is announced
+  only on Airtable's realtime socket, which this server does not read, so this tool cannot set those fields.
+  `timeline` rests on one call that worked in the benchmark; `levels` was never recorded.
 - **`move_view_to_section` accepts `targetSectionId: null`** (the description already said so; the schema rejected it).
   In the benchmark Airtable refused a move of a view out of a section to top-level index 0 (`FAILED_STATE_CHECK`)
   while index 2 worked. The server assumes that sections come first in the table's top-level order, so a top-level
@@ -95,6 +106,17 @@ the "Not verified" list at the end of this section names what that leaves open. 
   verified"); a negative index is not retried. If the retry request itself gets no definite answer (no answer, or a
   status of 500 or above), the error keeps the first refusal's text and says the view may or may not have been moved to
   the retry's index.
+- **`set_view_cell_wrap` is explained and corrected (2026-12-13).** The 403 it got on grid views is not a changed
+  request: a grid view has no cell-wrap setting. The web app, recorded on 2026-12-13, sent no
+  `updateShouldWrapCellValues` on a grid view; it wraps a grid's text through row height (`update_view_row_height`) and
+  its header row through `view/<id>/updateShouldAutoWrapHeaders` with `{ shouldAutoWrapHeaders: true }`. The tool has a
+  new optional parameter `shouldAutoWrapHeaders` that sends that request; `shouldWrapCellValues` is now optional, at
+  least one of the two is required (otherwise it is refused before any request), and both may be given (cell wrap is
+  sent first). `shouldWrapCellValues` on a grid view is refused before any request with a sentence that points to
+  `update_view_row_height` and `shouldAutoWrapHeaders`; when a view's type cannot be read from the cached schema the
+  request is sent as before. For other view types the request is the one recorded in April 2026 and the 403 sentence now
+  says what is known: the setting does not exist on grid views, Airtable refused it on a gallery view in a test on
+  2026-12-11 (why is not known), and it was recorded working in April 2026 on a kanban or gallery view.
 - **`reorder_view_fields` documents its index:** the position counts all columns of the view (visible and hidden), the
   primary field is position 0 and cannot be moved, and 0 is treated as 1.
 - **`validate_formula` says more when Airtable says a formula is invalid.** Airtable answers `FAILED_STATE_CHECK` with
@@ -114,28 +136,29 @@ the "Not verified" list at the end of this section names what that leaves open. 
 
 ### Known issues (2026-12-11)
 
-- **`set_view_cell_wrap` does not work.** Airtable answers its request with 403 on at least grid and gallery views,
-  although the request is the one recorded from the web app in April 2026, so the web app's current request must be
-  recorded again before this can be fixed. A 403 now carries a sentence saying so, and the tool description starts with
-  the known issue.
-- **Gantt views cannot be created.** The request the web app sends for a Gantt view has not been recorded.
-  `create_view` refuses `gantt` and points to `timeline`.
+- **`set_view_cell_wrap` on gallery views.** Airtable refused it on a gallery view in a test on 2026-12-11, and it was
+  recorded working in April 2026 on a kanban or gallery view; which view types accept it today is not known. Grid
+  views never had the setting (see above).
+- **A Gantt view made by `create_view` has no date fields.** It is created and listed (as type `block`), but this tool
+  cannot configure it; the start and end date fields are chosen in Airtable.
 - **`update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells.** It now
   says so before sending; `create_records` sets multiple-select on a new record and `upload_attachment` adds files. A
   single collaborator cell (one user id) is written. The sync engine can change such cells on existing records, but no
   tool exposes that.
-- **`duplicate_records` does not copy attachment or collaborator cells** (they are listed in `skippedColumns`) and can
-  only duplicate rows among the first 1000 that the given view shows.
 
 ### Not verified against a live Airtable account (2026-12-11)
 
 Everything above was tested against fakes and recorded traffic. In particular:
 
-- `duplicate_records` is rebuilt from a read, a create and link requests; the cell shapes it reads for select,
-  multiple-select and linked-record cells come from the sync engine's handling and test fixtures, not from a run. The
-  same-table duplicate request itself was never recorded, which is why `pasteCells` is not used. That the copied
-  linked-record cells also add the new row to the inverse link field of the other table is an expectation, not
-  something seen.
+- `duplicate_records` sends the recorded web-app request but not all of it: it omits `afterOverallRowIndex` (the
+  copy's position in the view) and the one select cell the web app sends (most likely the value of the group the
+  record sits in), so where the copy lands, and whether a grouped view needs that cell, was not run. The recording
+  also does not show what Airtable answers for a source id that does not exist. That copied linked-record cells also
+  appear in the inverse link field of the other table is an expectation, not something seen.
+- A Gantt view created through `create_view` (type `block`) was never created without the web app's follow-up
+  configuration; what Airtable shows for such a view is not known. `shouldAutoWrapHeaders` was recorded from the
+  web app on a grid view, but this server has never sent it to Airtable, and whether other view types accept it is not
+  known.
 - The date format spellings `US` and `European` were never seen in recorded data (`Local`, `Friendly` and `ISO` were).
   The rating defaults (`star`, `yellow`) are the values the benchmark's working call used.
 - The `move_view_to_section` retry rests on two benchmark observations (index 0 out of a section was refused with

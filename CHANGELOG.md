@@ -23,12 +23,13 @@ against a live Airtable account. No tool was added or removed and no tool count 
   answer (a timeout, a network error) or was answered with a status of 500 or above (a 502 or 504 can follow the write)
   is no longer reported as certainly not done: `create_records` then gives the id it sent with `mayExist: true`, and
   `update_records` marks the cell with `failedCellMayHaveBeenWritten: true`; an answer below 500 stays a plain failure.
-- **`duplicate_records` works again** (it failed every time). Attachments and collaborators are not copied and are
-  named in `skippedColumns`; only the first 1000 rows of the given view can be duplicated. **The reply changed:**
-  `duplicated` was `true` and is now a list of `{ sourceRowId, newRowId }`, and `count` and `rowIds` are gone, so
-  anything that read the old reply must be changed. A create that got no definite answer is listed in `failed` with
-  `possiblyCreatedRowId`, because that row may exist, and a link request with no definite answer is marked
-  `lastLinkMayHaveBeenAdded`.
+- **`duplicate_records` works again** (it failed every time), with the request Airtable's web app sends for "Duplicate
+  record" (recorded 2026-12-13): one request per record, and Airtable itself copies the record's cells, attachments
+  included. The web app also sends the copy's position in the view; this tool does not, so the copy lands where a new
+  record lands. **The reply changed:** `duplicated` was `true` and is now a list of `{ sourceRowId, newRowId }`, and
+  `count` and `rowIds` are gone, so anything that read the old reply must be changed. A request that got no definite
+  answer is listed in `failed` with `possiblyCreatedRowId`, because that row may exist; `skippedAttachments` lists the
+  attachments Airtable did not copy.
 - **`delete_field` gives a short refusal** naming the dependents instead of a 165 KB dependency graph (the graph is
   returned only with `debug`); **`delete_fields`** refuses only the fields that really have dependents, and its
   reply stays small when many fields are refused (at most 5 dependents per field, a list for the first 20 refused
@@ -37,7 +38,7 @@ against a live Airtable account. No tool was added or removed and no tool count 
   field needs no options on create; the `create_field` reply adds `storedType` when Airtable's internal type name
   differs from the one you asked for.
 - **`list_record_templates` lists the templates** (it returned an empty list). **`create_view`** documents
-  `timeline` and refuses `gantt`. **`move_view_to_section`** accepts `targetSectionId: null` and retries a refused
+  `timeline`, and **creates Gantt views** (recorded 2026-12-13; the view is created and listed as type `block`, but its date fields cannot be set from here). **`move_view_to_section`** accepts `targetSectionId: null` and retries a refused
   top-level move of a view once, at the number of sections (an inference, see "Not verified"). **`reorder_view_fields`** documents its index.
 - **`validate_formula`** adds `diagnostics`, `unknownFields` and, when Airtable sends one, `details` to an invalid
   answer. **`apply_record_template`** says that Airtable returns no id for the new record. **`sync_base`** refuses
@@ -46,18 +47,18 @@ against a live Airtable account. No tool was added or removed and no tool count 
 
 ### Known issues (2026-12-11)
 
-- `set_view_cell_wrap` is refused by Airtable (HTTP 403) on at least grid and gallery views, and cannot be fixed
-  until the web app's current request is recorded.
-- Gantt views cannot be created (`create_view` refuses `gantt`; use `timeline`).
+- `set_view_cell_wrap`: a grid view has no cell-wrap setting (that is why Airtable answered 403 there); the tool now refuses
+  it on grid views and has `shouldAutoWrapHeaders` for the header row (recorded 2026-12-13). Airtable also refused it on a
+  gallery view in a test on 2026-12-11, and it was recorded working in April 2026 on a kanban or gallery view.
+- A Gantt view made by `create_view` has no date fields; they are chosen in Airtable.
 - `update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells (a single
   collaborator cell can be written).
-- `duplicate_records` does not copy attachment or collaborator cells (they are listed in `skippedColumns`) and can
-  only duplicate rows among the first 1000 that the given view shows.
 
 ### Not verified against a live Airtable account (2026-12-11)
 
-`duplicate_records` (rebuilt on read, create and link requests; that copied linked-record cells also appear in the
-inverse link field of the other table is an expectation, not something seen), the `US` and `European` date format
+`duplicate_records` (it omits the copy's position in the view and the one select cell the web app also sends;
+that copied linked-record cells also appear in the inverse link field of the other table is an expectation), a Gantt
+view created without the web app's follow-up configuration, `shouldAutoWrapHeaders`, the `US` and `European` date format
 spellings, and the `move_view_to_section` retry (Airtable refused index 0 and accepted index 2 in the benchmark; that
 sections come first is the server's reading of that) have only been tested against fakes. `create_view` with
 `timeline` rests on one call that worked in the benchmark and was never recorded, and `levels` was never recorded.
