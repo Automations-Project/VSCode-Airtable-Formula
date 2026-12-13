@@ -390,6 +390,26 @@ describe('Update merges into our entry; it never drops a user key', () => {
     expect(parse(fs.readFileSync(fileOf(row), 'utf8')).mcpServers['airtable-user-mcp'].env.AIRTABLE_SESSION_CACHE).toBe('secret-store');
   });
 
+  it('settings rewrite (reapplyMcpForIde) with the setting turned on puts AIRTABLE_SESSION_CACHE into an entry of ours, off takes it out, a hand-written entry is left alone', async () => {
+    const cursor = MCP_CLIENT_BY_ID.cursor;
+    const zed = MCP_CLIENT_BY_ID.zed;
+    detect(cursor);
+    detect(zed);
+    write(fileOf(cursor), JSON.stringify({ mcpServers: { 'airtable-user-mcp': { command: 'node', args: [deps.launcher.script], env: ourEnv() } } }, null, 2) + '\n');
+    const HAND = { command: 'npx', args: ['-y', 'airtable-user-mcp'], env: { AIRTABLE_AUTH_MODE: 'direct-login', AIRTABLE_SESSION_CACHE: 'file', AIRTABLE_COOKIE: 'c' } };
+    write(fileOf(zed), JSON.stringify({ [zed.serversPath[0]]: { 'airtable-user-mcp': HAND } }, null, 2) + '\n');
+    const handBefore = fs.readFileSync(fileOf(zed), 'utf8');
+    const envOf = () => parse(fs.readFileSync(fileOf(cursor), 'utf8')).mcpServers['airtable-user-mcp'].env;
+    const entryFor = (value: string) => ({ command: 'node', args: [deps.launcher.script], env: { ...ourEnv(), ...(value === 'off' ? {} : { AIRTABLE_SESSION_CACHE: value }) } });
+
+    for (const value of ['file', 'secret-store', 'off']) {
+      for (const id of ['cursor', 'zed'] as const) await reapplyMcpForIde(id, '/unused', entryFor(value), deps);
+      if (value === 'off') expect('AIRTABLE_SESSION_CACHE' in envOf()).toBe(false);
+      else expect(envOf().AIRTABLE_SESSION_CACHE).toBe(value);
+      expect(fs.readFileSync(fileOf(zed), 'utf8')).toBe(handBefore);
+    }
+  });
+
   it("OpenCode: main's command-string entry becomes the V1 shape; the user's env keys move to environment, enabled: false stays", async () => {
     const row = MCP_CLIENT_BY_ID.opencode;
     detect(row);

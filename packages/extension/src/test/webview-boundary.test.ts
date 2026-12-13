@@ -846,6 +846,62 @@ describe('DashboardProvider webview trust boundary', () => {
       expect(dm.restartDaemon).toHaveBeenCalledTimes(2);
     });
 
+    describe('a change also rewrites the MCP entries the extension wrote for other clients', () => {
+      const configured = () => dependencies.getAllIdeStatuses.mockResolvedValueOnce([
+        { ideId: 'cursor', label: 'Cursor', mcpConfigured: true },
+        { ideId: 'zed', label: 'Zed', mcpConfigured: true },
+      ] as never);
+      const wireDaemon = (provider: any, order: string[]) => {
+        const dm = runningDaemon();
+        dm.restartDaemon.mockImplementation(async () => { order.push('restart'); });
+        (provider as any)._daemonManager = dm;
+        (provider as any)._mcpChanged = { fire: vi.fn() };
+        return dm;
+      };
+
+      it.each(['file', 'off'] as const)('to %s: every configured client is re-applied, then the daemon restarts', async (value) => {
+        settingsOverride.mcp = { sessionCache: value };
+        configured();
+        const order: string[] = [];
+        const record = async (id: string) => { order.push(`rewrite:${id}`); return true; };
+        dependencies.reapplyMcpForIde.mockImplementationOnce(record as never).mockImplementationOnce(record as never);
+        const { provider } = mountProvider();
+        const dm = wireDaemon(provider, order);
+
+        await provider.applyConfigurationSideEffect('mcp.sessionCache');
+
+        expect(order).toEqual(['rewrite:cursor', 'rewrite:zed', 'restart']);
+        expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+        expect(dependencies.configureMcpForIde).not.toHaveBeenCalled(); // the rewrite path, never the Setup path
+      });
+
+      it('a client whose file cannot be rewritten is reported and skipped; the others and the restart still happen', async () => {
+        configured();
+        dependencies.reapplyMcpForIde.mockRejectedValueOnce(new Error('bad file')).mockResolvedValueOnce(true);
+        const { provider } = mountProvider();
+        const order: string[] = [];
+        const dm = wireDaemon(provider, order);
+
+        await expect(provider.applyConfigurationSideEffect('mcp.sessionCache')).resolves.toBeUndefined();
+
+        expect(dependencies.reapplyMcpForIde).toHaveBeenCalledTimes(2);
+        expect(dm.restartDaemon).toHaveBeenCalledTimes(1);
+        expect(vscodeMock.showWarningMessage).toHaveBeenCalledWith('Airtable Formula: could not configure Cursor: bad file');
+      });
+
+      it('the other transport keys still do not rewrite client entries', async () => {
+        dependencies.getAllIdeStatuses.mockClear();
+        dependencies.reapplyMcpForIde.mockClear();
+        for (const key of ['mcp.httpClient', 'mcp.authMode', 'mcp.browserIdleParkMinutes'] as const) {
+          const { provider } = mountProvider();
+          wireDaemon(provider, []);
+          await provider.applyConfigurationSideEffect(key);
+        }
+        expect(dependencies.getAllIdeStatuses).not.toHaveBeenCalled();
+        expect(dependencies.reapplyMcpForIde).not.toHaveBeenCalled();
+      });
+    });
+
     it("the config-mismatch check is given the editor's value", async () => {
       settingsOverride.mcp = { authMode: 'direct-login', sessionCache: 'secret-store' };
       const { provider } = mountProvider();

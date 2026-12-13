@@ -739,9 +739,9 @@ describe('Keep the login session', () => {
   it('says what it does and what it risks, without claiming the saved session is protected', () => {
     render(<Settings navigate={vi.fn()} />);
 
-    expect(select()).toHaveAccessibleDescription(/direct login mode only/);
-    expect(select()).toHaveAccessibleDescription(/any program running as you can read it/);
-    expect(select()).toHaveAccessibleDescription(/removes it the next time the daemon starts; signing out removes it at once/);
+    expect(select()).toHaveAccessibleDescription(
+      'Direct login mode only. A restarted server can reuse the saved session instead of logging in again. Any program running as you can read it; signing out removes it.',
+    );
     expect(select()).not.toHaveAccessibleDescription(/protect|safe|secure from|login limit|bypass|reset/i);
   });
 

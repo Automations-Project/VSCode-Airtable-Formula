@@ -390,7 +390,7 @@ export function AccountSection() {
           />
           <SettingSelectRow
             label="Keep the login session"
-            description="Keep the Airtable login session, so a restarted or updated server reuses it and does not log in again (direct login mode only). The session is a cookie that gives access to your Airtable account until Airtable ends it, and any program running as you can read it. Turning this off removes it the next time the daemon starts; signing out removes it at once. Takes effect after the daemon restarts."
+            description="Direct login mode only. A restarted server can reuse the saved session instead of logging in again. Any program running as you can read it; signing out removes it."
             value={settings.mcp.sessionCache ?? 'off'}
             options={SESSION_CACHE_MODES}
             change={value => ({ key: 'mcp.sessionCache', value: value as (typeof SESSION_CACHE_MODES)[number]['value'] })}

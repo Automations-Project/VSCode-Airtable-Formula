@@ -255,7 +255,10 @@ export class DaemonManager implements vscode.Disposable {
       const uuid = typeof health.uuid === 'string' && health.uuid ? health.uuid : (this._status.uuid ?? 'unknown');
       if (uuid === this._lastMismatchWarnedUuid) return null;
       this._lastMismatchWarnedUuid = uuid;
-      return `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: ${diffs.join(', ')}. Restart it to apply them.`;
+      // A restart from here starts a daemon under this editor's settings; with the cache off there, that daemon removes
+      // the session the other one saved.
+      const removesSession = diffs.some(d => d.startsWith('sessionCache=')) && settings.sessionCache?.toLowerCase() === 'off';
+      return `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: ${diffs.join(', ')}. Restart it to apply them.${removesSession ? ' Restarting from this editor removes the login session that daemon saved.' : ''}`;
     } catch (e) {
       console.warn('[DaemonManager] config mismatch check failed:', e instanceof Error ? e.message : 'unknown error');
       return null;

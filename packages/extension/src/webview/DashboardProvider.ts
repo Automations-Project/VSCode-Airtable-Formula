@@ -535,9 +535,16 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       case 'mcp.serverSource':
         await this.rewriteConfiguredIdeMcpEntries();
         return;
+      case 'mcp.sessionCache':
+        // Unlike mcp.httpClient, this key also rewrites the entries we wrote for other clients first: an entry
+        // written before the switch was turned on lacks AIRTABLE_SESSION_CACHE, and a client that starts the daemon
+        // from it starts it without the switch, and a daemon without the switch removes the saved session at its start.
+        // A failing client is reported and skipped (settleByClient), as for mcp.serverSource; it never stops the restart.
+        await this.rewriteConfiguredIdeMcpEntries();
+        await this.applyTransportSettingChange();
+        return;
       case 'mcp.authMode':
       case 'mcp.httpClient':
-      case 'mcp.sessionCache':
       case 'mcp.browserIdleParkMinutes':
         await this.applyTransportSettingChange();
         return;

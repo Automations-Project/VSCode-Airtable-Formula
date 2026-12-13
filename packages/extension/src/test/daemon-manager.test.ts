@@ -1856,9 +1856,42 @@ describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
     const first = await dm.takeConfigMismatchWarning(cacheEditor);
     expect(first).toBe(
       "The shared Airtable MCP daemon was started by another app and is not using this editor's settings: " +
-      'sessionCache=file (this editor: off). Restart it to apply them.',
+      'sessionCache=file (this editor: off). Restart it to apply them. Restarting from this editor removes the login session that daemon saved.',
     );
     expect(await dm.takeConfigMismatchWarning(cacheEditor)).toBeNull();
+  });
+
+  it('adds the sentence about the saved session only when sessionCache differs and this editor has it off', async () => {
+    const SENTENCE = 'Restarting from this editor removes the login session that daemon saved.';
+    // editor off, daemon on: a restart from here starts a daemon that removes the saved session
+    health = { ok: true, uuid: 'uuid-1', authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'file' };
+    daemonReportsHealth();
+    writeLock();
+    expect(await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'off' })).toBe(
+      "The shared Airtable MCP daemon was started by another app and is not using this editor's settings: " +
+      `sessionCache=file (this editor: off). Restart it to apply them. ${SENTENCE}`,
+    );
+
+    // editor on, daemon off: the restart would turn the cache on, nothing is removed
+    health = { ok: true, uuid: 'uuid-2', authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'off' };
+    writeLock('uuid-2');
+    const editorOn = await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'file' });
+    expect(editorOn).toContain('sessionCache=off (this editor: file)');
+    expect(editorOn).not.toContain(SENTENCE);
+
+    // another difference only, editor off and the daemon's cache off too: no sentence
+    health = { ok: true, uuid: 'uuid-3', authMode: 'browser', httpClient: 'fetch', sessionCache: 'off' };
+    writeLock('uuid-3');
+    const other = await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'off' });
+    expect(other).toContain('authMode=browser');
+    expect(other).not.toContain(SENTENCE);
+
+    // sessionCache differs together with another field, editor off: the sentence is there
+    health = { ok: true, uuid: 'uuid-4', authMode: 'direct-login', httpClient: 'impit', sessionCache: 'secret-store' };
+    writeLock('uuid-4');
+    const both = await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'off' });
+    expect(both).toContain('httpClient=impit (this editor: fetch), sessionCache=secret-store (this editor: off)');
+    expect(both?.endsWith(SENTENCE)).toBe(true);
   });
 
   it('says nothing about sessionCache for an older daemon, or when the editor is not in direct-login mode', async () => {
