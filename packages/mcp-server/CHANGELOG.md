@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### Fixed — a login challenge now outlives a restart, shows in `manage_daemon status`, and its advice fits (2026-12-13)
+
+A user's machine was challenged by Airtable's bot protection on `GET /login` (the "Verify it's you" page, HTTP 403),
+with the `fetch` client and again with `AIRTABLE_HTTP_CLIENT=impit`. The first attempt was handled correctly
+(`DIRECT_LOGIN_NO_CSRF`, kind `challenged`, a 15 minute wait), and then three things went wrong. All three are fixed and
+tested against fakes; nothing was run against a live Airtable account, so the effect on the real challenge page (as
+opposed to a challenge page answered by a fake) is not verified.
+
+- **The wait survived only in the memory of one process.** The login guard saved a wait to `login-guard.json` only for
+  a failure that had sent the password, and a challenge on `GET /login` has not: after a daemon restart the new process
+  asked the challenged address for `/login` again at once. A challenge now saves its wait whether or not the password
+  went out, through a new operation of the login budget that moves `notBefore` later and adds **no** timestamp, so the
+  hourly count (failed password submissions) is unchanged. The file also keeps one word, `notBeforeKind`
+  (`challenged` or `transient`), saying why the wait exists (never a credential, hash or account id; an older file
+  without it loads as before). A new process refuses with `LOGIN_BACKOFF` before any request and, for a challenge, says that
+  Airtable's bot protection challenged a login attempt from this machine, when the next automatic attempt may be made,
+  that nothing was sent now and that restarting the server does not shorten the wait. Nothing clears the wait, and no
+  text promises that saving the credentials again lifts it. A transient failure before the password is still kept in
+  memory only.
+- **`manage_daemon` `action="status"` shows the persisted state** as `session.loginBudget` in `direct-login` mode (null
+  in the other modes): `recentFailures`, `exhaustedUntil`, `notBefore` and `notBeforeKind`, read from the file shared by
+  every process, so a restarted daemon no longer reports `session.login` as `ok` with no sign of a wait. It is one small
+  file read; it starts no OS tool and sends nothing. `doctor`'s `session` check names a challenge in its detail
+  (statuses unchanged) and gives the fix below.
+- **The advice fits the HTTP client.** The challenge error, the login guard's refusals and `doctor`'s fix now share one
+  text: Airtable decides this per network address and client; the server waits before it asks again (the time is in
+  `session.loginBudget`); restarting does not shorten the wait. With the `fetch` client the options are
+  `AIRTABLE_HTTP_CLIENT=impit`, `AIRTABLE_AUTH_MODE=byo` with the cookie of a signed-in browser (from the editor
+  extension, `npx airtable-user-mcp credentials set --mode byo`, or `AIRTABLE_COOKIE` / `AIRTABLE_CSRF` in the
+  environment of the process that runs the server) and `AIRTABLE_AUTH_MODE=browser`; with `impit` already in use the
+  text says so and offers only the other two. It no longer says "Retry"; it ends by telling the model to report to the
+  user. The same text now ends the `DIRECT_LOGIN_CHALLENGED` error (a challenge answering the password request), which
+  used to begin "Retry later". `doctor` and the guard name the credentials command without spelling a command line.
+
 ### Fixed — tool bugs found by a benchmark of every tool against a live base (2026-12-11)
 
 On 2026-12-11 every tool of 2.7.3 was run against a live Airtable base (the "benchmark"); it found ten bugs and

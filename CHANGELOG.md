@@ -6,6 +6,18 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
+
+When Airtable's bot protection challenged `GET /login`, the bundled MCP server set a wait but kept it only in the memory
+of one process: a daemon restart forgot it and asked the challenged address for `/login` again at once, `manage_daemon`
+`status` gave no sign of it, and the error recommended `AIRTABLE_HTTP_CLIENT=impit` even when impit was already in use.
+The wait is now saved in `login-guard.json` (with one word saying why; it adds nothing to the hourly count of failed
+password submissions and nothing clears it), shared by every process and kept across restarts; `status` shows it as
+`session.loginBudget`; and the error, the login guard's refusals and `doctor`'s fix give one piece of advice that depends
+on the HTTP client in use (impit, or `AIRTABLE_AUTH_MODE=byo` with the cookie of an already signed-in browser, or
+`AIRTABLE_AUTH_MODE=browser`) and tell the model to report to the user instead of retrying. Details in
+`packages/mcp-server/CHANGELOG.md`. Tested against fakes only; not run against a live Airtable account.
+
 ### Fixed — tool bugs found by a benchmark of every MCP tool against a live base (2026-12-11)
 
 The bundled MCP server was fixed in these places (details, limits and reply shapes are in
