@@ -112,7 +112,7 @@ export const TOOL_CATEGORIES = {
   // Record Read (snapshot read via readQueries)
   query_records:          'record-read',
 
-  // Record Write (duplicate via pasteCells)
+  // Record Write
   duplicate_records:      'record-write',
   create_records:         'record-write',
   update_records:         'record-write',

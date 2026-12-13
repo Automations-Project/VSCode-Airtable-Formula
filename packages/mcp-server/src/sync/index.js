@@ -29,6 +29,20 @@ import { writeSyncJobStatus, readSyncJobStatus } from './job-status.js';
 export const ENGINE_VERSION = '2e';
 
 /**
+ * apply, applyJob and reconcile write to the destination, and a base synced onto itself would
+ * "reconcile" it with its own copy. Refuse before any file, lock or request. plan and diff only
+ * read, so they stay allowed. Also checked in the sync_base handler (same code and sentence).
+ */
+export const SAME_BASE_MESSAGE = 'A base cannot be synced onto itself: sourceAppId and destAppId are the same base.';
+export function assertDifferentBases(sourceBaseId, destBaseId) {
+  if (sourceBaseId && sourceBaseId === destBaseId) {
+    const e = new Error(SAME_BASE_MESSAGE);
+    e.code = 'SAME_BASE';
+    throw e;
+  }
+}
+
+/**
  * typeOptions as hashed by the drift fingerprint: schema SEMANTICS only, runtime state out.
  *
  * `maxUsedAutoNumber` is the one known runtime key — a counter the server advances on row
@@ -238,6 +252,7 @@ export function diffDetail({ sourceBaseId, destBaseId, diffId, detail, offset, l
  *   / `{ error }`).
  */
 export async function apply({ client, sourceBaseId, destBaseId, planId, runStartedAt, skip = [], policy, policyOverrides, confirmDeletions, confirmTableDeletions, confirmRetypes, fieldMappings, naturalKeys, onPhase, resumeAfterDrift = false }) {
+  assertDifferentBases(sourceBaseId, destBaseId);
   const fullPlan = loadPlan(sourceBaseId, destBaseId, planId);
   if (!fullPlan) throw new Error(`No saved plan "${planId}" for ${sourceBaseId} -> ${destBaseId}. Run mode=plan first.`);
 
@@ -492,6 +507,7 @@ export function planJob({ client, sourceBaseId, destBaseId, planId, direction, f
  * @returns {{ jobId: string, status: 'running' }}
  */
 export function applyJob({ client, sourceBaseId, destBaseId, planId, runStartedAt, skip = [], policy, policyOverrides, confirmDeletions, confirmTableDeletions, confirmRetypes, fieldMappings, naturalKeys, resumeAfterDrift }) {
+  assertDifferentBases(sourceBaseId, destBaseId); // before the job file is written: no job starts
   const startedAt = runStartedAt || new Date().toISOString();
   // Don't clobber a job already running for this planId. readSyncJobStatus downgrades a
   // running-phase-with-dead-pid to 'failed', so a live 'planning'/'schema'/'records' phase here means a
@@ -668,6 +684,7 @@ export function recordsStatus({ sourceBaseId, destBaseId, planId }) {
  * @returns {Promise<object>}           - { created, updated, skipped, failed, warnings, idmap }
  */
 export async function reconcile({ client, sourceBaseId, destBaseId, naturalKeys = {} }) {
+  assertDifferentBases(sourceBaseId, destBaseId);
   return reconcileImpl({ client, sourceBaseId, destBaseId, naturalKeys });
 }
 

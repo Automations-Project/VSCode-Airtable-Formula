@@ -88,3 +88,43 @@ export function coerceMappedValue(srcValue, destType) {
   if (TEXT_DEST_TYPES.has(destType)) return { write: true, value: String(srcValue) };
   return { write: true, value: srcValue }; // number/currency/percent/date/checkbox/duration/rating/...
 }
+
+/**
+ * Build the per-record cell map for the CREATE path.
+ * Includes all writable cells (scalar, select, multiSelect).
+ * Pushes RECORD_CELL_SKIPPED warnings for unmappable choices.
+ *
+ * @param {Array} srcFields   - source table field descriptors
+ * @param {object} srcCells   - source record cellValuesByColumnId
+ * @param {object} idmap      - id-map (fields + choices)
+ * @param {Array}  warnings   - result.warnings array (mutated)
+ * @param {string} srcRecId   - source record id (for warning context)
+ * @returns {object}          - dest cellValuesByColumnId
+ */
+export function buildCreateCells(srcFields, srcCells, idmap, warnings, srcRecId, destComputedFldIds = new Set()) {
+  const cells = {};
+  for (const field of srcFields) {
+    const srcVal = srcCells[field.id];
+    if (srcVal === undefined) continue;
+    const mapping = idmap.fields[field.id];
+    if (!mapping) continue; // field not mapped → skip
+    // A valued source field name-matched to a COMPUTED dest field (formula/lookup/rollup/count/
+    // autoNumber/computed timestamp|user/…) must NOT be written: Airtable rejects a write to a
+    // computed field with 403 INVALID_PERMISSIONS ("Field <id> cannot be updated"), which fails the
+    // ENTIRE row create (→ 0 created). Skip it — the dest value is derived, not synced.
+    if (destComputedFldIds.has(mapping.destFld)) continue;
+    const coerced = coercePass1Cell(field, srcVal, idmap);
+    if (!coerced.write) {
+      // Only warn for select/multiSelect that failed choice mapping (not for structural skip)
+      if (field.type === 'select' || field.type === 'multiSelect' || field.type === 'multipleSelects') {
+        warnings.push({
+          code: 'RECORD_CELL_SKIPPED',
+          message: `Record ${srcRecId}: field ${field.id} (${field.type}) choice could not be mapped to dest — cell skipped`,
+        });
+      }
+      continue;
+    }
+    cells[mapping.destFld] = coerced.value;
+  }
+  return cells;
+}

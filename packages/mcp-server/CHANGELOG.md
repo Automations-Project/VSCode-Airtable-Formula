@@ -2,6 +2,180 @@
 
 ## [Unreleased]
 
+### Fixed — tool bugs found by a benchmark of every tool against a live base (2026-12-11)
+
+On 2026-12-11 every tool of 2.7.3 was run against a live Airtable base (the "benchmark"); it found ten bugs and
+several misleading messages. Everything below was built from the benchmark's report and from recorded Airtable
+traffic and tested against fakes only: nothing in this release's fixes was run against a live Airtable account, and
+the "Not verified" list at the end of this section names what that leaves open. No tool was added, removed or renamed, and no tool count or category changed.
+
+- **`update_records` and `create_records` check every cell against the table (when it can be read) before sending it.** A select cell given
+  by name (`"B"`) used to reach Airtable, which answered `FIELD_FORBIDDEN` (403) and left the caller guessing. Now a
+  select value is accepted as a choice id (`sel…`) or as the exact name of one choice (the server sends the id); a
+  name that matches no choice, or two choices, is refused before any request with the list of choices (at most 20
+  names). A multiple-select cell in `create_records` takes an array of ids or exact names. An unknown field, a
+  computed field and an invalid date are refused the same way, and every problem of a row is reported together.
+  `update_records` writes one primitive cell per request and cannot set an array cell, so it now refuses, before
+  sending anything, a multiple-select, attachment, linked-record or multiple-collaborator cell with a message that
+  says what to use instead (`create_records` for multiple-select on a new record, `upload_attachment` for files);
+  `null` still clears such a cell. A single `collaborator` cell is one user id and is written as before. A refused
+  row sends nothing and the other rows go on. The check uses the table schema, which is cached for up to 15 seconds:
+  before a row is refused for an unknown field or a value that is not a choice, the schema is read fresh once per
+  call (not at all when every row passes), so a field or choice added in Airtable a moment ago is accepted. If the
+  schema cannot be read at all, the values are sent unchanged. The sync engine does not use this check and sends the
+  same requests as before.
+- **`update_records` says which cells of a failed row were written.** It writes a row one cell per request, so a
+  failure in the middle left the earlier cells written while the row was reported as not updated. A failed entry now
+  lists `failedColumnId`, `writtenColumnIds` and `notAttemptedColumnIds`, and the reply `hint` says that some cells
+  were written (a row that fails before its first request has only `rowId` and `error`). A failed row of
+  `create_records` that Airtable refused still wrote nothing (a row is one request); its description says so.
+- **A request with no definite answer is no longer reported as certainly not done.** `create_records` chooses each new
+  row's id itself, so when a create request ends in a timeout or a network error (no answer from Airtable), or Airtable
+  answers with a status of 500 or above (a 502 or 504 can come back after the write was carried out), the row may
+  exist: that failed entry now carries `rowId` (the id that was sent) and `mayExist: true`, and its `error` says the row
+  may or may not have been created and should be looked for before the record is created again. `update_records`
+  does the same for a cell: when the failing request got no definite answer the failed entry has
+  `failedCellMayHaveBeenWritten: true` and its `error` says that cell may be written. An answer below 500 (a 4xx, or
+  `FIELD_FORBIDDEN`, which is a 403) is a definite refusal and keeps its old entry. The reply `hint` explains both keys. The sync engine reads only
+  `error`, `sourceKey` and `rowId` of these entries and behaves as before; the text of a warning it writes for such a
+  row now ends with the added sentence.
+- **`duplicate_records` works again, with the request Airtable's own "Duplicate record" sends.** It always failed with
+  `pasteCells failed (422) … Invalid data`. A first rebuild on 2026-12-11 read the rows and created copies cell by cell;
+  on 2026-12-13 the owner recorded the web app duplicating a record, and the tool now sends exactly that: one
+  `row/<new id>/create` per source record, the ordinary row create with one extra key,
+  `serverShouldFillInMissingColumnsFromRowWithId` (the source record's id). Airtable itself copies every column the
+  request leaves out, attachments included, and its answer lists the attachments it skipped. So there is no read, no
+  1000-row limit and no per-column handling any more: the copy is whatever Airtable's own "Duplicate record" copies.
+  The web app also sends the copy's position in the view (`afterOverallRowIndex`) and the value of the group's select
+  cell; this tool sends neither, so the copy lands where a new record lands (see "Not verified"). The new records are
+  created with the given `viewId` as the active view. Reply: `{ duplicated: [{ sourceRowId, newRowId }], failed: [{
+  sourceRowId, error, possiblyCreatedRowId? }] }`, plus `skippedAttachments: [{ sourceRowId, newRowId, skipped }]` for a
+  record whose attachments Airtable did not copy (at most 20 entries per record; `skippedOmitted` counts the rest).
+  **The reply changed:** `duplicated` was `true` and is now the list of `{ sourceRowId, newRowId }`, and the old
+  `count` and `rowIds` keys are gone, so anything that read the old reply breaks. A request with no definite answer
+  (no answer, or a status of 500 or above) is listed in `failed` with `possiblyCreatedRowId` (the row may exist). What
+  Airtable answers for a source id that does not exist was not recorded: whatever error comes back is that record's
+  failure (the table is not read first). `createRecords` gained an optional per-row `copyFromRowId` for this, honoured only when the caller passes
+  `allowCopyFrom: true` (`duplicate_records` does; a `create_records` row that carries the key is an ordinary row and
+  sends no copy request); rows without it send what they always sent, and the sync engine does not use it.
+- **`delete_field` gives a short refusal when other objects depend on the field.** The reply used to carry the
+  whole dependency graph of the base (about 165 KB in the benchmark) and a summary whose ids were always `null`. It
+  is now `{ deleted: false, fieldId, name, reason, dependents, dependentCount, hint }` (at most 50 dependents). When
+  Airtable sends no list of dependents, `dependents` are the fields this field's dependency edges point to (an unverified
+  reading of the graph) and `edgeCounts` counts all its edges per type. The raw graph is returned only with `debug`. The keys `hasDependencies`, `dependencies` and `message` are gone. `force: true` is unchanged.
+- **`delete_fields` refuses only the fields that really have dependents.** Airtable refuses a whole table batch when
+  one field in it has dependents, and every field of the batch was then reported as refused. Without `force` the server
+  now asks about each field of a refused batch on its own, repeating for the refused ones for as long as a pass deletes
+  something (a field whose only dependent was another field of the same call can then be deleted), and reports each
+  field that stays refused with its own `dependents`. The reply carries one `hint` about `force`. The reply stays
+  small when many fields are refused: at most 5 dependents per field (`dependentsOmitted` says how many more there
+  were), a `dependents` list for the first 20 refused fields only (the others carry `dependentCount` and the one-line
+  `error` `Field has schema dependencies; force=false`), written
+  without indentation past 20 failures, and the `hint` says once how many entries were shortened (100 refused fields
+  with 2 dependents each come to about 15 KB; with 8 each, about 19 KB; before this, a reply of that size was not
+  bounded). With `checkpointFile`, the file is rewritten after each field that is deleted (or fails for another
+  reason) one by one, and once when the call ends; fields refused for their dependents, and a table batch deleted in
+  one request, are recorded when the call ends; `remaining` lists the fields not yet settled. A batch with one
+  blocked and one free field in the sync engine's schema prune now deletes the free one in the first call.
+- **`create_field` and `update_field_config` accept the date formats in any case.** `dateFormat` `iso` was sent as
+  typed and rejected; `local`, `friendly`, `iso`, `us` and `european` (any case) are now sent as `Local`, `Friendly`,
+  `ISO`, `US` and `European`, for `date` and `dateTime` fields. A `rating` field created with no options (or only
+  some) gets `{ max: 5, icon: "star", color: "yellow" }` for the missing keys instead of a 422; `update_field_config`
+  does not add defaults, because a partial update would reset icon and colour.
+- **The `create_field` reply names the stored type.** It keeps `type` (the type you asked for) and adds `storedType`,
+  Airtable's internal name (for example `date` for `dateTime`, `text` for `url`, `select` for `singleSelect`), only
+  when it differs. Keep using the public names in later calls.
+- **`list_record_templates` lists the templates.** It returned `[]` while templates existed because it read a payload
+  that does not contain them. It now reads them from the table's schema, fresh on every call (a template just created,
+  renamed or deleted shows at once), and returns `{ id, name, description, createdTime, cellObjectsByColumnId,
+  visibleColumnIds }` per template. Cell contents are returned as stored (a collaborator cell holds its user ids).
+- **`create_view` creates Gantt views and documents `timeline`.** On 2026-12-11 `gantt` was refused because
+  Airtable answers 422 to that name. The owner recorded the web app creating a Gantt view on 2026-12-13: it is the
+  ordinary view create with the internal type `block`. `create_view` now sends `type: "gantt"` as `block` (every
+  other type as typed, `block` included, which the sync engine may pass) and the reply carries a `note`: the view is
+  created, Airtable stores it as type `block` (that is what `list_views` shows), and its start and end date fields have
+  to be chosen in Airtable itself. The web app configures a Gantt through a block installation (a
+  `blockInstallation/bli…/updateMultipleKvStorePaths` request), and the id of the new view's installation is announced
+  only on Airtable's realtime socket, which this server does not read, so this tool cannot set those fields.
+  `timeline` rests on one call that worked in the benchmark; `levels` was never recorded.
+- **`move_view_to_section` accepts `targetSectionId: null`** (the description already said so; the schema rejected it).
+  In the benchmark Airtable refused a move of a view out of a section to top-level index 0 (`FAILED_STATE_CHECK`)
+  while index 2 worked. The server assumes that sections come first in the table's top-level order, so a top-level
+  move of a view (any view, not only one leaving a section) that is refused with `FAILED_STATE_CHECK` at an index
+  from 0 up to the number of sections minus one is retried once at the number of sections; the reply says
+  `requestedTargetIndex`, `targetIndex` and why. The ordering is an inference, not a recorded rule (see "Not
+  verified"); a negative index is not retried. If the retry request itself gets no definite answer (no answer, or a
+  status of 500 or above), the error keeps the first refusal's text and says the view may or may not have been moved to
+  the retry's index.
+- **`set_view_cell_wrap` is explained and corrected (2026-12-13).** The 403 it got on grid views is not a changed
+  request: a grid view has no cell-wrap setting. The web app, recorded on 2026-12-13, sent no
+  `updateShouldWrapCellValues` on a grid view; it wraps a grid's text through row height (`update_view_row_height`) and
+  its header row through `view/<id>/updateShouldAutoWrapHeaders` with `{ shouldAutoWrapHeaders: true }`. The tool has a
+  new optional parameter `shouldAutoWrapHeaders` that sends that request; `shouldWrapCellValues` is now optional, at
+  least one of the two is required (otherwise it is refused before any request), and both may be given (cell wrap is
+  sent first). `shouldWrapCellValues` alone on a grid view is refused before any request with a sentence that points to
+  `update_view_row_height` and `shouldAutoWrapHeaders`; with `shouldAutoWrapHeaders` too, only the header request is sent
+  and the reply carries a `note` saying so; when a view's type cannot be read from the cached schema the
+  request is sent as before. When one of two requests fails, the error says which setting was applied and which was not
+  ("may or may not have been applied" for a request that got no definite answer). For other view types the request is the one recorded in April 2026 and the 403 sentence now
+  says what is known: the setting does not exist on grid views, Airtable refused it on a gallery view in a test on
+  2026-12-11 (why is not known), and it was recorded working in April 2026 on a kanban or gallery view.
+- **`reorder_view_fields` documents its index:** the position counts all columns of the view (visible and hidden), the
+  primary field is position 0 and cannot be moved, and 0 is treated as 1.
+- **`validate_formula` says more when Airtable says a formula is invalid.** Airtable answers `FAILED_STATE_CHECK` with
+  no reason. The reply keeps `valid`, `error` and `message` and now adds, only when there is something to report:
+  `diagnostics` (what the bundled offline formula linter finds, the same as `lint_airtable_code`; at most 10),
+  `unknownFields` (the `{Field}` references that match no field of the table; at most 20; this reads the table, from
+  the cache when it is there) and `details` (when Airtable sends one under 2 KB). A formula can still be invalid for a
+  reason none of these shows.
+- **`apply_record_template`'s description no longer says it returns the new record.** Airtable's answer carries no id
+  of the created record; the reply now says so in a `note` and points to `query_records`.
+- **`sync_base` refuses to sync a base onto itself.** `mode=apply` and `mode=reconcile` with `sourceAppId` equal to
+  `destAppId` are refused with `SAME_BASE` before any job, lock or request, in the tool and in the engine entry points.
+  `mode=plan` and `mode=diff` still accept it (they only read).
+- **`manage_tools` explains its totals.** The counts (73) are the tools that profiles can turn on and off; the server
+  lists one more, `manage_tools` itself, which is always available. `list_profiles`, `switch_profile` and
+  `get_tool_status` now carry a `countNote` saying so. No count changed.
+
+### Known issues (2026-12-11)
+
+- **`set_view_cell_wrap` on gallery views.** Airtable refused it on a gallery view in a test on 2026-12-11, and it was
+  recorded working in April 2026 on a kanban or gallery view; which view types accept it today is not known. Grid
+  views never had the setting (see above).
+- **A Gantt view made by `create_view` has no date fields.** It is created and listed (as type `block`), but this tool
+  cannot configure it; the start and end date fields are chosen in Airtable.
+- **`update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells.** It now
+  says so before sending; `create_records` sets multiple-select on a new record and `upload_attachment` adds files. A
+  single collaborator cell (one user id) is written. The sync engine can change such cells on existing records, but no
+  tool exposes that.
+
+### Not verified against a live Airtable account (2026-12-11)
+
+Everything above was tested against fakes and recorded traffic. In particular:
+
+- `duplicate_records` sends the recorded web-app request but not all of it: it omits `afterOverallRowIndex` (the
+  copy's position in the view) and the one select cell the web app sends (most likely the value of the group the
+  record sits in), so where the copy lands, and whether a grouped view needs that cell, was not run. The recording
+  also does not show what Airtable answers for a source id that does not exist. That Airtable copies linked-record cells like every other field (and fills the inverse link field of the other table) is expected, and was not checked against Airtable.
+- A Gantt view created through `create_view` (type `block`) was never created without the web app's follow-up
+  configuration; what Airtable shows for such a view is not known. `shouldAutoWrapHeaders` was recorded from the
+  web app on a grid view, but this server has never sent it to Airtable, and whether other view types accept it is not
+  known.
+- The date format spellings `US` and `European` were never seen in recorded data (`Local`, `Friendly` and `ISO` were).
+  The rating defaults (`star`, `yellow`) are the values the benchmark's working call used.
+- The `move_view_to_section` retry rests on two benchmark observations (index 0 out of a section was refused with
+  `FAILED_STATE_CHECK`, index 2 worked) and on the assumption, read from recorded layouts, that sections come first in
+  the top-level order; that rule was never recorded, and the retry applies to any top-level move of a view. If the second
+  try also fails, the error carries both texts.
+- `create_view` with type `timeline` was accepted in one benchmark call but never recorded; `levels` was never
+  recorded.
+- Where Airtable puts the dependents in a refused field delete is not recorded: the server reads a `dependents` array
+  in the error details if there is one and otherwise lists the columns the field has dependency edges to. Which edge
+  types really block a delete is unknown, so a listed field may not be what blocks the delete.
+- Whether Airtable gives any reason for an invalid formula beyond `FAILED_STATE_CHECK` is unknown; `details` is passed
+  through only if it exists.
+- `row/create` was never recorded with a select given by name; the server always sends the choice id.
+
 ### Fixed — `credentials set` on a machine with no secret store, and two more senders that refuse redirects (2026-12-11)
 
 - **`credentials set` now gives a running daemon its credentials when the machine has no secret store.** On a

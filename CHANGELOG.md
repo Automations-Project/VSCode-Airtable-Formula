@@ -6,6 +6,65 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Fixed — tool bugs found by a benchmark of every MCP tool against a live base (2026-12-11)
+
+The bundled MCP server was fixed in these places (details, limits and reply shapes are in
+`packages/mcp-server/CHANGELOG.md`). Everything was built from the report of a full run of every tool of server
+2.7.3 against a live base on 2026-12-11 and from recorded traffic, and tested against fakes; none of it was run
+against a live Airtable account. No tool was added or removed and no tool count changed.
+
+- **`update_records` and `create_records` check cells before sending** (against the table schema when it can be
+  read). A select cell may be given as a choice id or an exact choice name; a wrong name, an unknown or computed
+  field and a bad date are refused up front with the reason. A field or choice that was added in Airtable a moment ago
+  is not refused on a stale answer: the schema is read fresh once per call before such a refusal stands.
+  `update_records` refuses multiple-select, attachment, linked-record and multiple-collaborator cells before
+  sending (it cannot write them; a single collaborator cell is still written) and, when a row fails part-way, lists
+  which cells were written (`writtenColumnIds`, `failedColumnId`, `notAttemptedColumnIds`). A request that got no
+  answer (a timeout, a network error) or was answered with a status of 500 or above (a 502 or 504 can follow the write)
+  is no longer reported as certainly not done: `create_records` then gives the id it sent with `mayExist: true`, and
+  `update_records` marks the cell with `failedCellMayHaveBeenWritten: true`; an answer below 500 stays a plain failure.
+- **`duplicate_records` works again** (it failed every time), with the request Airtable's web app sends for "Duplicate
+  record" (recorded 2026-12-13): one request per record, and Airtable itself copies the record's cells, attachments
+  included. The web app also sends the copy's position in the view; this tool does not, so the copy lands where a new
+  record lands. **The reply changed:** `duplicated` was `true` and is now a list of `{ sourceRowId, newRowId }`, and
+  `count` and `rowIds` are gone, so anything that read the old reply must be changed. A request that got no definite
+  answer is listed in `failed` with `possiblyCreatedRowId`, because that row may exist; `skippedAttachments` lists the
+  attachments Airtable did not copy.
+- **`delete_field` gives a short refusal** naming the dependents instead of a 165 KB dependency graph (the graph is
+  returned only with `debug`); **`delete_fields`** refuses only the fields that really have dependents, and its
+  reply stays small when many fields are refused (at most 5 dependents per field, a list for the first 20 refused
+  fields only; `dependentCount` is always complete, and every entry keeps a one-line `error`).
+- **`create_field` / `update_field_config` accept `dateFormat` in any case** (`iso` is sent as `ISO`); a `rating`
+  field needs no options on create; the `create_field` reply adds `storedType` when Airtable's internal type name
+  differs from the one you asked for.
+- **`list_record_templates` lists the templates** (it returned an empty list). **`create_view`** documents
+  `timeline`, and **creates Gantt views** (recorded 2026-12-13; the view is created and listed as type `block`, but its date fields cannot be set from here). **`move_view_to_section`** accepts `targetSectionId: null` and retries a refused
+  top-level move of a view once, at the number of sections (an inference, see "Not verified"). **`reorder_view_fields`** documents its index.
+- **`validate_formula`** adds `diagnostics`, `unknownFields` and, when Airtable sends one, `details` to an invalid
+  answer. **`apply_record_template`** says that Airtable returns no id for the new record. **`sync_base`** refuses
+  `mode=apply` and `mode=reconcile` with the same base as source and destination (`SAME_BASE`). **`manage_tools`**
+  explains that its counts do not include `manage_tools` itself.
+
+### Known issues (2026-12-11)
+
+- `set_view_cell_wrap`: a grid view has no cell-wrap setting (that is why Airtable answered 403 there); the tool now refuses
+  `shouldWrapCellValues` alone on grid views and has `shouldAutoWrapHeaders` for the header row (recorded 2026-12-13); with
+  both on a grid view it applies the header setting and says the cell-wrap request was not sent. Airtable also refused it on a
+  gallery view in a test on 2026-12-11, and it was recorded working in April 2026 on a kanban or gallery view.
+- A Gantt view made by `create_view` has no date fields; they are chosen in Airtable.
+- `update_records` cannot change multiple-select, attachment, linked-record or multiple-collaborator cells (a single
+  collaborator cell can be written).
+
+### Not verified against a live Airtable account (2026-12-11)
+
+`duplicate_records` (it omits the copy's position in the view and the one select cell the web app also sends;
+that Airtable copies linked-record cells like every other field, and fills the inverse link field of the other table, is expected but was not checked against Airtable), a Gantt
+view created without the web app's follow-up configuration, `shouldAutoWrapHeaders`, the `US` and `European` date format
+spellings, and the `move_view_to_section` retry (Airtable refused index 0 and accepted index 2 in the benchmark; that
+sections come first is the server's reading of that) have only been tested against fakes. `create_view` with
+`timeline` rests on one call that worked in the benchmark and was never recorded, and `levels` was never recorded.
+The list in `packages/mcp-server/CHANGELOG.md` is complete.
+
 ### Fixed — `credentials set` on a machine with no secret store, and the editor's credential push refuses redirects (2026-12-11)
 
 - **`npx airtable-user-mcp credentials set` now hands the credentials to a running daemon when the machine has no

@@ -57,12 +57,12 @@ Read-only. Safe to call at any time. Always call a read tool before mutating.
 | `list_tables` | Lightweight table ID + name listing. Prefer over `get_base_schema` when you only need table names. |
 | `get_table_schema` | Full schema for one table (fields + views). Use when you know the table. |
 | `list_fields` | All fields with id, name, type (lightweight). Pass `includeOptions: true` for full typeOptions, or use `get_table_schema`. Call before creating formulas or mutations. |
-| `list_views` | All views with IDs, names, types. Call before modifying views. |
+| `list_views` | All views with IDs, names, types. Call before modifying views. A Gantt view is listed with type `block`. |
 | `get_view` | Live view state: filters, sorts, groups, column order, frozen cols, color config. |
 | `lint_airtable_code` | Offline static check of a formula, Scripting-extension script or automation script (`language`: `formula` / `script` / `automation`). Needs no base, login or browser, so it always answers. Run it first, fix every error, then call `validate_formula` when a base is available. |
-| `validate_formula` | **Always call before** `create_formula_field` or `update_formula_field`. Returns validity + result type. |
+| `validate_formula` | **Always call before** `create_formula_field` or `update_formula_field`. Returns validity + result type. When invalid, Airtable gives no reason: the reply adds `diagnostics` (offline linter), `unknownFields` (`{Field}` refs matching no field) and `details` if Airtable sends them. |
 | `list_view_sections` | List sidebar view sections (groups) in a table. |
-| `list_record_templates` | List record templates defined in a table. |
+| `list_record_templates` | List record templates defined in a table (fresh read): `id`, `name`, `description`, `createdTime`, `cellObjectsByColumnId`, `visibleColumnIds`. |
 
 ---
 
@@ -101,7 +101,7 @@ Non-destructive table and record-template operations.
 | `set_record_template_cell` | Set a field value in a record template. |
 | `set_record_template_visible_columns` | Choose which fields are visible when using a template. |
 | `duplicate_record_template` | Clone an existing record template. |
-| `apply_record_template` | Stamp a template onto a new record. |
+| `apply_record_template` | Stamp a template onto a new record. The reply has no record id (Airtable returns none): find the record with `query_records`. |
 
 ---
 
@@ -122,10 +122,10 @@ Non-destructive field operations.
 
 | Tool | When to Use |
 |------|-------------|
-| `create_field` | Create any field type (text, number, checkbox, formula, rollup, lookup, count, …). |
+| `create_field` | Create any field type (text, number, checkbox, formula, rollup, lookup, count, …). `dateFormat`: `Local`/`Friendly`/`ISO`/`US`/`European`, any case (`US`/`European` unverified). `rating` needs no options. Reply: `type` (as asked) + `storedType` (internal name, only when different; never pass it back). |
 | `create_formula_field` | Shorthand for creating a formula field. |
 | `update_formula_field` | Update the formula text of an existing formula field. |
-| `update_field_config` | Update config of any field type — computed (rollup, lookup, count, formula) or non-computed (singleSelect, multipleSelects, number, date, …). |
+| `update_field_config` | Update config of any field type — computed (rollup, lookup, count, formula) or non-computed (singleSelect, multipleSelects, number, date, …). `dateFormat` is accepted in any case (`iso` is sent as `ISO`). |
 | `rename_field` | Rename a field. |
 | `update_field_description` | Set or clear a field's description/documentation. |
 | `duplicate_field` | Clone a field. Pass `duplicateCells: true` to copy values too. |
@@ -177,8 +177,8 @@ Choices **not** in the list are deleted. Omitting `id` creates a new choice.
 
 | Tool | When to Use |
 |------|-------------|
-| `delete_field` | Delete a single field. Requires `fieldId` + `expectedName` (exact match). Auto-checks dependencies first; set `force: true` only after user reviews them. |
-| `delete_fields` | Delete multiple fields in one call. Each entry needs `fieldId` + `expectedName`. Processed sequentially — partial results always returned. Pass `checkpointPath` to save progress so a batch can be resumed if interrupted. |
+| `delete_field` | Delete a single field. Requires `fieldId` + `expectedName` (exact match). Auto-checks dependencies first; with dependents nothing is deleted and the reply is a short refusal (`reason`, `dependents`, `dependentCount`, `hint`; raw graph only with `debug`). Set `force: true` only after user reviews them. |
+| `delete_fields` | Delete multiple fields in one call. Each entry needs `fieldId` + `expectedName`. Partial results always returned. Without `force` only fields that really have dependents are refused, each with its own `dependents`. Pass `checkpointFile` to save progress (`remaining` = fields not yet settled; refused fields are recorded when the call ends) so a batch can be resumed if interrupted. |
 
 ---
 
@@ -189,7 +189,7 @@ Non-destructive view creation and configuration.
 #### Creating & Cloning
 | Tool | When to Use |
 |------|-------------|
-| `create_view` | Create a view. Types: `grid`, `form`, `kanban`, `calendar`, `gallery`, `gantt`, `levels`. |
+| `create_view` | Create a view. Types: `grid`, `form`, `kanban`, `calendar`, `gallery`, `timeline`, `levels` (list), `gantt` (created and stored by Airtable as type `block`; its date fields cannot be set by this tool). |
 | `duplicate_view` | Clone a view with all its config (filters, sorts, field visibility). |
 | `rename_view` | Rename a view. |
 | `update_view_description` | Set or clear a view's description. |
@@ -200,10 +200,10 @@ Non-destructive view creation and configuration.
 | `update_view_filters` | Set filter conditions. Supports AND/OR conjunctions. |
 | `apply_view_sorts` | Set sort conditions. Pass `[]` to clear. |
 | `update_view_group_levels` | Set grouping. Pass `[]` to clear. |
-| `update_view_row_height` | Row height: `small`, `medium`, `large`, `xlarge`. |
+| `update_view_row_height` | Row height: `small`, `medium`, `large`, `xlarge`. Taller rows are how cell text wraps on a grid view (grid views have no cell-wrap setting). |
 | `set_view_cover` | Set gallery/kanban cover field. |
 | `set_view_color_config` | Set row coloring rules. |
-| `set_view_cell_wrap` | Toggle cell text wrap. |
+| `set_view_cell_wrap` | `shouldWrapCellValues` (true to wrap, false to truncate) is the cell-wrap setting. `shouldWrapCellValues` does not exist on grid views (refused before any request), was refused by Airtable on a gallery view in one test (2026-12-11), and was recorded working on a kanban or gallery view in April 2026; which view types accept it is not known. Grid views have no cell-wrap setting: cell text wraps there when rows are taller (use `update_view_row_height`). `shouldAutoWrapHeaders` wraps the header row (recorded on a grid view; this server has not sent it to Airtable yet). Pass at least one. With both parameters on a grid view, the header setting is applied, the cell-wrap request is not sent and the reply says so; on another view, when the second request fails, the error says which setting was applied and which was not. |
 | `set_calendar_date_columns` | Set the date columns for calendar views. |
 
 #### Column Layout
@@ -212,7 +212,7 @@ Non-destructive view creation and configuration.
 | `show_or_hide_view_columns` | Show or hide specific columns by field ID. |
 | `show_or_hide_all_columns` | Show or hide every column at once. |
 | `set_view_columns` | **One-shot reset**: hides all, then shows only specified IDs in order. Prefer this for fresh view setup. |
-| `reorder_view_fields` | Reorder by overall index (visible + hidden). Primary field always stays at 0. |
+| `reorder_view_fields` | Reorder by overall index (visible + hidden). Primary field always stays at 0 and cannot be moved; 1 is the first position after it. |
 | `move_visible_columns` | Move visible columns to a target index. ⚠️ See critical behavior below. |
 | `move_overall_columns` | Move any column (visible or hidden) to a target overall index. |
 | `update_frozen_column_count` | Set how many leftmost columns are frozen. |
@@ -275,7 +275,7 @@ Manage the sidebar view groupings (sections/folders).
 |------|-------------|
 | `create_view_section` | Create a new sidebar section. |
 | `rename_view_section` | Rename a sidebar section. |
-| `move_view_to_section` | Move a view into a sidebar section. |
+| `move_view_to_section` | Move a view into a sidebar section, or out of it (`targetSectionId` omitted or `null`). At the top level the server assumes sections come first (Airtable refused index 0 and accepted index 2; the rule was never recorded): a top-level move of a view refused at an index below the number of sections is retried once at the number of sections. |
 
 ---
 
@@ -323,9 +323,9 @@ Configure legacy form views (public-facing, so gated separately from other view-
 
 | Tool | When to Use |
 |------|-------------|
-| `duplicate_records` | Duplicate one or more existing records within the same table. Pass `sourceRowIds` array. Returns new record IDs. |
-| `create_records` | Create one or more records via `cellValuesByColumnId` (computed fields are read-only — omit them). Prefer this over the Official MCP when a source field needs a value the Official MCP can't write. |
-| `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Does NOT set array cells (multi-select, links, attachments) — those need `upload_attachment` or an Official MCP record update. |
+| `duplicate_records` | Duplicate records within the same table, as Airtable's own "Duplicate record" does: Airtable copies every field it copies in its UI, attachments included, one request per record. Pass `viewId` (the view the copies are added to) + `sourceRowIds`. The reply is `{ duplicated: [{ sourceRowId, newRowId }], failed, skippedAttachments? }` (before version 2.7.4 `duplicated` was `true`, with `count` and `rowIds`). A `failed` entry is `{ sourceRowId, error, possiblyCreatedRowId? }`: `possiblyCreatedRowId` marks a request that got no definite answer (no answer, or a status of 500 or above), so that row may exist. `skippedAttachments` lists, per record, the attachments Airtable did not copy. The copy is added where a new record lands: the request leaves out the position in the view and the select cell that Airtable's web app also sends, and this has not been tried against Airtable. |
+| `create_records` | Create one or more records via `cellValuesByColumnId` (computed fields are read-only — omit them). Prefer this over the Official MCP when a source field needs a value the Official MCP can't write. Cells are checked first when the schema can be read (select: choice id or exact choice name; multi-select: array of those); a row Airtable refused wrote nothing, and a failed entry with `mayExist: true` (no answer came back, or a status of 500 or above) carries the `rowId` that was sent: that row may exist. |
+| `update_records` | Update primitive / single-select cells via `cellValuesByColumnId`. Cells are checked first: a select takes a choice id or an exact choice name. Does NOT set multiple-select, attachment, linked-record or multiple-collaborator cells (a single collaborator cell is written) — such a row is refused before sending (`create_records` sets multi-select on a new record; `upload_attachment` adds files; otherwise use an Official MCP record update). A row that fails part-way lists `writtenColumnIds` / `failedColumnId` / `notAttemptedColumnIds` (and `failedCellMayHaveBeenWritten: true` when the failing request got no answer or a status of 500 or above). |
 | `upload_attachment` | Set a `multipleAttachments` cell by URL — Airtable fetches the URL server-side. The only tool that can write attachment cells; `update_records` cannot. |
 
 Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a bare date is written as midnight UTC.
@@ -348,7 +348,7 @@ Date fields: send `YYYY-MM-DD` or an ISO 8601 timestamp with `Z` or an offset; a
 
 | Tool | When to Use |
 |------|-------------|
-| `sync_base` | Copy a base's schema, views, and records to another base. `mode=plan`/`diff`/`status` are read-only; `mode=apply` mutates the destination and, with `policy=mirror` plus the confirmation flags (`confirmDeletions`, `confirmTableDeletions`, `confirmRetypes`), can delete tables, fields, views, sections and records; `mode=reconcile` updates local mapping state. Typical flow: `mode=diff` to review, `mode=plan` to generate a curatable changeset, `mode=apply` to execute it. |
+| `sync_base` | Copy a base's schema, views, and records to another base. `mode=plan`/`diff`/`status` are read-only; `mode=apply` mutates the destination and, with `policy=mirror` plus the confirmation flags (`confirmDeletions`, `confirmTableDeletions`, `confirmRetypes`), can delete tables, fields, views, sections and records; `mode=reconcile` updates local mapping state. `mode=apply` / `mode=reconcile` refuse the same base as source and destination (`SAME_BASE`). Typical flow: `mode=diff` to review, `mode=plan` to generate a curatable changeset, `mode=apply` to execute it. |
 
 ### Category 16: Daemon Control (1 tool)
 
@@ -419,7 +419,7 @@ Use to inspect or change the active tool profile without leaving your AI session
 
 | Action | What it does |
 |--------|-------------|
-| `get_tool_status` | Show current profile, enabled/disabled counts, and which tools are hidden. |
+| `get_tool_status` | Show current profile, enabled/disabled counts, and which tools are hidden. The counts leave out `manage_tools` itself (always available; see `countNote`). |
 | `switch_profile` | Switch to `read-only`, `safe-write`, or `full` profile. |
 | `toggle_category` | Enable or disable a specific category when profile is `custom`. |
 
