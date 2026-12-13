@@ -50,6 +50,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { resolveServerVersion } from '../server-version.js';
+import { getHomeDir } from '../paths.js';
+import { deleteCachedSession, readSessionCacheInfo, sessionCacheMode } from '../session-cache.js';
 
 const FETCH_BLOCKED_PORTS = new Set([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
@@ -257,6 +259,20 @@ export async function startDaemonServer(options = {}) {
     delete: deleteSecureCredentials,
     describe: describeSecureStore,
   };
+  // The opt-in saved login session (AIRTABLE_SESSION_CACHE). Injectable so tests never touch a real one.
+  const sessionCache = options.sessionCache ?? { delete: deleteCachedSession, readInfo: readSessionCacheInfo };
+  const sessionConfigDir = options.configDir ?? getHomeDir();
+  // Opting out removes the saved session: a daemon that will not use the cache (switch off, or an auth
+  // mode other than direct-login) deletes what an earlier run saved. Once, at start, in the daemon only
+  // (an in-process stdio server never runs startDaemonServer). Never awaited, never fatal: it must not
+  // delay or fail the start.
+  try {
+    const usesCache = sessionCacheMode() !== 'off' && (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase() === 'direct-login';
+    if (!usesCache && sessionCache.readInfo({ configDir: sessionConfigDir }).present) {
+      console.error('[airtable-mcp] the saved login session is removed: this daemon does not use the session cache (AIRTABLE_SESSION_CACHE is off, or the auth mode is not direct-login).');
+      Promise.resolve().then(() => sessionCache.delete({ configDir: sessionConfigDir })).catch(() => {});
+    }
+  } catch { /* the cache is optional: never a reason for the daemon not to start */ }
   const tokenPath = getTokenPath(options.configDir);
   const initialToken = options.bearerToken
     ? {
@@ -625,11 +641,21 @@ export async function startDaemonServer(options = {}) {
         clearInjectedCredentials();
         resetAuthSession();
         const reply = { ok: true, cleared: true, storeCleared: false };
+        const addPersistError = (text) => { reply.persistError = reply.persistError ? `${reply.persistError} | ${text}` : text; };
         try {
           reply.storeCleared = Boolean(await secureStore.delete({ configDir: options.configDir }));
           setStoredCredentials(null);
         } catch (error) {
           reply.persistError = describeStoreError(error);
+        }
+        // The saved login session goes with them, whatever AIRTABLE_SESSION_CACHE says (an explicit user
+        // action). A failure is a code, reported the way a failed removal of the saved credentials is.
+        try {
+          const removed = await sessionCache.delete({ configDir: sessionConfigDir, force: true });
+          const code = removed?.error;
+          if (code && code !== 'SECURE_STORE_UNAVAILABLE') addPersistError(`${String(code)}: the saved login session could not be removed`);
+        } catch (error) {
+          addPersistError(`${error?.code ? String(error.code) : 'FAILED'}: the saved login session could not be removed`);
         }
         res.json(reply);
         return;

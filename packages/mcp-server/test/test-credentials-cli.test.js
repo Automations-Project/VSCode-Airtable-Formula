@@ -7,8 +7,12 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { readFromTty, removeSavedCredentials, runCredentialsCommand } from '../src/credentials-cli.js';
 import { keepEventLoopAlive } from './keep-alive.js';
+import { resetSessionCacheForTest } from '../src/session-cache.js';
+import { createFakeSessionStore } from './fake-session-store.js';
 
 keepEventLoopAlive();
+// The saved-session item is removed by the clear / logout paths this file drives: keep it on a fake store.
+resetSessionCacheForTest(createFakeSessionStore().deps);
 
 // Fake values only.
 const EMAIL = 'user@example.test';

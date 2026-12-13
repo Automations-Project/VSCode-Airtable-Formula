@@ -17,8 +17,12 @@ import {
   waitForPushGrace,
 } from '../src/daemon/cred-store.js';
 import { keepEventLoopAlive } from './keep-alive.js';
+import { resetSessionCacheForTest } from '../src/session-cache.js';
+import { createFakeSessionStore } from './fake-session-store.js';
 
 keepEventLoopAlive();
+// The saved-session item is removed by the clear / logout paths this file drives: keep it on a fake store.
+resetSessionCacheForTest(createFakeSessionStore().deps);
 
 let tmpDir;
 let server;
