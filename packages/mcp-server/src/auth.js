@@ -1158,7 +1158,12 @@ export class AirtableAuth {
         let checkedCookie = null;
         if (!refused && this._credentials?.cookieHeader) {
           const current = this._credentials;
+          const generation = this._sessionGeneration;
           const verdict = await this._probeSavedSession(current);
+          if (generation !== this._sessionGeneration) {
+            // Signed out while the check was in flight: this call starts no login and keeps nothing.
+            throw new Error('SESSION_INVALID: signed out while the session was being set up; nothing was kept. Call again after signing in.');
+          }
           if (verdict === 'ok') {
             // A credential push or a sign-out that landed during the check replaced or cleared the session:
             // then nothing is claimed here, and the caller's retry runs on whatever is there now.

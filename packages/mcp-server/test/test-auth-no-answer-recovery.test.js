@@ -488,6 +488,88 @@ describe('cache on', () => {
   });
 });
 
+describe('signing out while the check is in flight (abandonSession during the check)', () => {
+  const SIGNED_OUT = 'SESSION_INVALID: signed out while the session was being set up; nothing was kept. Call again after signing in.';
+
+  /** What the daemon's `clear` push does to the auth object: abandonSession(), then resetAuthSession() (daemon/server.js). */
+  function signOut(auth) {
+    auth.abandonSession();
+    auth.isLoggedIn = false;
+    auth._credentials = null;
+    auth.csrfToken = null;
+  }
+
+  /** A check handler that signs out during the request, remembers where the fake store's call log stood, then answers. */
+  function signOutDuring(a, answer) {
+    const mark = { at: null };
+    a.transport.probe = () => {
+      mark.at = store.calls.length;
+      signOut(a.auth);
+      return typeof answer === 'function' ? answer() : answer;
+    };
+    return mark;
+  }
+
+  const rejection = (a) => a.auth.get('/v0.3/x', 'app1').then(() => null, (e) => e);
+
+  for (const [label, answer] of [
+    ['401 (refused)', { status: 401, body: '' }],
+    ['200 (accepted)', { status: 200, body: '{}' }],
+    ['no answer', { status: 0, body: '', error: 'ECONNRESET' }],
+  ]) {
+    it(`cache on, saved: the check answers ${label} after a sign-out during it: the call rejects with the signed-out message, no login, nothing saved, no "still accepted" line`, async () => {
+      setMode('file');
+      const a = await loggedIn();
+      assert.equal(a.auth.getSessionCacheState().state, 'saved');
+      a.transport.api = once(NO_ANSWER);
+      const mark = signOutDuring(a, answer);
+      const err = await rejection(a);
+      assert.equal(err?.message, SIGNED_OUT);
+      assert.equal(a.login.n, 1, 'no login after the sign-out');
+      assert.equal(a.transport.probes().length, 1, 'one check');
+      assert.equal(store.calls.slice(mark.at).filter((c) => c[0] === 'write').length, 0, 'nothing was saved after the sign-out');
+      assert.ok(!errLines.some((l) => l.includes('still accepted')), errLines.join('\n'));
+      assert.ok(!errLines.some((l) => l.includes('Re-running login')), 'no login was started');
+      assert.equal(a.auth._credentials, null, 'nothing was assigned over the reset');
+      assert.ok(!store.items.has(home()) || store.items.get(home()).cookieHeader === 'brwConn=login-cookie-1', 'no new session was stored');
+    });
+  }
+
+  for (const [label, answer] of [
+    ['401 (refused)', { status: 401, body: '' }],
+    ['200 (accepted)', { status: 200, body: '{}' }],
+    ['no answer', { status: 0, body: '', error: 'ECONNRESET' }],
+  ]) {
+    it(`cache off: the check answers ${label} after a sign-out during it: the same rejection, no login`, async () => {
+      const a = await loggedIn();
+      a.transport.api = once(NO_ANSWER);
+      signOutDuring(a, answer);
+      const err = await rejection(a);
+      assert.equal(err?.message, SIGNED_OUT);
+      assert.equal(a.login.n, 1);
+      assert.equal(a.transport.probes().length, 1);
+      assert.ok(!errLines.some((l) => l.includes('still accepted')));
+      assert.ok(!fs.existsSync(guardFile()), 'the login budget file was not touched');
+    });
+  }
+
+  it('the message is the one _mintDirectSessionOnce uses (one message for one situation)', async () => {
+    const src = fs.readFileSync(new URL('../src/auth.js', import.meta.url), 'utf8');
+    assert.equal(src.split(SIGNED_OUT).length - 1, 2, 'exactly the two places, both spelled the same');
+  });
+
+  it('a normal credential push (no abandonSession) during the check is unchanged: nothing assigned over it, no line, no rejection', async () => {
+    const a = await loggedIn();
+    const pushed = { cookieHeader: 'brwConn=pushed-meanwhile', csrfToken: 'csrf-pushed', userId: 'usrPUSHED' };
+    a.transport.api = once(NO_ANSWER);
+    a.transport.probe = () => { a.auth._credentials = pushed; return { status: 200, body: '{}' }; };
+    assert.equal((await a.auth.get('/v0.3/x', 'app1')).status, 200);
+    assert.equal(a.auth._credentials, pushed);
+    assert.equal(a.login.n, 1);
+    assert.ok(!errLines.some((l) => l.includes('still accepted')));
+  });
+});
+
 describe('nothing secret is returned or printed (no answer, no answer)', () => {
   const word = (seed, n) => { let out = ''; let x = seed; while (out.length < n) { x = (x * 1103515245 + 12345) % 2147483648; out += x.toString(36); } return out.slice(0, n); };
   const V1 = `A${word(11, 480)}`;
