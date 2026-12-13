@@ -1175,7 +1175,7 @@ export class AirtableAuth {
           refused = true; // Airtable answered the check, and not with "accepted"
         }
         console.error(refused
-          ?'[auth] direct-login session rejected. Re-running login for fresh cookies...'
+          ? '[auth] direct-login session rejected. Re-running login for fresh cookies...'
           : sessionCacheMode() === 'off'
             ? '[auth] direct-login: the request got no answer from Airtable. Re-running login for fresh cookies...'
             : '[auth] direct-login: the request got no answer from Airtable. Checking the saved session, or logging in again for fresh cookies...');
