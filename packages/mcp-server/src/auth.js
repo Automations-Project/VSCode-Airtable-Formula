@@ -487,8 +487,7 @@ export class AirtableAuth {
         if (verdict === 'ok') {
           if (generation !== this._sessionGeneration) throw abandoned();
           // `restored` means the saved session REPLACES what this process runs on (nothing, or another
-          // cookie). A probe that only confirms the session it already runs on (this process logged in
-          // and saved it, then a network error asked for a check) leaves the state as it was.
+          // cookie). A probe that only confirms the session it already runs on leaves the state as it was.
           if (this._credentials?.cookieHeader !== saved.cookieHeader) {
             this._sessionCacheState = { state: 'restored', reason: null };
             console.error('[auth] direct-login: reusing the saved session (no login).');
