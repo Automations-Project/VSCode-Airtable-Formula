@@ -17,9 +17,14 @@ logging in changes. Only `direct-login` uses it; the other modes ignore it.
   permissions apply). A store that exists but fails never falls back to the file. Any other value counts as `off`.
 - **What is reused.** A saved session is used only when the switch allows its backend, it was created with the same
   e-mail as the credentials this process would log in with, and one request to Airtable's JSON API (`getUserProperties`,
-  repeated once after an HTTP 403) answered 2xx. A session of another account, or one Airtable refuses, is deleted. If
-  that request gets no usable answer, the call fails with `SESSION_INVALID`, the saved session is kept and no login is
-  attempted. Reusing a saved session is not a login: the login guard is not consulted for it.
+  repeated once after an HTTP 403) answered 2xx. A session of another account, or one Airtable refuses (a 401, a
+  repeated 403, or any other 4xx except 408 and 429), is deleted and the server logs in. If that request gets no usable
+  answer (no network, a timeout, a rate limit, a server error, a redirect), the call fails with `SESSION_INVALID`, the
+  saved session is kept and no login is attempted; the text says that turning `AIRTABLE_SESSION_CACHE` off and
+  restarting the daemon removes the saved session. The check never changes the credentials a running call uses, and a
+  health check that gets no answer or a throttle (only a 401 or 403 counts as a refusal) does not throw a good saved
+  session away. `status` shows `restored` only when a saved session replaced what the process ran on. Reusing a saved
+  session is not a login: the login guard is not consulted for it.
 - **What it does not change.** The login limits (five failed password submissions per rolling hour, the cooldowns and the
   challenge wait in `login-guard.json`) are unchanged; a login that is needed still goes through them. The cache only
   makes logins rarer. The saved session is a cookie that gives access to the account until Airtable ends it, and any
@@ -28,6 +33,18 @@ logging in changes. Only `direct-login` uses it; the other modes ignore it.
 - **What removes it.** `credentials clear`, `logout` and the daemon's `clear` push remove it whatever the switch says. A
   daemon that does not use the cache (switch off, or an auth mode other than `direct-login`) removes a saved session
   when it starts; a server with no daemon does not, so run `credentials clear` or `logout` after turning the switch off.
+  The three removal commands call the store's delete whatever the switch says, so on macOS and Linux they can start the
+  keychain tool once even for a user who never used the feature; a machine with no secret store stays silent there and
+  a store that fails is reported (a code, no value). Leftover `session-cache.json.*.tmp` files of an interrupted save
+  (they can hold the session) are removed by the next save when older than a minute and by every removal.
+- **The variable must reach the daemon.** The switch is read by the process that starts the daemon. A daemon started by a
+  client or shell without `AIRTABLE_SESSION_CACHE` does not use the cache and removes the saved session at its start, so
+  set it in the server entry of every MCP client and in any shell command that starts the daemon (it is a switch, not
+  a secret; the extension's setting writes it only into the entries the extension itself creates).
+- **How the file is read.** The private file is opened without following a symlink and without blocking on a FIFO
+  (`O_NOFOLLOW`, `O_NONBLOCK`; each left out where the platform has none, as on Windows), and the checks (a regular file;
+  on POSIX the user's own, no group or other permission bits, at most 256 KiB) are made on that open descriptor before
+  anything is read, so what is checked is what is read.
 - **See it.** `manage_daemon` `action="status"` has `session.sessionCache` (null unless the mode is `direct-login`):
   `mode`, `state` (`off`, `none`, `restored`, `saved` or `not-saved`), `reason` (a code, for `not-saved`), `backend` and
   `savedAt` of the saved session and a one-sentence `note`. It reads this process's memory and one small file; it starts

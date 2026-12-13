@@ -14,7 +14,8 @@ the daemon makes the server save the session after a login (`secret-store`: the 
 `file`: the secret store, or a private file in the config directory when the machine has none) and reuse it in a new
 process until Airtable no longer accepts it. **Off by default**; nothing is stored or read without it. It does not
 change the login limits or a wait after a challenge, it only makes logins rarer. `credentials clear` and `logout` remove
-the saved session, and so does a daemon that starts without the switch. `manage_daemon` `status` shows it as
+the saved session, and so does a daemon that starts without the switch (so set the variable in every place that can start
+the daemon: each MCP client's server entry and any shell command that starts it). `manage_daemon` `status` shows it as
 `session.sessionCache` and `/daemon/health` reports the switch as `sessionCache`. Details, the exposure of a saved
 session and what is not covered are in `packages/mcp-server/CHANGELOG.md`. Tested against fakes only; not run against a
 live Airtable account.
