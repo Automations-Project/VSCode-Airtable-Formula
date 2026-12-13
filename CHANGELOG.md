@@ -19,6 +19,14 @@ the saved session, and so does a daemon that starts without the switch. `manage_
 session and what is not covered are in `packages/mcp-server/CHANGELOG.md`. Tested against fakes only; not run against a
 live Airtable account.
 
+The extension has a matching setting, `airtableFormula.mcp.sessionCache` (`off` by default, `secret-store` or `file`;
+machine scope, so a repository cannot set it), shown in the dashboard's Settings tab as **Keep the login session**. When
+it is not `off` the editor passes `AIRTABLE_SESSION_CACHE` to the daemon and the stdio server it starts and writes it into
+the MCP entries it creates for other clients; a change restarts a running daemon, and turning it off removes the saved session
+the next time the daemon starts. The saved session is a cookie that any program running as your user can read. The
+editor warns once when a daemon that another app started has a different value (direct-login mode only), and never
+restarts it for that.
+
 ### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
 
 When Airtable's bot protection challenged `GET /login`, the bundled MCP server set a wait but kept it only in the memory

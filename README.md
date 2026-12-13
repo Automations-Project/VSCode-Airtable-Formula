@@ -258,7 +258,8 @@ In `direct-login` mode every new server process logs in to Airtable again: after
 - It is bound to the e-mail it was created with and checked with one request to Airtable's JSON API (repeated once after an HTTP 403) before it is used. A session of another account, or one Airtable refuses, is deleted. If that request gets no usable answer (no network, a rate limit, a server error), the call fails with `SESSION_INVALID`, the saved session is kept and no login is attempted.
 - `npx airtable-user-mcp credentials clear` and `logout` remove it. Turning the switch off removes it the next time the daemon starts.
 - It does not change the login limits: a login that is needed still counts, and a wait after a challenge still applies. It only makes logins rarer.
-- The variable must be in the environment of the process that starts the daemon. `manage_daemon` with `action="status"` shows `session.sessionCache`. Details: [Keeping the session across restarts](packages/mcp-server/README.md#keeping-the-session-across-restarts-opt-in).
+- In VS Code, the setting `airtableFormula.mcp.sessionCache` (`off`, `secret-store` or `file`; the dashboard's Settings tab shows it as **Keep the login session**, in the Connection group) sets the variable for the server the extension starts and for the MCP entries it writes for other clients. A change restarts a running daemon. If the editor adopts a daemon that another app started with a different value, it warns once and leaves that daemon alone.
+- Outside the editor, the variable must be in the environment of the process that starts the daemon. `manage_daemon` with `action="status"` shows `session.sessionCache`. Details: [Keeping the session across restarts](packages/mcp-server/README.md#keeping-the-session-across-restarts-opt-in).
 
 ### LSP Server
 
