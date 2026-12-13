@@ -12,8 +12,24 @@ export type HostBrowserChoice =
       detectedId?: import('@airtable-formula/shared').BrowserId;
     };
 
+export type SessionCacheMode = import('@airtable-formula/shared').SessionCacheMode;
+
+/** The three values of `airtableFormula.mcp.sessionCache`. Anything else (a hand-edited settings file) reads as 'off': nothing is saved. */
+export function normalizeSessionCache(value: unknown): SessionCacheMode {
+  return value === 'secret-store' || value === 'file' ? value : 'off';
+}
+
+/**
+ * AIRTABLE_SESSION_CACHE for a server this editor starts or configures. Injected only when the setting is
+ * not 'off', so an externally set variable still applies at the default (like AIRTABLE_AUTH_MODE).
+ */
+export function applySessionCacheEnv(env: Record<string, string>, value: unknown): void {
+  const mode = normalizeSessionCache(value);
+  if (mode !== 'off') env.AIRTABLE_SESSION_CACHE = mode;
+}
+
 export interface Settings {
-  mcp: { autoConfigureOnInstall: boolean; serverPathOverride: string; notifyOnUpdates: boolean; serverSource: 'bundled' | 'npx'; useDaemon: boolean; persistCredentials: boolean; daemonPort: number; authMode: 'browser' | 'byo' | 'direct-login'; httpClient: 'fetch' | 'impit'; browserIdleParkMinutes: number };
+  mcp: { autoConfigureOnInstall: boolean; serverPathOverride: string; notifyOnUpdates: boolean; serverSource: 'bundled' | 'npx'; useDaemon: boolean; persistCredentials: boolean; sessionCache: SessionCacheMode; daemonPort: number; authMode: 'browser' | 'byo' | 'direct-login'; httpClient: 'fetch' | 'impit'; browserIdleParkMinutes: number };
   ai:  { autoInstallFiles: boolean; installScope: import('@airtable-formula/shared').SkillScope };
   formula: { formatterVersion: 'v1' | 'v2'; defaultBeautifyStyle: string };
   script: { beautifyStyle: string; minifyLevel: string };
@@ -31,6 +47,7 @@ export function getSettings(): Settings {
       serverSource:           cfg.get('mcp.serverSource', 'bundled') as 'bundled' | 'npx',
       useDaemon:              cfg.get('mcp.useDaemon', true),
       persistCredentials:     cfg.get('mcp.persistCredentials', false),
+      sessionCache:           normalizeSessionCache(cfg.get('mcp.sessionCache', 'off')),
       daemonPort:             cfg.get('mcp.daemonPort', 8723),
       authMode:               cfg.get('mcp.authMode', 'browser') as 'browser' | 'byo' | 'direct-login',
       httpClient:             cfg.get('mcp.httpClient', 'fetch') as 'fetch' | 'impit',

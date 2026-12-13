@@ -50,6 +50,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { resolveServerVersion } from '../server-version.js';
+import { getHomeDir } from '../paths.js';
+import { deleteCachedSession, readSessionCacheInfo, sessionCacheMode } from '../session-cache.js';
 
 const FETCH_BLOCKED_PORTS = new Set([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
@@ -67,6 +69,11 @@ const FETCH_BLOCKED_PORTS = new Set([
 // (EADDRNOTAVAIL). Any of these on a fixed port → retry on port 0.
 const FIXED_PORT_FALLBACK_CODES = new Set(['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL']);
 
+// How many binds listenAvoidingBlockedPorts tries. Five were not enough: an operating system whose dynamic port
+// range starts low (1024 to 15000 on one development machine) hands ports out in sequence, and FETCH_BLOCKED_PORTS
+// holds five consecutive ports (6665 to 6669), so a run of five blocked ports in a row can really happen.
+const MAX_BIND_ATTEMPTS = 10;
+
 export async function listenAvoidingBlockedPorts(server, requestedPort, host) {
   // A fixed port (requestedPort > 0) gets one shot; if it's unavailable (in use, excluded/denied,
   // not assignable) or turns out to be a browser-blocked port, we fall back to an OS-assigned
@@ -74,7 +81,7 @@ export async function listenAvoidingBlockedPorts(server, requestedPort, host) {
   // lockfile, so clients still discover it. With requestedPort 0 we simply retry on ephemeral ports
   // until one is not browser-blocked.
   let port = requestedPort;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < MAX_BIND_ATTEMPTS; attempt++) {
     try {
       await new Promise((resolve, reject) => {
         const onError = (error) => {
@@ -108,11 +115,11 @@ export async function listenAvoidingBlockedPorts(server, requestedPort, host) {
     port = 0; // blocked port → next attempt uses an ephemeral port
   }
 
-  // Unreachable in practice — the first fallback sets port=0 and OS ephemeral ports (>=32768) are
-  // never in FETCH_BLOCKED_PORTS (all <=10080), so iteration 2 always binds and returns. But do NOT
-  // fall through returning undefined with the server closed/unbound: the caller reads getBoundPort()
-  // and would throw the misleading "Daemon server is not listening on a TCP port." Fail clearly.
-  throw new Error(`Daemon could not bind a usable (non-browser-blocked) port after 5 attempts (requested port ${requestedPort}).`);
+  // Only reachable when MAX_BIND_ATTEMPTS binds in a row all landed on a blocked port: not on a machine whose
+  // ephemeral ports start at 32768 or more, but possible where the OS hands out low ports in sequence (see
+  // MAX_BIND_ATTEMPTS). Do NOT fall through returning undefined with the server closed/unbound: the caller reads
+  // getBoundPort() and would throw the misleading "Daemon server is not listening on a TCP port." Fail clearly.
+  throw new Error(`Daemon could not bind a usable (non-browser-blocked) port after ${MAX_BIND_ATTEMPTS} attempts (requested port ${requestedPort}).`);
 }
 
 function getBoundPort(server) {
@@ -257,6 +264,20 @@ export async function startDaemonServer(options = {}) {
     delete: deleteSecureCredentials,
     describe: describeSecureStore,
   };
+  // The opt-in saved login session (AIRTABLE_SESSION_CACHE). Injectable so tests never touch a real one.
+  const sessionCache = options.sessionCache ?? { delete: deleteCachedSession, readInfo: readSessionCacheInfo };
+  const sessionConfigDir = options.configDir ?? getHomeDir();
+  // Opting out removes the saved session: a daemon that will not use the cache (switch off, or an auth
+  // mode other than direct-login) deletes what an earlier run saved. Once, at start, in the daemon only
+  // (an in-process stdio server never runs startDaemonServer). Never awaited, never fatal: it must not
+  // delay or fail the start.
+  try {
+    const usesCache = sessionCacheMode() !== 'off' && (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase() === 'direct-login';
+    if (!usesCache && sessionCache.readInfo({ configDir: sessionConfigDir }).present) {
+      console.error('[airtable-mcp] the saved login session is removed: this daemon does not use the session cache (AIRTABLE_SESSION_CACHE is off, or the auth mode is not direct-login).');
+      Promise.resolve().then(() => sessionCache.delete({ configDir: sessionConfigDir })).catch(() => {});
+    }
+  } catch { /* the cache is optional: never a reason for the daemon not to start */ }
   const tokenPath = getTokenPath(options.configDir);
   const initialToken = options.bearerToken
     ? {
@@ -459,6 +480,9 @@ export async function startDaemonServer(options = {}) {
     // under?" after the fact.
     authMode: (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
     httpClient: process.env.AIRTABLE_HTTP_CLIENT || 'fetch',
+    // The opt-in session cache switch as THIS daemon parsed it ('off' | 'secret-store' | 'file'), from
+    // the environment only: no file read, no OS tool. The editor compares it with its own setting.
+    sessionCache: sessionCacheMode(),
     configDir: options.configDir ?? null,
     // Where the daemon's credentials stand, from MEMORY only: health is polled
     // constantly and must never start an OS tool. `credentialStore` is the
@@ -622,15 +646,31 @@ export async function startDaemonServer(options = {}) {
         }
         // Forget everything. clearInjectedCredentials() also closes the push
         // grace window and releases anyone waiting on it, so no waiter hangs.
+        // A session that is being set up right now (a login or a restore in flight) must not outlive the
+        // sign-out: abandon it once, before the first reset. A normal credential push never does this.
+        auth?.abandonSession?.();
         clearInjectedCredentials();
         resetAuthSession();
         const reply = { ok: true, cleared: true, storeCleared: false };
+        const addPersistError = (text) => { reply.persistError = reply.persistError ? `${reply.persistError} | ${text}` : text; };
         try {
           reply.storeCleared = Boolean(await secureStore.delete({ configDir: options.configDir }));
           setStoredCredentials(null);
         } catch (error) {
           reply.persistError = describeStoreError(error);
         }
+        // The saved login session goes with them, whatever AIRTABLE_SESSION_CACHE says (an explicit user
+        // action). A failure is a code, reported the way a failed removal of the saved credentials is.
+        try {
+          const removed = await sessionCache.delete({ configDir: sessionConfigDir, force: true });
+          const code = removed?.error;
+          if (code && code !== 'SECURE_STORE_UNAVAILABLE') addPersistError(`${String(code)}: the saved login session could not be removed`);
+        } catch (error) {
+          if (error?.code !== 'SECURE_STORE_UNAVAILABLE') addPersistError(`${error?.code ? String(error.code) : 'FAILED'}: the saved login session could not be removed`);
+        }
+        // A tool call that arrived during the awaits above may have built a new session from what was
+        // still there: reset once more now that the saved credentials and the saved session are gone.
+        resetAuthSession();
         res.json(reply);
         return;
       }

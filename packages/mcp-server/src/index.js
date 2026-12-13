@@ -16,7 +16,7 @@ if (cliArgs.length > 0 && !isDaemonStart) {
 if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
   const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
-  const { reacquireDaemon, createDaemonProxy } = await import('./daemon/attach-proxy.js');
+  const { reacquireDaemon, createDaemonProxy, attachMismatchLine } = await import('./daemon/attach-proxy.js');
   const { getHomeDir } = await import('./paths.js');
 
   const configDir = getHomeDir();
@@ -61,27 +61,9 @@ if (cliArgs.length === 0 && !process.env.AIRTABLE_NO_DAEMON) {
       // mis-reported as "session dead". A silent config override is a much smaller
       // problem than a crash loop — but silent is the part worth fixing, so make it
       // visible. `manage_daemon action="status"` and /daemon/health report the same
-      // three fields for anyone who reads this later.
-      const mine = {
-        authMode: (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
-        httpClient: process.env.AIRTABLE_HTTP_CLIENT || 'fetch',
-      };
-      const theirs = daemon.health ?? {};
-      const differing = Object.keys(mine).filter(
-        // Only report what the daemon actually told us. An older daemon predating
-        // these health fields returns undefined — unknown is not a mismatch.
-        (k) => theirs[k] !== undefined && theirs[k] !== mine[k],
-      );
-      if (differing.length) {
-        process.stderr.write(
-          `[airtable-mcp] attached to the daemon already running at pid ${daemon.pid} (port ${daemon.port}); ` +
-          `it was started with a different configuration, and ITS settings apply, not this client's: ` +
-          differing.map((k) => `${k}=${theirs[k]} (you configured ${mine[k]})`).join(', ') +
-          `. Daemon configDir=${theirs.configDir ?? 'unknown'}. ` +
-          `To run under your own settings instead, set AIRTABLE_NO_DAEMON=1 for this client, ` +
-          `or stop the daemon (\`npx airtable-user-mcp daemon stop\`) and let it restart from your env.\n`
-        );
-      }
+      // fields (authMode, httpClient, sessionCache) for anyone who reads this later.
+      const mismatch = attachMismatchLine({ daemon });
+      if (mismatch) process.stderr.write(mismatch);
 
       const stdioTransport = new StdioServerTransport(process.stdin, process.stdout);
       // A daemon restart (the user or the extension restarting it after a settings
@@ -1804,7 +1786,7 @@ Note: "form title" is the view name itself — use rename_view to change it. "Fi
   {
     name: 'manage_daemon',
     description:
-      'Inspect and control the MCP daemon this server runs in. action="status" is the diagnostic to reach for FIRST when tools start failing: it reports whether a daemon is running and whether YOU are it, the transport, uptime, version/provenance, the tunnel URL, and — the part nothing else exposes — the live session state (sessionDead, the last circuit-breaker trip INCLUDING Airtable\'s own response body, and the browser/auth busy queue) and, in byo / direct-login mode, where the credentials come from (session.credentials: memory, environment, secret-store or plaintext-file, never a value). That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing. ' +
+      'Inspect and control the MCP daemon this server runs in. action="status" is the diagnostic to reach for FIRST when tools start failing: it reports whether a daemon is running and whether YOU are it, the transport, uptime, version/provenance, the tunnel URL, and — the part nothing else exposes — the live session state (sessionDead, the last circuit-breaker trip INCLUDING Airtable\'s own response body, and the browser/auth busy queue) and, in byo / direct-login mode, where the credentials come from (session.credentials: memory, environment, secret-store or plaintext-file, never a value). In direct-login mode session.loginBudget is the login state shared by every process on this machine and kept across restarts (failed attempts in the last hour, and any wait before the next attempt, such as one set by Airtable\'s bot protection), which session.login (this process\'s memory only) loses on a restart; session.sessionCache says whether the opt-in saved login session (AIRTABLE_SESSION_CACHE) is on, whether this process runs on a saved session or saved one after its login, and where it is kept. That is how you tell "daemon gone" from "session dead" from "browser busy" instead of guessing. ' +
       'action="doctor" is the interpreted version: ONE call that checks the lockfile, the daemon, the file a daemon starts from, the versions, a deliberate-stop marker, the daemon\'s configuration, whether credentials exist for the auth mode in effect (names the source, never a value) and the Airtable session, and returns for each check pass / warn / fail / skip with what to do about it. It is read-only and sends nothing to Airtable unless probe=true, which tests the login for real (in browser mode that can open a browser). ' +
       'Availability: status and doctor work in every tool profile; the control actions below need the "daemon" tool category (the full profile, or custom with it on). ' +
       'Control actions: start (idempotent; reuses a healthy daemon rather than starting a second one), restart, stop (writes a sentinel so the VS Code extension does not silently respawn it), tunnel_enable, tunnel_disable, token_rotate. ' +
@@ -2863,6 +2845,12 @@ const handlers = {
           const mod = await import('./login-budget.js');
           if (typeof mod.readLoginBudgetState !== 'function') throw new Error('the login budget state is not available in this build');
           return mod.readLoginBudgetState(opts);
+        },
+        // The pointer file of the opt-in saved session: one small file read, no OS tool, never the session.
+        readSessionCacheInfo: async (opts) => {
+          const mod = await import('./session-cache.js');
+          if (typeof mod.readSessionCacheInfo !== 'function') throw new Error('the session cache state is not available in this build');
+          return mod.readSessionCacheInfo(opts);
         },
       },
     );

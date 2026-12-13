@@ -15,7 +15,11 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...actual, execFileSync: execFileSyncMock };
 });
 
-const { showWarningMessage } = vi.hoisted(() => ({ showWarningMessage: vi.fn() }));
+const { showWarningMessage, mockConfig } = vi.hoisted(() => ({
+  showWarningMessage: vi.fn(),
+  // Settings a test sets (e.g. 'mcp.sessionCache'); an unset key falls through to the caller's default.
+  mockConfig: {} as Record<string, unknown>,
+}));
 
 // Mock vscode before importing modules that depend on it
 vi.mock('vscode', () => ({
@@ -27,7 +31,7 @@ vi.mock('vscode', () => ({
   // return the caller-supplied default so the base env stays at its defaults.
   workspace: {
     getConfiguration: vi.fn(() => ({
-      get: vi.fn((_key: string, defaultValue?: unknown) => defaultValue),
+      get: vi.fn((key: string, defaultValue?: unknown) => (key in mockConfig ? mockConfig[key] : defaultValue)),
     })),
   },
 }));
@@ -85,6 +89,29 @@ describe('DaemonManager.buildDaemonEnv', () => {
   it('injects AIRTABLE_BROWSER_IDLE_PARK_MS from browserIdleParkMinutes (default 30 → 1800000)', () => {
     const result = dm.buildDaemonEnv();
     expect(result.AIRTABLE_BROWSER_IDLE_PARK_MS).toBe(String(30 * 60_000));
+  });
+
+  describe('AIRTABLE_SESSION_CACHE (airtableFormula.mcp.sessionCache)', () => {
+    afterEach(() => { for (const k of Object.keys(mockConfig)) delete mockConfig[k]; });
+
+    it('is absent at the default, so an externally set variable still applies', () => {
+      expect('AIRTABLE_SESSION_CACHE' in dm.buildDaemonEnv()).toBe(false);
+    });
+
+    it("is absent when the setting is 'off'", () => {
+      mockConfig['mcp.sessionCache'] = 'off';
+      expect('AIRTABLE_SESSION_CACHE' in dm.buildDaemonEnv()).toBe(false);
+    });
+
+    it.each(['secret-store', 'file'])('is injected as %s', (value) => {
+      mockConfig['mcp.sessionCache'] = value;
+      expect(dm.buildDaemonEnv().AIRTABLE_SESSION_CACHE).toBe(value);
+    });
+
+    it('an unknown hand-edited value injects nothing', () => {
+      mockConfig['mcp.sessionCache'] = 'yes-please';
+      expect('AIRTABLE_SESSION_CACHE' in dm.buildDaemonEnv()).toBe(false);
+    });
   });
 });
 
@@ -1706,6 +1733,46 @@ describe('describeDaemonConfigMismatch (final-review finding 4)', () => {
       { authMode: 'direct-login', httpClient: 'fetch', version: '0.0.1', port: 9, configDir: '/x' }, editor,
     )).toEqual([]);
   });
+
+  describe('sessionCache', () => {
+    const cacheEditor = { authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'off' };
+    const health = (sessionCache: unknown) => ({ authMode: 'direct-login', httpClient: 'fetch', sessionCache });
+
+    it('equal -> no differences', () => {
+      expect(describeDaemonConfigMismatch(health('off'), cacheEditor)).toEqual([]);
+      expect(describeDaemonConfigMismatch(health('file'), { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+    });
+
+    it('differs in direct-login mode -> named, after the transport fields', () => {
+      expect(describeDaemonConfigMismatch(health('secret-store'), cacheEditor))
+        .toEqual(['sessionCache=secret-store (this editor: off)']);
+      expect(describeDaemonConfigMismatch({ ...health('file'), httpClient: 'impit' }, { ...cacheEditor, sessionCache: 'secret-store' }))
+        .toEqual(['httpClient=impit (this editor: fetch)', 'sessionCache=file (this editor: secret-store)']);
+    });
+
+    it('an older daemon that reports no sessionCache (or a non-string) is not a mismatch', () => {
+      expect(describeDaemonConfigMismatch({ authMode: 'direct-login', httpClient: 'fetch' }, { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+      expect(describeDaemonConfigMismatch(health(undefined), { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+      expect(describeDaemonConfigMismatch(health(null), { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+      expect(describeDaemonConfigMismatch(health(7), { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+      expect(describeDaemonConfigMismatch(health(''), { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+    });
+
+    it.each(['browser', 'byo'])('is not compared when the editor is in %s mode (the server ignores the switch there)', (authMode) => {
+      expect(describeDaemonConfigMismatch(
+        { authMode, httpClient: 'fetch', sessionCache: 'file' },
+        { authMode, httpClient: 'fetch', sessionCache: 'off' },
+      )).toEqual([]);
+    });
+
+    it('a caller that passes no sessionCache compares nothing about it', () => {
+      expect(describeDaemonConfigMismatch(health('file'), editor)).toEqual([]);
+    });
+
+    it('compares case-insensitively', () => {
+      expect(describeDaemonConfigMismatch(health('FILE'), { ...cacheEditor, sessionCache: 'file' })).toEqual([]);
+    });
+  });
 });
 
 describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
@@ -1779,6 +1846,63 @@ describe('DaemonManager.getDaemonHealth / takeConfigMismatchWarning', () => {
     const second = await dm.takeConfigMismatchWarning(editor);
     expect(second).toContain('authMode=browser (this editor: direct-login), httpClient=impit (this editor: fetch)');
     expect(await dm.takeConfigMismatchWarning(editor)).toBeNull();
+  });
+
+  it('warns about a differing sessionCache in direct-login mode, once per daemon, and names it', async () => {
+    health = { ok: true, uuid: 'uuid-1', authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'file' };
+    daemonReportsHealth();
+    writeLock();
+    const cacheEditor = { ...editor, sessionCache: 'off' };
+    const first = await dm.takeConfigMismatchWarning(cacheEditor);
+    expect(first).toBe(
+      "The shared Airtable MCP daemon was started by another app and is not using this editor's settings: " +
+      'sessionCache=file (this editor: off). Restart it to apply them. Restarting from this editor removes the login session that daemon saved.',
+    );
+    expect(await dm.takeConfigMismatchWarning(cacheEditor)).toBeNull();
+  });
+
+  it('adds the sentence about the saved session only when sessionCache differs and this editor has it off', async () => {
+    const SENTENCE = 'Restarting from this editor removes the login session that daemon saved.';
+    // editor off, daemon on: a restart from here starts a daemon that removes the saved session
+    health = { ok: true, uuid: 'uuid-1', authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'file' };
+    daemonReportsHealth();
+    writeLock();
+    expect(await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'off' })).toBe(
+      "The shared Airtable MCP daemon was started by another app and is not using this editor's settings: " +
+      `sessionCache=file (this editor: off). Restart it to apply them. ${SENTENCE}`,
+    );
+
+    // editor on, daemon off: the restart would turn the cache on, nothing is removed
+    health = { ok: true, uuid: 'uuid-2', authMode: 'direct-login', httpClient: 'fetch', sessionCache: 'off' };
+    writeLock('uuid-2');
+    const editorOn = await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'file' });
+    expect(editorOn).toContain('sessionCache=off (this editor: file)');
+    expect(editorOn).not.toContain(SENTENCE);
+
+    // another difference only, editor off and the daemon's cache off too: no sentence
+    health = { ok: true, uuid: 'uuid-3', authMode: 'browser', httpClient: 'fetch', sessionCache: 'off' };
+    writeLock('uuid-3');
+    const other = await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'off' });
+    expect(other).toContain('authMode=browser');
+    expect(other).not.toContain(SENTENCE);
+
+    // sessionCache differs together with another field, editor off: the sentence is there
+    health = { ok: true, uuid: 'uuid-4', authMode: 'direct-login', httpClient: 'impit', sessionCache: 'secret-store' };
+    writeLock('uuid-4');
+    const both = await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'off' });
+    expect(both).toContain('httpClient=impit (this editor: fetch), sessionCache=secret-store (this editor: off)');
+    expect(both?.endsWith(SENTENCE)).toBe(true);
+  });
+
+  it('says nothing about sessionCache for an older daemon, or when the editor is not in direct-login mode', async () => {
+    health = { ok: true, uuid: 'uuid-1', authMode: 'direct-login', httpClient: 'fetch' }; // no sessionCache field
+    daemonReportsHealth();
+    writeLock();
+    expect(await dm.takeConfigMismatchWarning({ ...editor, sessionCache: 'file' })).toBeNull();
+
+    health = { ok: true, uuid: 'uuid-2', authMode: 'byo', httpClient: 'fetch', sessionCache: 'file' };
+    writeLock('uuid-2');
+    expect(await dm.takeConfigMismatchWarning({ authMode: 'byo', httpClient: 'fetch', sessionCache: 'off' })).toBeNull();
   });
 
   it('stays quiet for a daemon that matches, and when none is running', async () => {

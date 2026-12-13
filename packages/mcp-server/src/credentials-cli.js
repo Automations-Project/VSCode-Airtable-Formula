@@ -22,6 +22,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { getHomeDir } from './paths.js';
+import { deleteCachedSession } from './session-cache.js';
 import {
   deleteSecureCredentials,
   describeSecureStore,
@@ -215,6 +216,9 @@ function resolveDeps(deps = {}) {
       write: writeSecureCredentials,
       delete: deleteSecureCredentials,
     },
+    // The saved login session (AIRTABLE_SESSION_CACHE) is a second item next to the credentials; removing
+    // the credentials removes it too, whatever the switch says (`force`: this is an explicit user action).
+    sessionCache: deps.sessionCache ?? { delete: deleteCachedSession },
     getDaemonStatus: deps.getDaemonStatus
       ?? (async (options) => (await import('./daemon/launcher.js')).getDaemonStatus(options)),
     daemonRequest: deps.daemonRequest
@@ -266,6 +270,23 @@ function firstLine(text, max = 200) {
 function describeError(error, scrub = (s) => s) {
   const code = error?.code ? `${error.code}: ` : '';
   return scrub(`${code}${firstLine(error?.message)}`);
+}
+
+/**
+ * Remove the saved login session. Resolves { removed, failure } where `failure` is a code, never a
+ * message. A store this machine does not have cannot hold one, so it is not a failure.
+ */
+async function removeSavedSession(d) {
+  try {
+    const result = await d.sessionCache.delete({ configDir: d.home, force: true });
+    const code = result?.error;
+    return {
+      removed: Boolean(result?.removed),
+      failure: code && code !== 'SECURE_STORE_UNAVAILABLE' ? String(code) : null,
+    };
+  } catch (error) {
+    return { removed: false, failure: error?.code === 'SECURE_STORE_UNAVAILABLE' ? null : (error?.code ? String(error.code) : 'FAILED') };
+  }
 }
 
 /** The daemon's own "error" text out of an adminRequest failure ("... (400): {"ok":false,"error":"..."}"). */
@@ -687,6 +708,13 @@ async function runClear(args, d) {
     exitCode = 1;
   }
 
+  const session = await removeSavedSession(d);
+  if (session.removed) writeOut(d, 'Removed the saved login session.\n');
+  if (session.failure) {
+    writeErr(d, `Could not remove the saved login session: ${session.failure}\n`);
+    exitCode = 1;
+  }
+
   const daemon = await healthyDaemon(d);
   if (daemon) {
     let reply = null;
@@ -721,18 +749,36 @@ async function runClear(args, d) {
  */
 export async function removeSavedCredentials(deps = {}) {
   const d = resolveDeps(deps);
+  let result;
   try {
     const removed = await d.secureStore.delete({ configDir: d.home });
     if (removed) {
       const store = await describeStore(d);
       writeOut(d, `Saved credentials removed from ${store.backend ?? 'the secret store'}.\n`);
     }
-    return { ok: true, removed: Boolean(removed) };
+    result = { ok: true, removed: Boolean(removed) };
   } catch (error) {
-    if (error?.code === 'SECURE_STORE_UNAVAILABLE') return { ok: true, removed: false };
-    writeOut(d, `Warning: the saved credentials could not be removed (${describeError(error)}). Run "npx airtable-user-mcp credentials clear" to retry.\n`);
-    return { ok: false, removed: false };
+    if (error?.code === 'SECURE_STORE_UNAVAILABLE') {
+      result = { ok: true, removed: false };
+    } else {
+      writeOut(d, `Warning: the saved credentials could not be removed (${describeError(error)}). Run "npx airtable-user-mcp credentials clear" to retry.\n`);
+      result = { ok: false, removed: false };
+    }
   }
+  // The saved login session is a second item: removed whatever happened above.
+  const session = await removeSessionForLogout(d);
+  return session.ok === false ? { ...result, ok: false } : result;
+}
+
+/** The saved login session, for `logout`: prints what it did; { ok: false } only when a copy may still be there. */
+async function removeSessionForLogout(d) {
+  const session = await removeSavedSession(d);
+  if (session.removed) writeOut(d, 'Saved login session removed.\n');
+  if (session.failure) {
+    writeOut(d, `Warning: the saved login session could not be removed (${session.failure}). Run "npx airtable-user-mcp credentials clear" to retry.\n`);
+    return { ok: false };
+  }
+  return {};
 }
 
 // ---------------------------------------------------------------------------

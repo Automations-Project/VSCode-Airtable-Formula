@@ -2,6 +2,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AirtableAuth } from '../src/auth.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 // The internal API shares Airtable's ~5 req/s-per-base limit; a burst answers 403/429. The auth
 // layer must BACK OFF and retry the SAME session (relaunching on a throttle 403 only fires more
 // page-load requests and amplifies the limit — the observed 403→relaunch→403 storm). Genuine auth

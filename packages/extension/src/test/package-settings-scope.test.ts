@@ -23,6 +23,7 @@ const MACHINE = [
   'airtableFormula.mcp.daemonPort',
   'airtableFormula.mcp.persistCredentials',
   'airtableFormula.mcp.serverPathOverride',
+  'airtableFormula.mcp.sessionCache',
 ];
 
 describe('package.json setting scopes', () => {
@@ -37,7 +38,7 @@ describe('package.json setting scopes', () => {
     expect(unscoped).toEqual([]);
   });
 
-  it('pins exactly the machine-scoped four', () => {
+  it('pins exactly the machine-scoped five', () => {
     const machine = guarded.filter(k => properties[k].scope === 'machine').sort();
     expect(machine).toEqual([...MACHINE].sort());
   });

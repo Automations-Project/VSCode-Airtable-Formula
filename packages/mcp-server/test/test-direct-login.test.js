@@ -230,6 +230,50 @@ describe('directLogin — Airtable bot protection (PerimeterX) on the HTML route
     });
   });
 
+  describe('the challenge advice fits the HTTP client in use (and never tells a model to retry)', () => {
+    let savedClient;
+    beforeEach(() => { savedClient = process.env.AIRTABLE_HTTP_CLIENT; });
+    afterEach(() => { if (savedClient === undefined) delete process.env.AIRTABLE_HTTP_CLIENT; else process.env.AIRTABLE_HTTP_CLIENT = savedClient; });
+    const challengeText = async () => {
+      const impit = makeFakeImpit([{ status: 403, body: CHALLENGE }]);
+      try { await directLogin({ ...CREDS, impitFactory: () => impit }); } catch (err) { return err; }
+      throw new Error('expected a challenge');
+    };
+
+    it('fetch client: offers impit, byo (with the real ways to supply a cookie) and browser', async () => {
+      delete process.env.AIRTABLE_HTTP_CLIENT;
+      const err = await challengeText();
+      assert.equal(err.loginFailureKind, 'challenged');
+      assert.equal(err.passwordSent, false);
+      assert.match(err.message, /^DIRECT_LOGIN_NO_CSRF: /);
+      assert.match(err.message, /Options: AIRTABLE_HTTP_CLIENT=impit \(Chrome TLS impersonation\)/);
+      assert.match(err.message, /AIRTABLE_AUTH_MODE=byo/);
+      assert.match(err.message, /already signed in to Airtable/);
+      assert.match(err.message, /editor extension/);
+      assert.match(err.message, /npx airtable-user-mcp credentials set --mode byo/);
+      assert.match(err.message, /AIRTABLE_COOKIE and AIRTABLE_CSRF/);
+      assert.match(err.message, /AIRTABLE_AUTH_MODE=browser/);
+      assert.match(err.message, /per network address and client/);
+      assert.match(err.message, /session\.loginBudget/);
+      assert.match(err.message, /restarting the server does not shorten the wait/);
+      assert.match(err.message, /Report this to the user; do not repeat the call\.$/);
+      assert.doesNotMatch(err.message, /retry/i);
+      assert.doesNotMatch(err.message, /credentials\.json|login\.json|plaintext/i);
+    });
+
+    it('impit client: says impit is already in use and does not offer it', async () => {
+      process.env.AIRTABLE_HTTP_CLIENT = 'impit';
+      const err = await challengeText();
+      assert.match(err.message, /AIRTABLE_HTTP_CLIENT=impit is already in use and did not get past the challenge/);
+      assert.doesNotMatch(err.message, /Options: AIRTABLE_HTTP_CLIENT=impit/);
+      assert.doesNotMatch(err.message, /Chrome TLS impersonation/);
+      assert.match(err.message, /AIRTABLE_AUTH_MODE=byo/);
+      assert.match(err.message, /AIRTABLE_AUTH_MODE=browser/);
+      assert.doesNotMatch(err.message, /retry/i);
+      assert.match(err.message, /Report this to the user/);
+    });
+  });
+
   it('a 200 page with no token keeps the plain "changed the login page" message (no bot-protection claim)', async () => {
     const impit = makeFakeImpit([{ status: 200, body: '<html><body>hello</body></html>' }]);
     await assert.rejects(() => directLogin({ ...CREDS, impitFactory: () => impit }), (err) => {

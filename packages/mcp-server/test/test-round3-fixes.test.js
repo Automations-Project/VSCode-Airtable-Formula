@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { AirtableAuth } from '../src/auth.js';
 import { AirtableClient } from '../src/client.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 /**
  * Regression tests for the Round 3 audit fixes.
  *

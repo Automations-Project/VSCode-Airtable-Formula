@@ -28,6 +28,9 @@ import {
 } from '../src/daemon/stop-sentinel.js';
 import { getTunnelSettingsPath } from '../src/daemon/tunnel-providers/index.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 // ─── helpers ──────────────────────────────────────────────────
 
 function tmp(label) {

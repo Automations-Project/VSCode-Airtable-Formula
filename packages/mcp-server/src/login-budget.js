@@ -10,12 +10,20 @@
  * it counts every failed attempt whose password was sent, of any kind. Time is the only
  * way out.
  *
- * `<configDir>/login-guard.json` = { "v": 1, "rejected": [<ms epoch>, ...], "notBefore": <ms epoch> | null }.
- *   rejected   when each failed attempt happened (key name kept so an existing file loads)
- *   notBefore  a persisted cooldown: a rate limit, a server error or a challenge in one
- *              process makes every process on this config dir wait, instead of each new
- *              process starting its own sequence
+ * `<configDir>/login-guard.json` = { "v": 1, "rejected": [<ms epoch>, ...], "notBefore": <ms epoch> | null,
+ *                                    "notBeforeKind": "challenged" | "transient" (only while notBefore is set) }.
+ *   rejected       when each failed password submission happened (key name kept so an existing file loads)
+ *   notBefore      a persisted cooldown: a rate limit, a server error or a challenge in one
+ *                  process makes every process on this config dir wait, instead of each new
+ *                  process starting its own sequence
+ *   notBeforeKind  WHY the wait exists, one word from a closed set, so a new process can say
+ *                  so. An older file without it loads as before (kind unknown = null).
  * It holds NO credential, no hash of one and no account id. Written atomically, mode 0o600.
+ *
+ * Two writers move notBefore, both only ever later: record() (a failed password submission:
+ * adds a timestamp to the hourly count) and setCooldown() (a wait with NO timestamp: a bot-
+ * protection challenge answered GET /login, so no password went out and nothing counts against
+ * the hour, but every process must still wait). There is no operation that clears either.
  *
  * Never in the way of a login that is allowed: an unreadable or malformed file counts as
  * empty, and a write that fails is ignored.
@@ -36,6 +44,9 @@ const FILE_NAME = 'login-guard.json';
 const MAX_LOG = 50;
 /** A notBefore further away than this is not ours (a corrupt or tampered file): ignore it. */
 const MAX_COOLDOWN_MS = 3 * 60 * 60_000;
+/** The only words notBeforeKind may hold: anything else is not stored and not read back. */
+const COOLDOWN_KINDS = new Set(['challenged', 'transient']);
+const cleanKind = (k) => (typeof k === 'string' && COOLDOWN_KINDS.has(k) ? k : null);
 
 export function budgetPath(configDir) {
   return path.join(configDir, FILE_NAME);
@@ -43,7 +54,7 @@ export function budgetPath(configDir) {
 
 const finite = (n) => typeof n === 'number' && Number.isFinite(n);
 
-/** The file-backed store: read() -> { rejected, notBefore } (empty on any problem), write(state). */
+/** The file-backed store: read() -> { rejected, notBefore, notBeforeKind } (empty on any problem), write(state). */
 function fileStore(configDir) {
   const file = budgetPath(configDir);
   return {
@@ -53,15 +64,24 @@ function fileStore(configDir) {
         if (!parsed || typeof parsed !== 'object' || parsed.v !== 1 || !Array.isArray(parsed.rejected)) {
           return { rejected: [], notBefore: null };
         }
-        return { rejected: parsed.rejected.filter(finite), notBefore: finite(parsed.notBefore) ? parsed.notBefore : null };
+        return {
+          rejected: parsed.rejected.filter(finite),
+          notBefore: finite(parsed.notBefore) ? parsed.notBefore : null,
+          notBeforeKind: cleanKind(parsed.notBeforeKind),
+        };
       } catch {
         return { rejected: [], notBefore: null };
       }
     },
-    write({ rejected, notBefore }) {
+    write({ rejected, notBefore, notBeforeKind }) {
       try {
         fs.mkdirSync(configDir, { recursive: true });
-        safeAtomicWriteFileSync(file, JSON.stringify({ v: 1, rejected, notBefore: notBefore ?? null }), { mode: 0o600 });
+        const kind = notBefore != null ? cleanKind(notBeforeKind) : null;
+        safeAtomicWriteFileSync(
+          file,
+          JSON.stringify({ v: 1, rejected, notBefore: notBefore ?? null, ...(kind ? { notBeforeKind: kind } : {}) }),
+          { mode: 0o600 },
+        );
       } catch { /* a budget that cannot be saved must never fail a login */ }
     },
   };
@@ -71,7 +91,7 @@ function fileStore(configDir) {
  * @param {object} opts
  * @param {string} [opts.configDir]  where login-guard.json lives
  * @param {() => number} [opts.now]
- * @param {{read(): {rejected: number[], notBefore: number|null}, write(state): void}} [opts.store]
+ * @param {{read(): {rejected: number[], notBefore: number|null, notBeforeKind?: string|null}, write(state): void}} [opts.store]
  *   tests pass memory
  */
 export function createLoginBudget({ configDir, now = Date.now, store = fileStore(configDir) } = {}) {
@@ -88,6 +108,17 @@ export function createLoginBudget({ configDir, now = Date.now, store = fileStore
     const nb = store.read().notBefore;
     return finite(nb) && nb > t && nb - t <= MAX_COOLDOWN_MS ? nb : null;
   };
+  /**
+   * The cooldown after moving it to `cooldownUntil` if that is later: { notBefore, notBeforeKind }.
+   * The kind belongs to whichever wait is the later one; with no later wait the standing one and
+   * its kind stay (a standing wait with no kind, from an older file, stays unlabelled).
+   */
+  const moved = (cooldownUntil, kind) => {
+    const standing = cooldown();
+    const wanted = finite(cooldownUntil) ? cooldownUntil : 0;
+    if (wanted > (standing ?? 0)) return { notBefore: wanted, notBeforeKind: cleanKind(kind) };
+    return { notBefore: standing, notBeforeKind: standing === null ? null : cleanKind(store.read().notBeforeKind) };
+  };
   return {
     /** Failed attempts inside the window. */
     count() {
@@ -102,16 +133,33 @@ export function createLoginBudget({ configDir, now = Date.now, store = fileStore
     notBefore() {
       return cooldown();
     },
+    /** Why the persisted cooldown exists ('challenged' | 'transient'), or null (no wait, or a file that predates the word). */
+    notBeforeKind() {
+      return cooldown() === null ? null : cleanKind(store.read().notBeforeKind);
+    },
     /**
      * An attempt failed with the password sent. `cooldownUntil` (ms epoch, optional) is the
-     * wait its failure kind imposes; the persisted notBefore only ever moves later.
+     * wait its failure kind imposes and `cooldownKind` why; the persisted notBefore only ever
+     * moves later.
      */
-    record({ cooldownUntil } = {}) {
-      const next = Math.max(cooldown() ?? 0, finite(cooldownUntil) ? cooldownUntil : 0);
+    record({ cooldownUntil, cooldownKind } = {}) {
+      const next = moved(cooldownUntil, cooldownKind);
       store.write({
         rejected: [...live(), now()].slice(-MAX_LOG),
-        notBefore: next > 0 ? next : null,
+        notBefore: next.notBefore > 0 ? next.notBefore : null,
+        notBeforeKind: next.notBefore > 0 ? next.notBeforeKind : null,
       });
+    },
+    /**
+     * A wait with no password submission behind it (a challenge on GET /login): moves the
+     * persisted notBefore later and adds NO timestamp, because the hourly count is "failed
+     * password submissions". Same guards as record(): only ever later; a value more than
+     * MAX_COOLDOWN_MS ahead is not trusted on read. Nothing clears it.
+     */
+    setCooldown({ cooldownUntil, kind } = {}) {
+      const next = moved(cooldownUntil, kind);
+      if (!(next.notBefore > 0)) return;
+      store.write({ rejected: live(), notBefore: next.notBefore, notBeforeKind: next.notBeforeKind });
     },
   };
 }
@@ -123,7 +171,7 @@ export function createLoginBudget({ configDir, now = Date.now, store = fileStore
  * @param {{configDir?: string, now?: number}} [opts]
  *   configDir defaults to the home dir; now is epoch milliseconds (a function returning that
  *   is accepted too) and defaults to Date.now()
- * @returns {{recentFailures: number, exhaustedUntil: string|null, notBefore: string|null}}
+ * @returns {{recentFailures: number, exhaustedUntil: string|null, notBefore: string|null, notBeforeKind: string|null}}
  */
 export function readLoginBudgetState({ configDir = getHomeDir(), now = Date.now() } = {}) {
   try {
@@ -135,8 +183,9 @@ export function readLoginBudgetState({ configDir = getHomeDir(), now = Date.now(
       recentFailures: budget.count(),
       exhaustedUntil: until === null ? null : new Date(until).toISOString(),
       notBefore: notBefore === null ? null : new Date(notBefore).toISOString(),
+      notBeforeKind: notBefore === null ? null : budget.notBeforeKind(),
     };
   } catch {
-    return { recentFailures: 0, exhaustedUntil: null, notBefore: null };
+    return { recentFailures: 0, exhaustedUntil: null, notBefore: null, notBeforeKind: null };
   }
 }

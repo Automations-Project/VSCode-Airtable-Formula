@@ -2,6 +2,129 @@
 
 ## [Unreleased]
 
+### Added — an opt-in cache of the login session for `direct-login` (2026-12-13)
+
+In `direct-login` mode every new server process logged in to Airtable again (an upgrade, a kill or a reboot is one
+login each), and Airtable's bot protection can challenge a machine that logs in often. **`AIRTABLE_SESSION_CACHE`**
+makes the server save the session after a login. A new process reuses the saved session when it can: the server must
+still be given the credentials (their e-mail is what the session is bound to), the secret store must be readable, and
+Airtable must still accept it. Otherwise it logs in as before. **It is off by default**: with it unset (or `off`) the
+server's operation (login, calls, `status`) stores, reads and starts nothing for it, and nothing about logging in
+changes. A daemon with the switch off checks at its start whether a session saved earlier is there and removes it, and
+`credentials clear` / `logout` remove it whatever the switch says. Only `direct-login` uses it; the other modes ignore it.
+
+- **Values.** `secret-store` (also `on`, `1`, `true`, `yes`): the operating system's secret store only (Windows DPAPI,
+  macOS Keychain, Linux Secret Service); on a machine without one nothing is saved, and one stderr line says so.
+  `file`: the secret store when the machine has one, and only when it has none, the private file
+  `session-cache.json` in the config directory, created with mode 0600 (Windows has no mode bits: the folder's
+  permissions apply). A store that exists but fails (a locked keyring) never falls back to the file: nothing is saved, and
+  `status` shows the reason code. In the file the session is stored unencrypted: keep `~/.airtable-user-mcp` out of
+  backups, cloud sync and dotfile repositories. Any other value counts as `off`.
+- **What is reused.** A saved session is used only when the switch allows its backend, it was created with the same
+  e-mail as the credentials this process would log in with, and one request to Airtable's JSON API (`getUserProperties`,
+  repeated once after an HTTP 403) answered 2xx. A session of another account, or one Airtable refuses (a 401, a
+  repeated 403, or any other 4xx except 408 and 429), is deleted and the server logs in. If that request gets no usable
+  answer (no network, a timeout, a rate limit, a server error, a redirect), the call fails with `SESSION_INVALID`, the
+  saved session is kept and no login is attempted; the text says that turning `AIRTABLE_SESSION_CACHE` off and
+  restarting the daemon removes the saved session. The check never changes the credentials a running call uses, and a
+  health check that gets no answer or a throttle (only a 401 or 403 counts as a refusal) does not throw a good saved
+  session away. `status` shows `restored` only when a saved session replaced what the process ran on. Reusing a saved
+  session is not a login: the login guard is not consulted for it. The text of the unchecked-session error carries no
+  response body: for an HTTP answer only its status; for no answer the transport's error text, with the Cookie header,
+  every cookie value of 8 characters or more, the csrf token and the e-mail (any case, also with `@` written `%40`)
+  replaced before the text is cut to length.
+- **What it does not change.** The login limits (five failed password submissions per rolling hour, the cooldowns and the
+  challenge wait in `login-guard.json`) are unchanged. Every login still goes through the hourly limit and any wait; a
+  saved session that Airtable still accepts keeps working during a wait, because using it is not a login. The saved
+  session is a cookie that gives access to the account until Airtable ends it, and any program running as the user can
+  read it, in the secret store as well as in the file. Removing the saved copy deletes it from this machine only; it
+  does not end the session at Airtable. There is no expiry kept locally: Airtable's answer to the check decides.
+- **What removes it.** `credentials clear`, `logout` and the daemon's `clear` push remove it whatever the switch says. A
+  daemon that does not use the cache (switch off, or an auth mode other than `direct-login`) removes a saved session
+  when it starts; a server with no daemon does not, so run `credentials clear` or `logout` after turning the switch off.
+  `manage_daemon` `status` says so (a note) when it finds a saved session while the cache is off. A `clear` push that
+  reaches the daemon also abandons a login or restore that is in flight (nothing of it is saved; a copy saved a moment
+  earlier is deleted); a normal credential push does not. When removing the plaintext file fails, that failure is the
+  one reported, also on a machine with no secret store.
+  The three removal commands call the store's delete whatever the switch says, so on macOS and Linux they can start the
+  keychain tool once even for a user who never used the feature; a machine with no secret store stays silent there and
+  a store that fails is reported (a code, no value). Leftover `session-cache.json.*.tmp` files of an interrupted save
+  (they can hold the session) are removed by the next save when older than a minute and by every removal.
+- **The variable must reach the daemon.** The switch is read by the process that starts the daemon. A daemon started by a
+  client or shell without `AIRTABLE_SESSION_CACHE` does not use the cache and removes the saved session at its start, so
+  set it in the server entry of every MCP client and in any shell command that starts the daemon (it is a switch, not
+  a secret; the extension's setting writes it only into the entries the extension itself creates and rewrites when the
+  setting changes). A client that attaches to a daemon that is already running does not change that daemon's switch:
+  its one-line attach warning names `sessionCache` (when the daemon reports it and runs in `direct-login` mode), and
+  the way out is to stop the daemon and start it with the variable set.
+- **How the file is read.** The private file is opened without following a symlink and without blocking on a FIFO
+  (`O_NOFOLLOW`, `O_NONBLOCK`, `O_NOCTTY`; each left out where the platform has none, as on Windows), and the checks (a regular file;
+  on POSIX the user's own, no group or other permission bits, at most 256 KiB) are made on that open descriptor before
+  anything is read, so what is checked is what is read.
+- **See it.** `manage_daemon` `action="status"` has `session.sessionCache` (null unless the mode is `direct-login`):
+  `mode`, `state` (`off`, `none`, `restored`, `saved` or `not-saved`), `reason` (a code, for `not-saved`), `backend` and
+  `savedAt` (only when it parses as a date) of the saved session and a one-sentence `note`. It reads this process's memory and one small file; it starts
+  no OS tool and holds no value, path or e-mail. `doctor`'s `session` check adds one sentence when this process runs on
+  a saved session or could not save one (its status and fix are unchanged). `/daemon/health` has a new field
+  `sessionCache`: the mode this daemon parsed from its environment.
+- **Not covered.** Two processes that save at the same time can interleave (the last rename wins; a lock file around
+  the save is the upgrade). The POSIX owner and permission checks of the file, and the macOS and Linux secret-store
+  slot, have been run by CI only. Tested against fakes only; nothing was run against a live Airtable account.
+
+### Fixed — direct-login: a request that got no answer no longer causes a login (2026-12-13)
+
+In `direct-login` mode a request that got no answer from Airtable (a timeout, a network error) used to make the server
+log in again, up to three times for one call. Frequent logins are what Airtable's bot protection challenges, and a
+request that got no answer says nothing about the session. Now the server checks the session it has with one request
+and logs in only when Airtable refuses that session (a 401, a repeated 403 or another 4xx other than 408 and 429); if
+the check is accepted the session is kept and the call is retried, and if the check gets no answer either, the call
+fails with `SESSION_INVALID: the request got no answer and the session could not be checked (…)`, the session is kept and
+no login is attempted. This applies whatever `AIRTABLE_SESSION_CACHE` says: with the cache on, the saved copy is no
+longer read after such a request (it is used when a process starts without a session, and after Airtable refuses the
+session in use), so a locked keyring no longer turns a lost request into a login. The login limits and waits are not
+touched.
+
+### Fixed — the daemon's port search no longer gives up after five browser-blocked ports (2026-12-13)
+
+`listenAvoidingBlockedPorts` retried an automatic port at most five times when the one it got was on the browser-blocked
+list. An operating system whose dynamic port range starts low (1024 to 15000 on one development machine) hands ports out
+in sequence, and the list holds five consecutive ports (6665 to 6669), so five blocked binds in a row can happen and the
+daemon then failed with "could not bind a usable (non-browser-blocked) port". It now tries ten.
+
+### Fixed — a login challenge now outlives a restart, shows in `manage_daemon status`, and its advice fits (2026-12-13)
+
+A user's machine was challenged by Airtable's bot protection on `GET /login` (the "Verify it's you" page, HTTP 403),
+with the `fetch` client and again with `AIRTABLE_HTTP_CLIENT=impit`. The first attempt was handled correctly
+(`DIRECT_LOGIN_NO_CSRF`, kind `challenged`, a 15 minute wait), and then three things went wrong. All three are fixed and
+tested against fakes; nothing was run against a live Airtable account, so the effect on the real challenge page (as
+opposed to a challenge page answered by a fake) is not verified.
+
+- **The wait survived only in the memory of one process.** The login guard saved a wait to `login-guard.json` only for
+  a failure that had sent the password, and a challenge on `GET /login` has not: after a daemon restart the new process
+  asked the challenged address for `/login` again at once. A challenge now saves its wait whether or not the password
+  went out, through a new operation of the login budget that moves `notBefore` later and adds **no** timestamp, so the
+  hourly count (failed password submissions) is unchanged. The file also keeps one word, `notBeforeKind`
+  (`challenged` or `transient`), saying why the wait exists (never a credential, hash or account id; an older file
+  without it loads as before). A new process refuses with `LOGIN_BACKOFF` before any request and, for a challenge, says that
+  Airtable's bot protection challenged a login attempt from this machine, when the next automatic attempt may be made,
+  that nothing was sent now and that restarting the server does not shorten the wait. Nothing clears the wait, and no
+  text promises that saving the credentials again lifts it. A transient failure before the password is still kept in
+  memory only.
+- **`manage_daemon` `action="status"` shows the persisted state** as `session.loginBudget` in `direct-login` mode (null
+  in the other modes): `recentFailures`, `exhaustedUntil`, `notBefore` and `notBeforeKind`, read from the file shared by
+  every process, so a restarted daemon no longer reports `session.login` as `ok` with no sign of a wait. It is one small
+  file read; it starts no OS tool and sends nothing. `doctor`'s `session` check names a challenge in its detail
+  (statuses unchanged) and gives the fix below.
+- **The advice fits the HTTP client.** The challenge error, the login guard's refusals and `doctor`'s fix now share one
+  text: Airtable decides this per network address and client; the server waits before it asks again (the time is in
+  `session.loginBudget`); restarting does not shorten the wait. With the `fetch` client the options are
+  `AIRTABLE_HTTP_CLIENT=impit`, `AIRTABLE_AUTH_MODE=byo` with the cookie of a signed-in browser (from the editor
+  extension, `npx airtable-user-mcp credentials set --mode byo`, or `AIRTABLE_COOKIE` / `AIRTABLE_CSRF` in the
+  environment of the process that runs the server) and `AIRTABLE_AUTH_MODE=browser`; with `impit` already in use the
+  text says so and offers only the other two. It no longer says "Retry"; it ends by telling the model to report to the
+  user. The same text now ends the `DIRECT_LOGIN_CHALLENGED` error (a challenge answering the password request), which
+  used to begin "Retry later". `doctor` and the guard name the credentials command without spelling a command line.
+
 ### Fixed — tool bugs found by a benchmark of every tool against a live base (2026-12-11)
 
 On 2026-12-11 every tool of 2.7.3 was run against a live Airtable base (the "benchmark"); it found ten bugs and

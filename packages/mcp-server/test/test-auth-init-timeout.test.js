@@ -2,6 +2,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AirtableAuth } from '../src/auth.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 // Regression: a hung browser (re)launch (launchPersistentContext on a locked/contended
 // .chrome-profile) must NOT block forever. Before _doInitBounded, init()/_recoverSession
 // awaited an unbounded _doInit(), so one hung relaunch froze the serialized request queue

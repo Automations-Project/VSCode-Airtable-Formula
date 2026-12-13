@@ -24,6 +24,9 @@ import { scrubbedEnv } from './scrub-env.js';
 import { keepEventLoopAlive } from './keep-alive.js';
 import { useRealPid } from './own-pid.js';
 
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
+
 // Real pids: this file signals and probes real processes.
 useRealPid();
 keepEventLoopAlive();

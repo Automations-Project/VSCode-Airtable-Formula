@@ -6,6 +6,55 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+### Added — the bundled MCP server can keep the login session across restarts, opt-in (2026-12-13)
+
+In `direct-login` mode every new server process logged in to Airtable again, and a machine that logs in often can be
+challenged by Airtable's bot protection. Setting `AIRTABLE_SESSION_CACHE` in the environment of the process that starts
+the daemon makes the server save the session after a login (`secret-store`: the operating system's secret store;
+`file`: the secret store, or a private file in the config directory when the machine has none). A new process reuses
+the saved session when it can: the server must still be given the credentials (their e-mail is what the session is bound
+to), the secret store must be readable, and Airtable must still accept it; otherwise it logs in as before. **Off by
+default**: the server's operation (login, calls, `status`) stores, reads and starts nothing for it. It does not change
+the login limits or a wait after a challenge (using a saved session is not a login). `credentials clear` and `logout`
+remove the saved session, and so does a daemon that starts without the switch or whose auth mode is not `direct-login`
+(so set the variable in every place that can start the daemon: each MCP client's server entry and any shell command that
+starts it; a client that attaches to a daemon that is already running does not change that daemon's switch).
+`manage_daemon` `status` shows it as `session.sessionCache` and `/daemon/health` reports the switch as `sessionCache`.
+Details, the exposure of a saved session and what is not covered are in `packages/mcp-server/CHANGELOG.md`. Tested
+against fakes only; not run against a live Airtable account.
+
+The extension has a matching setting, `airtableFormula.mcp.sessionCache` (`off` by default, `secret-store` or `file`;
+machine scope, so a repository cannot set it), shown in the dashboard's Settings tab as **Keep the login session**. When
+it is not `off` the editor passes `AIRTABLE_SESSION_CACHE` to the daemon and the stdio server it starts and writes it into
+the MCP entries it creates for other clients. A change rewrites the entries the extension itself wrote (entries written by
+hand are not touched, and a variable added by hand to an entry the extension wrote is replaced by the setting's value at
+that rewrite, so use the setting) and restarts a running daemon; turning it off removes the saved session the next time
+a daemon starts. The saved session is a cookie that any program running as your user can read. The editor warns once
+when a daemon that another app started has a different value (direct-login mode only; the warning says that restarting
+from the editor removes the saved session when the editor has the setting off), and never restarts it for that.
+Signing out also removes the saved session; the sign-out warning names it when it could not be removed.
+
+### Fixed — the bundled MCP server no longer logs in again after a request that got no answer (2026-12-13)
+
+In `direct-login` mode a request that got no answer from Airtable (a timeout, a network error) used to make the server
+log in again, up to three times for one call. Frequent logins are what Airtable's bot protection challenges. The server
+now checks the session it has with one request and logs in only when Airtable refuses that session; if that check gets
+no answer either, the call fails with `SESSION_INVALID: the request got no answer and the session could not be checked (…)`,
+the session is kept and no login is attempted. This applies whatever the session-cache switch says: with the cache on,
+the saved copy is no longer read after such a request. The login limits and waits are not touched.
+
+### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
+
+When Airtable's bot protection challenged `GET /login`, the bundled MCP server set a wait but kept it only in the memory
+of one process: a daemon restart forgot it and asked the challenged address for `/login` again at once, `manage_daemon`
+`status` gave no sign of it, and the error recommended `AIRTABLE_HTTP_CLIENT=impit` even when impit was already in use.
+The wait is now saved in `login-guard.json` (with one word saying why; it adds nothing to the hourly count of failed
+password submissions and nothing clears it), shared by every process and kept across restarts; `status` shows it as
+`session.loginBudget`; and the error, the login guard's refusals and `doctor`'s fix give one piece of advice that depends
+on the HTTP client in use (impit, or `AIRTABLE_AUTH_MODE=byo` with the cookie of an already signed-in browser, or
+`AIRTABLE_AUTH_MODE=browser`) and tell the model to report to the user instead of retrying. Details in
+`packages/mcp-server/CHANGELOG.md`. Tested against fakes only; not run against a live Airtable account.
+
 ### Fixed — tool bugs found by a benchmark of every MCP tool against a live base (2026-12-11)
 
 The bundled MCP server was fixed in these places (details, limits and reply shapes are in

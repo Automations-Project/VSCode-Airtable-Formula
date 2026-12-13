@@ -62,6 +62,7 @@ const completeDashboardState = {
       httpClient: 'fetch',
       useDaemon: true,
       persistCredentials: true,
+      sessionCache: 'off',
       browserIdleParkMinutes: 15,
     },
     ai: {
@@ -397,6 +398,9 @@ describe('parseWebviewMessage', () => {
       { key: 'mcp.persistCredentials', value: true },
       { key: 'mcp.authMode', value: 'direct-login' },
       { key: 'mcp.httpClient', value: 'impit' },
+      { key: 'mcp.sessionCache', value: 'off' },
+      { key: 'mcp.sessionCache', value: 'secret-store' },
+      { key: 'mcp.sessionCache', value: 'file' },
       { key: 'mcp.serverSource', value: 'npx' },
       { key: 'mcp.daemonPort', value: 65535 },
       { key: 'mcp.browserIdleParkMinutes', value: 525600 },
@@ -431,6 +435,10 @@ describe('parseWebviewMessage', () => {
     { key: 'mcp.category', category: 'unknown', value: true },
     { key: 'auth.autoRefresh', value: 1 },
     { key: 'mcp.persistCredentials', value: 'true' },
+    { key: 'mcp.sessionCache', value: 'on' },
+    { key: 'mcp.sessionCache', value: true },
+    { key: 'mcp.sessionCache', value: 'FILE' },
+    { key: 'mcp.sessionCache', value: undefined },
   ])('rejects invalid setting change $key', (change) => {
     expect(parseWebviewMessage({
       type: 'setting:change',
@@ -765,6 +773,37 @@ describe('parseExtensionMessage', () => {
       expect(parseExtensionMessage(withMcp({
         ...completeDashboardState.settings.mcp,
         persistCredentials: 'yes',
+      })).ok).toBe(false);
+    });
+  });
+
+  describe('mcp.sessionCache in the settings snapshot', () => {
+    const withMcp = (mcp: Record<string, unknown>) => ({
+      type: 'state:update',
+      payload: {
+        ...completeDashboardState,
+        settings: { ...completeDashboardState.settings, mcp },
+      },
+    });
+
+    it('accepts each of the three values', () => {
+      for (const sessionCache of ['off', 'secret-store', 'file']) {
+        expect(parseExtensionMessage(withMcp({
+          ...completeDashboardState.settings.mcp,
+          sessionCache,
+        })).ok).toBe(true);
+      }
+    });
+
+    it('rejects a snapshot without it: mcp keys are exact, so a missing field drops the whole update', () => {
+      const { sessionCache: _omitted, ...mcp } = completeDashboardState.settings.mcp;
+      expect(parseExtensionMessage(withMcp(mcp)).ok).toBe(false);
+    });
+
+    it.each(['on', 'secret_store', 'FILE', '', true, null])('rejects the value %j', (sessionCache) => {
+      expect(parseExtensionMessage(withMcp({
+        ...completeDashboardState.settings.mcp,
+        sessionCache,
       })).ok).toBe(false);
     });
   });

@@ -12,7 +12,11 @@ import {
 import { manageDaemon } from '../src/daemon/manage.js';
 import { GUARD_ERROR_CODES } from '../src/login-guard.js';
 import { readLoginBudgetState } from '../src/login-budget.js';
+import { challengeAdvice } from '../src/challenge-advice.js';
 import { keepEventLoopAlive } from './keep-alive.js';
+
+// A developer's shell must not be able to switch the saved-session cache on under a single-file run.
+delete process.env.AIRTABLE_SESSION_CACHE;
 
 keepEventLoopAlive();
 
@@ -409,8 +413,10 @@ describe('a challenge waits out its cooldown', () => {
     assert.equal(err.loginFailureKind, 'challenged');
     assert.equal(
       err.message,
-      "DIRECT_LOGIN_CHALLENGED: Airtable's bot protection answered the login request (status 403) instead of the application. Retry later, set AIRTABLE_HTTP_CLIENT=impit (Chrome TLS impersonation), or use AIRTABLE_AUTH_MODE=browser.",
+      "DIRECT_LOGIN_CHALLENGED: Airtable's bot protection answered the login request (status 403) instead of the application. " +
+      challengeAdvice('fetch'),
     );
+    assert.doesNotMatch(err.message, /retry/i);
     const before = airtable.requests.length;
     const retryAt = new Date(c.t + 15 * MINUTE).toISOString();
 
@@ -432,6 +438,46 @@ describe('a challenge waits out its cooldown', () => {
     c.advance(MINUTE);
     airtable.passwordReply = null;
     assert.equal(await outcome(auth), null);
+  });
+
+  it('a challenge on GET /login (no password sent) is waited out by a NEW process over the same config dir: no request, the hourly count stays 0', async () => {
+    const c = clock();
+    const airtable = makeAirtable(c);
+    const realFetch = airtable.fetch.bind(airtable);
+    let challenge = true;
+    airtable.fetch = async (url, options) => {
+      if (challenge && new URL(url).pathname === '/login') {
+        airtable.requests.push(`${options.method} /login`);
+        return response({ status: 403, body: '<html><h1>Verify it’s you</h1><div id="px-captcha"></div></html>' });
+      }
+      return realFetch(url, options);
+    };
+    const first = setup({ c, airtable });
+    push(GOOD);
+    const err = await outcome(first.auth);
+    assert.equal(err.code, 'DIRECT_LOGIN_NO_CSRF');
+    assert.equal(err.loginFailureKind, 'challenged');
+    assert.deepEqual(airtable.requests, ['GET /login']);
+    assert.equal(airtable.passwordPosts.length, 0);
+
+    // The daemon is restarted: a new AirtableAuth (empty memory) on the same config dir.
+    const second = setup({ c, airtable });
+    c.advance(MINUTE);
+    const refused = await outcome(second.auth);
+    assert.equal(refused.code, 'LOGIN_BACKOFF');
+    assert.match(refused.message, /bot protection challenged/);
+    assert.ok(refused.message.includes(new Date(1_700_000_000_000 + 15 * MINUTE).toISOString()));
+    assert.match(refused.message, /no request was sent now/);
+    assert.deepEqual(airtable.requests, ['GET /login'], 'the restarted process sent nothing to /login');
+    const shown = readLoginBudgetState({ configDir: tmpHome, now: c.now });
+    assert.equal(shown.recentFailures, 0);
+    assert.equal(shown.notBeforeKind, 'challenged');
+    assert.equal(shown.notBefore, new Date(1_700_000_000_000 + 15 * MINUTE).toISOString());
+
+    // After the wait a real attempt is made again (and works once the challenge is gone).
+    challenge = false;
+    c.advance(14 * MINUTE);
+    assert.equal(await outcome(second.auth), null);
   });
 
   it('a challenge BODY on the password POST is a challenge too (status 200)', async () => {
@@ -1366,7 +1412,7 @@ describe('the persisted budget is unconditional', () => {
     c.t = start + 60 * MINUTE - 1;
     assert.equal((await outcome(third.auth)).code, 'LOGIN_BUDGET_EXHAUSTED');
     assert.deepEqual(state(c), {
-      recentFailures: 5, exhaustedUntil: new Date(start + 60 * MINUTE).toISOString(), notBefore: null,
+      recentFailures: 5, exhaustedUntil: new Date(start + 60 * MINUTE).toISOString(), notBefore: null, notBeforeKind: null,
     });
     c.t = start + 60 * MINUTE;
     assert.equal(await outcome(third.auth), null, 'one slot is free again; the good password logs in');

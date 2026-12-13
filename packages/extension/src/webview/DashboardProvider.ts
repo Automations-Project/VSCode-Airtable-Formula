@@ -202,6 +202,7 @@ export type ConfigurationSideEffectKey =
   | 'mcp.serverSource'
   | 'mcp.authMode'
   | 'mcp.httpClient'
+  | 'mcp.sessionCache'
   | 'mcp.browserIdleParkMinutes'
   | 'mcp.persistCredentials'
   | 'debug.enabled'
@@ -269,7 +270,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       if (!dm || !mcp.useDaemon) return;
       // A daemon restarted onto the updated server makes the mismatch check moot (it matches by construction).
       if (await this._restartStaleDaemon(dm, mcp.serverSource)) return;
-      const message = await dm.takeConfigMismatchWarning({ authMode: mcp.authMode, httpClient: mcp.httpClient });
+      const message = await dm.takeConfigMismatchWarning({ authMode: mcp.authMode, httpClient: mcp.httpClient, sessionCache: mcp.sessionCache });
       if (!message) return;
       // Not awaited: the toast stays up until dismissed, and the callers chain more work behind us.
       void Promise.resolve(vscode.window.showWarningMessage(message, 'Restart daemon')).then(async (choice) => {
@@ -425,7 +426,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * Transport settings (authMode / httpClient / browserIdleParkMinutes) are injected
+   * Transport settings (authMode / httpClient / sessionCache / browserIdleParkMinutes) are injected
    * into the daemon env at spawn time (buildDaemonEnv / auto-config), so a running
    * daemon must be restarted for the change to take effect. Shared by the webview
    * setting:change handler AND extension.ts's onDidChangeConfiguration so settings.json
@@ -500,6 +501,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       case 'mcp.serverSource': return settings.mcp.serverSource;
       case 'mcp.authMode': return settings.mcp.authMode;
       case 'mcp.httpClient': return settings.mcp.httpClient;
+      case 'mcp.sessionCache': return settings.mcp.sessionCache;
       case 'mcp.browserIdleParkMinutes': return settings.mcp.browserIdleParkMinutes;
       case 'mcp.persistCredentials': return settings.mcp.persistCredentials;
       case 'debug.enabled': return settings.debug.enabled;
@@ -532,6 +534,14 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
         return;
       case 'mcp.serverSource':
         await this.rewriteConfiguredIdeMcpEntries();
+        return;
+      case 'mcp.sessionCache':
+        // Unlike mcp.httpClient, this key also rewrites the entries we wrote for other clients first: an entry
+        // written before the switch was turned on lacks AIRTABLE_SESSION_CACHE, and a client that starts the daemon
+        // from it starts it without the switch, and a daemon without the switch removes the saved session at its start.
+        // A failing client is reported and skipped (settleByClient), as for mcp.serverSource; it never stops the restart.
+        await this.rewriteConfiguredIdeMcpEntries();
+        await this.applyTransportSettingChange();
         return;
       case 'mcp.authMode':
       case 'mcp.httpClient':
@@ -1679,6 +1689,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
       case 'mcp.serverSource':
       case 'mcp.authMode':
       case 'mcp.httpClient':
+      case 'mcp.sessionCache':
       case 'mcp.browserIdleParkMinutes':
       case 'mcp.persistCredentials':
       case 'debug.enabled':
@@ -1796,6 +1807,7 @@ export class DashboardProvider implements vscode.WebviewViewProvider {
           httpClient:             settings.mcp.httpClient,
           useDaemon:              settings.mcp.useDaemon,
           persistCredentials:     settings.mcp.persistCredentials,
+          sessionCache:           settings.mcp.sessionCache,
           browserIdleParkMinutes: settings.mcp.browserIdleParkMinutes,
         },
         ai:      { autoInstallFiles: settings.ai.autoInstallFiles, installScope: settings.ai.installScope },

@@ -130,6 +130,8 @@ describe('clearStoredCredentialsOrWarn', () => {
     const text = showWarningMessage.mock.calls[0][0] as string;
     expect(text).toBe(STORED_COPY_WARNING);
     expect(text).toContain('may still exist');
+    // the bundled `credentials clear` also removes the saved login session and fails when that removal fails
+    expect(text).toContain('credentials kept in the operating system\'s secret store, or the saved login session');
     expect(text).toContain('npx airtable-user-mcp credentials clear');
   });
 });

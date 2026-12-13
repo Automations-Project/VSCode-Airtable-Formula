@@ -55,8 +55,7 @@ test('an unrelated fixed-port error is NOT swallowed as a fallback', async () =>
 
 test('exhausting every retry on a browser-blocked port throws a clear error (not a silent unbound return)', async () => {
   // Force the (in-practice-unreachable) case where every bind — including ephemeral — lands on a
-  // browser-blocked port. Ephemeral ports sit above the blocked range so this cannot really happen,
-  // but the loop must not fall through returning undefined with the server unbound: the caller then
+  // browser-blocked port. On a normal machine that cannot happen, but the loop must not fall through returning undefined with the server unbound: the caller then
   // reads getBoundPort() and throws the misleading "not listening". An explicit throw fails clearly.
   const s = new EventEmitter();
   s._bound = null;
@@ -68,4 +67,20 @@ test('exhausting every retry on a browser-blocked port throws a clear error (not
     () => listenAvoidingBlockedPorts(s, 0, '127.0.0.1'),
     /could not bind a usable/i,
   );
+});
+
+test('a run of consecutive browser-blocked ports (6665 to 6669, handed out in sequence by an OS with a low dynamic range) does not stop the search', async () => {
+  // FETCH_BLOCKED_PORTS holds five consecutive ports: 6665, 6666, 6667, 6668, 6669.
+  // An OS whose dynamic range starts low hands ports out in sequence, so five attempts in a row can all be blocked.
+  const sequence = [6665, 6666, 6667, 6668, 6669, 6700];
+  const s = new EventEmitter();
+  s._bound = null;
+  let i = 0;
+  s.listen = () => { queueMicrotask(() => { s._bound = sequence[i++]; s.emit('listening'); }); };
+  s.address = () => (s._bound == null ? null : { port: s._bound, address: '127.0.0.1', family: 'IPv4' });
+  s.close = (cb) => { s._bound = null; if (cb) queueMicrotask(cb); };
+
+  await listenAvoidingBlockedPorts(s, 0, '127.0.0.1'); // must NOT throw
+  assert.equal(s.address().port, 6700, 'bound to the first usable port after the blocked run');
+  assert.equal(i, 6);
 });

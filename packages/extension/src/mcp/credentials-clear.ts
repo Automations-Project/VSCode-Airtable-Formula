@@ -17,8 +17,8 @@ import { spawn } from 'child_process';
 export const CLEAR_TIMEOUT_MS = 20_000;
 
 export const STORED_COPY_WARNING =
-  'Could not remove the copy of your Airtable credentials kept in the operating system\'s secret store; '
-  + 'it may still exist. Run "npx airtable-user-mcp credentials clear" to remove it.';
+  'Could not remove the copy of your Airtable credentials kept in the operating system\'s secret store, or the saved login session; '
+  + 'one of them may still exist. Run "npx airtable-user-mcp credentials clear" to remove it.';
 
 export interface CredentialsClearTarget {
   /** The installed extension's root (its `dist/mcp/index.mjs` is the server entry). */

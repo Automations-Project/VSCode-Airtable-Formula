@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { existsSync, rmSync } from 'fs';
 import { spawn, execFileSync } from 'child_process';
-import { minutesToIdleParkMs } from '../settings.js';
+import { applySessionCacheEnv, minutesToIdleParkMs } from '../settings.js';
 import { writeTextAtomic } from '../auto-config/atomic-write.js';
 
 export interface DaemonStatus {
@@ -88,13 +88,18 @@ export interface StopResult {
  */
 export function describeDaemonConfigMismatch(
   health: Record<string, unknown> | null | undefined,
-  settings: { authMode: string; httpClient: string },
+  settings: { authMode: string; httpClient: string; sessionCache?: string },
 ): string[] {
   const out: string[] = [];
-  for (const key of ['authMode', 'httpClient'] as const) {
+  const keys: Array<'authMode' | 'httpClient' | 'sessionCache'> = ['authMode', 'httpClient'];
+  // The session cache only matters to direct-login (the server ignores the switch in the other modes), and
+  // an older daemon reports no sessionCache at all: neither case is a mismatch.
+  if (settings.authMode.toLowerCase() === 'direct-login' && typeof settings.sessionCache === 'string') keys.push('sessionCache');
+  for (const key of keys) {
     const reported = health?.[key];
-    if (typeof reported !== 'string' || reported === '') continue;
-    if (reported.toLowerCase() !== settings[key].toLowerCase()) out.push(`${key}=${reported} (this editor: ${settings[key]})`);
+    const editor = settings[key];
+    if (typeof reported !== 'string' || reported === '' || typeof editor !== 'string') continue;
+    if (reported.toLowerCase() !== editor.toLowerCase()) out.push(`${key}=${reported} (this editor: ${editor})`);
   }
   return out;
 }
@@ -222,7 +227,7 @@ export class DaemonManager implements vscode.Disposable {
 
   /**
    * The running daemon's own report (`GET /daemon/health`), or null when there is no healthy daemon
-   * or its answer is not a JSON object. Carries `authMode` / `httpClient`: what the daemon is
+   * or its answer is not a JSON object. Carries `authMode` / `httpClient` / `sessionCache`: what the daemon is
    * ACTUALLY running with, which is whatever environment the process that started it had.
    */
   async getDaemonHealth(): Promise<Record<string, unknown> | null> {
@@ -241,7 +246,7 @@ export class DaemonManager implements vscode.Disposable {
    * this editor has, or null. Returns it ONCE per daemon uuid. Never throws: it runs inside the
    * lockfile-watch chain. A daemon this editor (re)started matches by construction, so it stays quiet.
    */
-  async takeConfigMismatchWarning(settings: { authMode: string; httpClient: string }): Promise<string | null> {
+  async takeConfigMismatchWarning(settings: { authMode: string; httpClient: string; sessionCache?: string }): Promise<string | null> {
     try {
       const health = await this.getDaemonHealth();
       if (!health) return null;
@@ -250,7 +255,10 @@ export class DaemonManager implements vscode.Disposable {
       const uuid = typeof health.uuid === 'string' && health.uuid ? health.uuid : (this._status.uuid ?? 'unknown');
       if (uuid === this._lastMismatchWarnedUuid) return null;
       this._lastMismatchWarnedUuid = uuid;
-      return `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: ${diffs.join(', ')}. Restart it to apply them.`;
+      // A restart from here starts a daemon under this editor's settings; with the cache off there, that daemon removes
+      // the session the other one saved.
+      const removesSession = diffs.some(d => d.startsWith('sessionCache=')) && settings.sessionCache?.toLowerCase() === 'off';
+      return `The shared Airtable MCP daemon was started by another app and is not using this editor's settings: ${diffs.join(', ')}. Restart it to apply them.${removesSession ? ' Restarting from this editor removes the login session that daemon saved.' : ''}`;
     } catch (e) {
       console.warn('[DaemonManager] config mismatch check failed:', e instanceof Error ? e.message : 'unknown error');
       return null;
@@ -1611,12 +1619,13 @@ export class DaemonManager implements vscode.Disposable {
       // already real Node (the flag is ignored).
       ELECTRON_RUN_AS_NODE: '1',
     };
-    // Transport selection (airtableFormula.mcp.authMode / .httpClient). Only inject non-defaults
+    // Transport selection (airtableFormula.mcp.authMode / .httpClient / .sessionCache). Only inject non-defaults
     // so an externally-set env still applies when the setting is left at its default.
     const cfg = vscode.workspace.getConfiguration('airtableFormula');
     const authMode = cfg.get<string>('mcp.authMode', 'browser');
     if (authMode && authMode !== 'browser') env.AIRTABLE_AUTH_MODE = authMode;
     if (cfg.get<string>('mcp.httpClient', 'fetch') === 'impit') env.AIRTABLE_HTTP_CLIENT = 'impit';
+    applySessionCacheEnv(env, cfg.get<string>('mcp.sessionCache', 'off'));
     // Idle browser parking (minutes → ms). Always inject so the daemon matches
     // the dashboard setting even at the default (30). 0 disables parking.
     const idleMinutes = cfg.get<number>('mcp.browserIdleParkMinutes', 30);

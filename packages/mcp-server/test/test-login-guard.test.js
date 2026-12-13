@@ -15,6 +15,7 @@ import {
   TRANSIENT_SENT_BASE_MS,
   TRANSIENT_SENT_FACTOR,
 } from '../src/login-guard.js';
+import { challengeAdvice } from '../src/challenge-advice.js';
 import * as budgetModule from '../src/login-budget.js';
 import { createLoginBudget, readLoginBudgetState, BUDGET_MAX, BUDGET_WINDOW_MS, budgetPath } from '../src/login-budget.js';
 import fs from 'node:fs';
@@ -205,8 +206,10 @@ describe('LoginGuard — challenged', () => {
       v.error.message,
       'LOGIN_CHALLENGED: Airtable is challenging automated logins from this machine (DIRECT_LOGIN_CHALLENGED). ' +
       `Next automatic attempt after ${new Date(c.t + 15 * MINUTE).toISOString()}; no request was sent now. ` +
-      'Setting AIRTABLE_HTTP_CLIENT=impit or AIRTABLE_AUTH_MODE=browser may avoid the challenge.',
+      challengeAdvice(undefined, { command: false }),
     );
+    assert.match(v.error.message, /restarting the server does not shorten the wait/);
+    assert.doesNotMatch(v.error.message, /retry with/i);
   });
 
   it('the NO_CSRF challenge case is a challenge too', () => {
@@ -521,7 +524,7 @@ describe('LoginGuard + login budget: at most 5 failed password submissions per h
     assert.ok(v.error.message.includes(new Date(first + MINUTE + 60 * MINUTE).toISOString()));
   });
 
-  it('a failure BEFORE the password was sent (passwordSent: false) and a config failure spend nothing', () => {
+  it('a failure BEFORE the password was sent (passwordSent: false) and a config failure spend nothing (a challenge only persists its wait, see below)', () => {
     const c = clock();
     const { budget, store } = memoryBudget(c);
     const g = new LoginGuard({ now: c.now, budget });
@@ -529,10 +532,12 @@ describe('LoginGuard + login budget: at most 5 failed password submissions per h
       g.recordFailure(keyN(i), sent(failure('rejected', 'DIRECT_LOGIN_X'), false));
       g.recordFailure(keyN(i), sent(failure('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED'), false));
       g.recordFailure(keyN(i), transient());
-      g.recordFailure(keyN(i), sent(failure('challenged', 'DIRECT_LOGIN_NO_CSRF'), false));
       g.recordFailure(keyN(i), failure('config', 'DIRECT_LOGIN_IMPIT_MISSING'));
     }
     assert.deepEqual(store.state, { rejected: [], notBefore: null });
+    // A challenge before the password adds no timestamp either (the hourly count stays "failed password submissions").
+    g.recordFailure(keyN(99), sent(failure('challenged', 'DIRECT_LOGIN_NO_CSRF'), false));
+    assert.deepEqual(store.state.rejected, []);
   });
 
   it('a success does NOT give attempts back', () => {
@@ -647,7 +652,7 @@ describe('login-budget file: readLoginBudgetState and the stored shape', () => {
   it('is empty with no file, and with a corrupt or wrong-shaped one', () => {
     dir = mk();
     const c = clock();
-    const empty = { recentFailures: 0, exhaustedUntil: null, notBefore: null };
+    const empty = { recentFailures: 0, exhaustedUntil: null, notBefore: null, notBeforeKind: null };
     assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), empty);
     for (const junk of ['not json {{{', '[]', '{"v":2,"rejected":[1]}', '{"v":1,"rejected":"x"}', '{"v":1}']) {
       fs.writeFileSync(file(), junk);
@@ -662,15 +667,15 @@ describe('login-budget file: readLoginBudgetState and the stored shape', () => {
     const budget = createLoginBudget({ configDir: dir, now: c.now });
     const t0 = c.t;
     budget.record();
-    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), { recentFailures: 1, exhaustedUntil: null, notBefore: null });
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), { recentFailures: 1, exhaustedUntil: null, notBefore: null, notBeforeKind: null });
     c.advance(MINUTE);
     budget.record({ cooldownUntil: c.t + 15 * MINUTE });
     assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), {
-      recentFailures: 2, exhaustedUntil: null, notBefore: new Date(c.t + 15 * MINUTE).toISOString(),
+      recentFailures: 2, exhaustedUntil: null, notBefore: new Date(c.t + 15 * MINUTE).toISOString(), notBeforeKind: null,
     });
     for (let i = 0; i < 3; i++) { c.advance(MINUTE); budget.record(); }
     assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), {
-      recentFailures: 5, exhaustedUntil: new Date(t0 + 60 * MINUTE).toISOString(), notBefore: new Date(t0 + MINUTE + 15 * MINUTE).toISOString(),
+      recentFailures: 5, exhaustedUntil: new Date(t0 + 60 * MINUTE).toISOString(), notBefore: new Date(t0 + MINUTE + 15 * MINUTE).toISOString(), notBeforeKind: null,
     });
     // Time passes: the cooldown is over, then the window empties.
     c.t = t0 + 20 * MINUTE;
@@ -697,7 +702,7 @@ describe('login-budget file: readLoginBudgetState and the stored shape', () => {
     assert.ok(Number.isFinite(parsed.notBefore));
     if (process.platform !== 'win32') assert.equal(fs.statSync(file()).mode & 0o777, 0o600);
     fs.writeFileSync(file(), JSON.stringify({ v: 1, rejected: [c.t - MINUTE] }));
-    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), { recentFailures: 1, exhaustedUntil: null, notBefore: null });
+    assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), { recentFailures: 1, exhaustedUntil: null, notBefore: null, notBeforeKind: null });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -709,13 +714,13 @@ describe('login-budget file: readLoginBudgetState and the stored shape', () => {
     const before = fs.readFileSync(file(), 'utf8');
     const mtime = fs.statSync(file()).mtimeMs;
     const state = readLoginBudgetState({ configDir: dir, now: t + MINUTE });             // a NUMBER
-    assert.deepEqual(state, { recentFailures: 1, exhaustedUntil: null, notBefore: new Date(t + 10 * MINUTE).toISOString() });
+    assert.deepEqual(state, { recentFailures: 1, exhaustedUntil: null, notBefore: new Date(t + 10 * MINUTE).toISOString(), notBeforeKind: null });
     assert.equal(readLoginBudgetState({ configDir: dir, now: t + 11 * MINUTE }).notBefore, null, 'a past cooldown is null');
     assert.equal(fs.readFileSync(file(), 'utf8'), before);
     assert.equal(fs.statSync(file()).mtimeMs, mtime);
     // No file, no directory, garbage arguments: the empty state, and nothing is created.
     const missing = path.join(dir, 'does', 'not', 'exist');
-    assert.deepEqual(readLoginBudgetState({ configDir: missing, now: t }), { recentFailures: 0, exhaustedUntil: null, notBefore: null });
+    assert.deepEqual(readLoginBudgetState({ configDir: missing, now: t }), { recentFailures: 0, exhaustedUntil: null, notBefore: null, notBeforeKind: null });
     assert.equal(fs.existsSync(missing), false);
     assert.doesNotThrow(() => readLoginBudgetState({ configDir: dir, now: 'garbage' }));
     assert.doesNotThrow(() => readLoginBudgetState({ configDir: dir }));
@@ -786,5 +791,170 @@ describe('LoginGuard.describe()', () => {
     assert.ok(!text.includes(key), 'no key');
     for (const secret of Object.values(creds)) assert.ok(!text.includes(secret), 'no credential');
     assert.deepEqual(Object.keys(g.describe()).sort(), ['failures', 'lastAt', 'lastCode', 'retryAt', 'state']);
+  });
+});
+
+// ─── a challenge always persists its wait (task G1) ──────────
+
+describe('a bot-protection challenge persists its wait whether or not the password went out', () => {
+  const noCsrf = () => sent(failure('challenged', 'DIRECT_LOGIN_NO_CSRF', 'DIRECT_LOGIN_NO_CSRF: Airtable\'s bot protection answered GET /login with a challenge page.'), false);
+  const keyN = (i) => credentialKey({ email: `u${i}@example.test`, password: 'x' });
+
+  it('REPRODUCTION: a challenge on GET /login (no password sent) is honoured by a NEW process, with the challenged wording, and the hourly count stays 0', () => {
+    const c = clock();
+    const first = memoryBudget(c);
+    new LoginGuard({ now: c.now, budget: first.budget }).recordFailure(KEY, noCsrf());
+    assert.equal(first.store.state.notBefore, c.t + 15 * MINUTE, 'the wait is persisted');
+    assert.deepEqual(first.store.state.rejected, [], 'no timestamp: nothing was sent that counts');
+
+    // A restarted daemon: a new guard (empty memory) over the same store.
+    const g2 = new LoginGuard({ now: c.now, budget: createLoginBudget({ now: c.now, store: first.store }) });
+    const v = g2.check(OTHER);
+    assert.equal(v.allowed, false);
+    assert.equal(v.error.code, 'LOGIN_BACKOFF');
+    const until = new Date(c.t + 15 * MINUTE).toISOString();
+    assert.match(v.error.message, /bot protection/);
+    assert.match(v.error.message, /challenged/);
+    assert.ok(v.error.message.includes(until), 'names when the next automatic attempt may be made');
+    assert.match(v.error.message, /no request was sent now/);
+    assert.match(v.error.message, /restarting the server does not shorten the wait/i);
+    assert.doesNotMatch(v.error.message, /retry with|saving the credentials|save the credentials again/i);
+    assert.equal(createLoginBudget({ now: c.now, store: first.store }).count(), 0, 'the hourly count is still 0');
+    c.advance(15 * MINUTE);
+    assert.deepEqual(g2.check(OTHER), { allowed: true });
+  });
+
+  it('a challenge WITH the password sent: count +1, wait persisted, kind stored', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    new LoginGuard({ now: c.now, budget }).recordFailure(KEY, challenged());
+    assert.equal(store.state.rejected.length, 1);
+    assert.equal(store.state.notBefore, c.t + 15 * MINUTE);
+    assert.equal(store.state.notBeforeKind, 'challenged');
+    assert.equal(budget.notBeforeKind(), 'challenged');
+  });
+
+  it('a transient failure BEFORE the password stays in memory only; one after it persists with its own kind', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    g.recordFailure(KEY, transient());
+    assert.deepEqual(store.state, { rejected: [], notBefore: null });
+    g.recordFailure(OTHER, transientSent());
+    assert.equal(store.state.notBefore, c.t + 30 * SECOND);
+    assert.equal(store.state.notBeforeKind, 'transient');
+  });
+
+  it('rejected and blocked failures before the password still persist nothing', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    g.recordFailure(keyN(1), sent(failure('rejected', 'DIRECT_LOGIN_X'), false));
+    g.recordFailure(keyN(2), sent(failure('blocked', 'DIRECT_LOGIN_SSO_UNSUPPORTED'), false));
+    assert.deepEqual(store.state, { rejected: [], notBefore: null });
+  });
+
+  it('a latched challenge before the password persists the longest wait; the kind follows the later wait', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    g.recordFailure(keyN(1), transientSent());               // +30 s, transient
+    assert.equal(store.state.notBeforeKind, 'transient');
+    g.recordFailure(keyN(2), noCsrf());                      // +15 min: later, so challenged wins
+    assert.equal(store.state.notBeforeKind, 'challenged');
+    const long = store.state.notBefore;
+    g.recordFailure(keyN(3), transientSent());               // +30 s: must not shorten it or change its kind
+    assert.equal(store.state.notBefore, long);
+    assert.equal(store.state.notBeforeKind, 'challenged');
+    const counted = store.state.rejected.length;               // the two transient failures above sent the password
+    for (let i = 0; i < 5; i++) g.recordFailure(keyN(50), noCsrf());
+    assert.equal(store.state.rejected.length, counted, 'challenges before the password add no timestamp');
+  });
+
+  it('the guard texts for a challenged wait never promise that saving credentials lifts it and never tell a model to retry', () => {
+    const c = clock();
+    const { budget } = memoryBudget(c);
+    const g = new LoginGuard({ now: c.now, budget });
+    g.recordFailure(KEY, noCsrf());
+    const inMemory = g.check(KEY).error.message;
+    const persisted = new LoginGuard({ now: c.now, budget }).check(OTHER).error.message;
+    for (const m of [inMemory, persisted]) {
+      assert.doesNotMatch(m, /retry with|retry (now|again)|saving|save (them|the credentials)/i, m);
+    }
+  });
+});
+
+describe('login budget: the cooldown-only operation and the kind word', () => {
+  it('setCooldown moves notBefore later only, adds no timestamp, and has no counterpart that clears', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    budget.setCooldown({ cooldownUntil: c.t + 10 * MINUTE, kind: 'challenged' });
+    assert.deepEqual(store.state, { rejected: [], notBefore: c.t + 10 * MINUTE, notBeforeKind: 'challenged' });
+    budget.setCooldown({ cooldownUntil: c.t + 5 * MINUTE, kind: 'transient' });   // earlier: ignored
+    assert.deepEqual(store.state, { rejected: [], notBefore: c.t + 10 * MINUTE, notBeforeKind: 'challenged' });
+    budget.setCooldown({ cooldownUntil: c.t + 20 * MINUTE, kind: 'transient' });  // later: wins, with its kind
+    assert.deepEqual(store.state, { rejected: [], notBefore: c.t + 20 * MINUTE, notBeforeKind: 'transient' });
+    budget.setCooldown({});                                                        // nothing to move
+    budget.setCooldown({ cooldownUntil: NaN, kind: 'challenged' });
+    assert.equal(store.state.notBefore, c.t + 20 * MINUTE);
+    assert.equal(budget.count(), 0);
+    assert.equal(budgetModule.clearLoginBudget, undefined);
+    assert.equal(budget.clear, undefined);
+  });
+
+  it('record() keeps a standing wait and its kind when it has no later one; an unknown kind word is not stored', () => {
+    const c = clock();
+    const { budget, store } = memoryBudget(c);
+    budget.setCooldown({ cooldownUntil: c.t + 10 * MINUTE, kind: 'challenged' });
+    budget.record();
+    assert.equal(store.state.notBefore, c.t + 10 * MINUTE);
+    assert.equal(store.state.notBeforeKind, 'challenged');
+    assert.equal(store.state.rejected.length, 1);
+    const other = memoryBudget(c);
+    other.budget.setCooldown({ cooldownUntil: c.t + MINUTE, kind: 'anything\nelse with a secret' });
+    assert.equal(other.store.state.notBefore, c.t + MINUTE);
+    assert.ok(!('notBeforeKind' in other.store.state) || other.store.state.notBeforeKind == null);
+  });
+
+  it('a notBefore more than 3 h ahead is not trusted, and neither is its kind; an expired wait has no kind', () => {
+    const c = clock();
+    const { budget } = memoryBudget(c, { state: { rejected: [], notBefore: c.t + 4 * 60 * MINUTE, notBeforeKind: 'challenged' }, read() { return this.state; }, write(n) { this.state = n; } });
+    assert.equal(budget.notBefore(), null);
+    assert.equal(budget.notBeforeKind(), null);
+    const ok = memoryBudget(c, { state: { rejected: [], notBefore: c.t + MINUTE, notBeforeKind: 'challenged' }, read() { return this.state; }, write(n) { this.state = n; } });
+    assert.equal(ok.budget.notBeforeKind(), 'challenged');
+    c.advance(MINUTE);
+    assert.equal(ok.budget.notBeforeKind(), null);
+  });
+
+  it('file: the kind is one word next to notBefore; an old file without it loads; readLoginBudgetState returns it', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'at-budget-'));
+    try {
+      const c = clock();
+      const file = budgetPath(dir);
+      const budget = createLoginBudget({ configDir: dir, now: c.now });
+      budget.setCooldown({ cooldownUntil: c.t + 15 * MINUTE, kind: 'challenged' });
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.deepEqual(Object.keys(parsed).sort(), ['notBefore', 'notBeforeKind', 'rejected', 'v']);
+      assert.equal(parsed.notBeforeKind, 'challenged');
+      assert.deepEqual(parsed.rejected, []);
+      assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), {
+        recentFailures: 0, exhaustedUntil: null, notBefore: new Date(c.t + 15 * MINUTE).toISOString(), notBeforeKind: 'challenged',
+      });
+      fs.writeFileSync(file, JSON.stringify({ v: 1, rejected: [], notBefore: c.t + MINUTE }));      // an old file
+      assert.deepEqual(readLoginBudgetState({ configDir: dir, now: c.now }), {
+        recentFailures: 0, exhaustedUntil: null, notBefore: new Date(c.t + MINUTE).toISOString(), notBeforeKind: null,
+      });
+      assert.equal(createLoginBudget({ configDir: dir, now: c.now }).notBefore(), c.t + MINUTE);
+      fs.writeFileSync(file, JSON.stringify({ v: 1, rejected: [], notBefore: c.t + MINUTE, notBeforeKind: { x: 1 } }));
+      assert.equal(readLoginBudgetState({ configDir: dir, now: c.now }).notBeforeKind, null, 'only a known word is read back');
+      // No wait: null kind.
+      fs.writeFileSync(file, JSON.stringify({ v: 1, rejected: [c.t - MINUTE], notBefore: null, notBeforeKind: 'challenged' }));
+      assert.equal(readLoginBudgetState({ configDir: dir, now: c.now }).notBeforeKind, null);
+      // The empty state carries the key too.
+      assert.deepEqual(readLoginBudgetState({ configDir: path.join(dir, 'missing'), now: c.now }), { recentFailures: 0, exhaustedUntil: null, notBefore: null, notBeforeKind: null });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

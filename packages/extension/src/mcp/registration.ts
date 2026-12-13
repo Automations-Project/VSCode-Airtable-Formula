@@ -5,7 +5,7 @@ import { MCP_PROVIDER_ID, MCP_SERVER_LABEL } from '../constants.js';
 import { getBundledServerPath } from './server-path.js';
 import type { AuthManager } from './auth-manager.js';
 import type { DaemonManager } from './daemon-manager.js';
-import { getSettings, minutesToIdleParkMs } from '../settings.js';
+import { applySessionCacheEnv, getSettings, minutesToIdleParkMs } from '../settings.js';
 
 type McpCtor = new (...args: unknown[]) => unknown;
 
@@ -141,7 +141,7 @@ export function registerMcpProvider(
             env.AIRTABLE_DEBUG_VERBOSE = '1';
           }
 
-          // Transport selection (airtableFormula.mcp.authMode / .httpClient). Only inject
+          // Transport selection (airtableFormula.mcp.authMode / .httpClient / .sessionCache). Only inject
           // non-defaults so an externally-set env still applies at the default.
           if (settings.mcp.authMode && settings.mcp.authMode !== 'browser') {
             env.AIRTABLE_AUTH_MODE = settings.mcp.authMode;
@@ -149,6 +149,7 @@ export function registerMcpProvider(
           if (settings.mcp.httpClient === 'impit') {
             env.AIRTABLE_HTTP_CLIENT = 'impit';
           }
+          applySessionCacheEnv(env, settings.mcp.sessionCache);
           env.AIRTABLE_BROWSER_IDLE_PARK_MS = String(minutesToIdleParkMs(settings.mcp.browserIdleParkMinutes));
 
           // Pass stored credentials so MCP server can auto-recover sessions.

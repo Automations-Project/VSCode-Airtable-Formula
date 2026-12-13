@@ -162,6 +162,9 @@ export interface ToolProfileSnapshot {
   categories:     ToolCategories;
 }
 
+/** airtableFormula.mcp.sessionCache: whether the server keeps the Airtable login session (direct-login only). */
+export type SessionCacheMode = 'off' | 'secret-store' | 'file';
+
 export interface SettingsSnapshot {
   mcp:     {
     autoConfigureOnInstall: boolean;
@@ -173,6 +176,7 @@ export interface SettingsSnapshot {
     httpClient:             'fetch' | 'impit';
     useDaemon:              boolean;
     persistCredentials:     boolean;
+    sessionCache:           SessionCacheMode;
     browserIdleParkMinutes: number;
   };
   ai:      { autoInstallFiles: boolean; installScope: SkillScope };
