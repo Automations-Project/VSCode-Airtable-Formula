@@ -584,7 +584,7 @@ export class AirtableAuth {
     for (const secret of secrets.sort((a, b) => b.length - a.length)) text = text.split(secret).join('[redacted]');
     const email = typeof session?.email === 'string' ? session.email : '';
     if (email) {
-      const pattern = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('@', '(?:@|%40)');
+      const pattern = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('@', '(?:@|%40)');
       text = text.replace(new RegExp(pattern, 'gi'), '[redacted]');
     }
     return `airtable.com could not be reached, a network/TLS/proxy failure and not an expired login: ${text.substring(0, 200) || '(no error text)'}`;

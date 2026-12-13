@@ -763,7 +763,7 @@ describe('nothing secret is returned in an error either (M6c / I-1)', () => {
     assert.ok(!leaksWindow(all, HEADER), 'the header leaked');
     assert.ok(!leaksWindow(all, CSRF_TOKEN), 'the csrf token leaked');
     assert.ok(!all.includes(CSRF_TOKEN));
-    for (const spelling of [EMAIL, EMAIL_NORM, EMAIL_NORM.replace('@', '%40'), EMAIL.replace('@', '%40')]) {
+    for (const spelling of [EMAIL, EMAIL_NORM, EMAIL_NORM.replaceAll('@', '%40'), EMAIL.replaceAll('@', '%40')]) {
       assert.ok(!leaksWindow(all, spelling, true), `the e-mail leaked as ${spelling}`);
     }
   }
@@ -781,7 +781,7 @@ describe('nothing secret is returned in an error either (M6c / I-1)', () => {
   });
 
   it('no answer: an error text that echoes the e-mail with the @ written as %40 (any case), and the csrf token', async () => {
-    const { all } = await runWith(() => ({ status: 0, body: '', error: `lookup failed for ${EMAIL.replace('@', '%40')} and ${EMAIL_NORM.replace('@', '%40')} csrf=${CSRF_TOKEN}` }));
+    const { all } = await runWith(() => ({ status: 0, body: '', error: `lookup failed for ${EMAIL.replaceAll('@', '%40')} and ${EMAIL_NORM.replaceAll('@', '%40')} csrf=${CSRF_TOKEN}` }));
     assertClean(all);
   });
 
