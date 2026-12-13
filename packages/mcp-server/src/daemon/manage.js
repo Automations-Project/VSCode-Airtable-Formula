@@ -193,6 +193,8 @@ async function buildStatus(state, origin, deps) {
   // on this config dir and kept across restarts, so it still shows a wait that this process's own
   // memory (`session.login`) lost. Times and one word; no OS tool, nothing sent to Airtable.
   const loginBudget = await readLoginBudgetForStatus(configDir, env, deps);
+  // The opt-in saved login session (direct-login only): this process's memory plus one small file read.
+  const sessionCache = await readSessionCacheForStatus(configDir, env, auth, deps);
 
   const out = {
     action: 'status',
@@ -247,6 +249,10 @@ async function buildStatus(state, origin, deps) {
       // The same, as persisted: { recentFailures, exhaustedUntil, notBefore, notBeforeKind }. Shared by
       // every process on this config dir and kept across restarts. null in the other modes.
       loginBudget,
+      // The opt-in saved session (AIRTABLE_SESSION_CACHE, direct-login only; null in the other modes):
+      // { mode, state, reason, backend, savedAt, note }. mode/state/reason are this process's memory,
+      // backend/savedAt come from one small file read. No value, path, e-mail or account id.
+      sessionCache,
       // When a latched breaker will let one probe call through (ISO), else null.
       breakerRetryAt: safe(() => auth?.getBreakerRetryAt?.() ?? null, null),
       // Where this process's credentials come from, from facts that cost no OS tool (see
@@ -298,6 +304,64 @@ async function readLoginBudgetForStatus(configDir, env, deps) {
   } catch {
     return null;
   }
+}
+
+const SESSION_CACHE_FILE_HINT = ' This machine has no secret store; AIRTABLE_SESSION_CACHE=file allows a private file instead.';
+
+/** A reason code is upper-case words; anything else is not echoed. */
+function reasonCode(reason) {
+  return typeof reason === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(reason) ? reason : 'UNKNOWN';
+}
+
+/** The sentence `status` gives for each state of the cache; also the base of what `doctor` says. Plain words, no value. */
+function sessionCacheNote({ mode, state, reason }) {
+  switch (state) {
+    case 'off':
+      return 'The session cache is off: each new server process logs in again.';
+    case 'none':
+      return 'The session cache is on; this process has not restored or saved a session yet.';
+    case 'restored':
+      return 'This process runs on a saved session and made no login for it.';
+    case 'saved':
+      return 'This process logged in and saved the session for the next process.';
+    case 'not-saved': {
+      const code = reasonCode(reason);
+      return `This process logged in, but the session was not saved (${code}).${code === 'SECURE_STORE_UNAVAILABLE' && mode === 'secret-store' ? SESSION_CACHE_FILE_HINT : ''}`;
+    }
+    default:
+      return 'The state of the session cache is not known.';
+  }
+}
+
+/**
+ * `session.sessionCache`: null unless the auth mode is direct-login. mode/state/reason come from the auth
+ * object's memory (getSessionCacheState), backend/savedAt from ONE injected read of the pointer file
+ * (readSessionCacheInfo: no OS tool, never the session). A missing or failing reader leaves backend and
+ * savedAt null; a missing or failing auth state makes the whole field null.
+ */
+async function readSessionCacheForStatus(configDir, env, auth, deps) {
+  if (String(env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase() !== 'direct-login') return null;
+  const cache = safe(() => auth?.getSessionCacheState?.() ?? null, null);
+  if (!cache || typeof cache !== 'object') return null;
+  let info = null;
+  if (typeof deps.readSessionCacheInfo === 'function') {
+    try {
+      info = await deps.readSessionCacheInfo({ configDir });
+    } catch {
+      info = null;
+    }
+  }
+  const state = String(cache.state ?? 'none');
+  const reason = cache.reason == null ? null : reasonCode(cache.reason);
+  const mode = String(cache.mode ?? 'off');
+  return {
+    mode,
+    state,
+    reason,
+    backend: info?.backend === 'secret-store' || info?.backend === 'file' ? info.backend : null,
+    savedAt: typeof info?.savedAt === 'string' ? info.savedAt : null,
+    note: sessionCacheNote({ mode, state, reason }),
+  };
 }
 
 function safe(fn, fallback) {
@@ -1172,6 +1236,19 @@ async function checkSession(ctx) {
     }
   }
 
+  // The saved-session cache (direct-login only): one sentence when this process runs on a saved session
+  // or a login's session was not saved. Memory only; it changes no status and adds no fix.
+  let cacheNote = '';
+  if (authMode === 'direct-login') {
+    const cache = safe(() => auth.getSessionCacheState?.() ?? null, null);
+    if (cache?.state === 'restored') {
+      cacheNote = ' This process runs on a saved session and made no login.';
+    } else if (cache?.state === 'not-saved') {
+      const code = reasonCode(cache.reason);
+      cacheNote = ` The login session was not saved (${code}).${code === 'SECURE_STORE_UNAVAILABLE' && cache.mode === 'secret-store' ? SESSION_CACHE_FILE_HINT : ''}`;
+    }
+  }
+
   // Only because the caller asked: this sends a request to Airtable (and in browser mode can open a browser).
   if (probe) {
     const result = await auth.checkSessionHealth();
@@ -1185,12 +1262,12 @@ async function checkSession(ctx) {
         });
   }
 
-  if (parts.length === 0) return { status: 'skip', detail: `${DOCTOR_SKIP_NOT_TESTED}${elsewhere}${budgetNote}` };
+  if (parts.length === 0) return { status: 'skip', detail: `${DOCTOR_SKIP_NOT_TESTED}${elsewhere}${budgetNote}${cacheNote}` };
   const rank = { fail: 3, warn: 2, pass: 1 };
   const status = parts.reduce((worst, p) => (rank[p.status] > rank[worst] ? p.status : worst), 'pass');
   return {
     status,
-    detail: `${parts.map((p) => p.detail).join(' ')}${elsewhere}${budgetNote}`,
+    detail: `${parts.map((p) => p.detail).join(' ')}${elsewhere}${budgetNote}${cacheNote}`,
     fix: parts.filter((p) => p.fix).map((p) => p.fix).join(' '),
   };
 }

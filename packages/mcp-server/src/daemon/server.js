@@ -475,6 +475,9 @@ export async function startDaemonServer(options = {}) {
     // under?" after the fact.
     authMode: (process.env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase(),
     httpClient: process.env.AIRTABLE_HTTP_CLIENT || 'fetch',
+    // The opt-in session cache switch as THIS daemon parsed it ('off' | 'secret-store' | 'file'), from
+    // the environment only: no file read, no OS tool. The editor compares it with its own setting.
+    sessionCache: sessionCacheMode(),
     configDir: options.configDir ?? null,
     // Where the daemon's credentials stand, from MEMORY only: health is polled
     // constantly and must never start an OS tool. `credentialStore` is the
