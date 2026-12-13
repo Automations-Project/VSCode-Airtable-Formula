@@ -69,6 +69,11 @@ const FETCH_BLOCKED_PORTS = new Set([
 // (EADDRNOTAVAIL). Any of these on a fixed port → retry on port 0.
 const FIXED_PORT_FALLBACK_CODES = new Set(['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL']);
 
+// How many binds listenAvoidingBlockedPorts tries. Five were not enough: an operating system whose dynamic port
+// range starts low (1024 to 15000 on one development machine) hands ports out in sequence, and FETCH_BLOCKED_PORTS
+// holds five consecutive ports (6665 to 6669), so a run of five blocked ports in a row can really happen.
+const MAX_BIND_ATTEMPTS = 10;
+
 export async function listenAvoidingBlockedPorts(server, requestedPort, host) {
   // A fixed port (requestedPort > 0) gets one shot; if it's unavailable (in use, excluded/denied,
   // not assignable) or turns out to be a browser-blocked port, we fall back to an OS-assigned
@@ -76,7 +81,7 @@ export async function listenAvoidingBlockedPorts(server, requestedPort, host) {
   // lockfile, so clients still discover it. With requestedPort 0 we simply retry on ephemeral ports
   // until one is not browser-blocked.
   let port = requestedPort;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < MAX_BIND_ATTEMPTS; attempt++) {
     try {
       await new Promise((resolve, reject) => {
         const onError = (error) => {
@@ -110,11 +115,11 @@ export async function listenAvoidingBlockedPorts(server, requestedPort, host) {
     port = 0; // blocked port → next attempt uses an ephemeral port
   }
 
-  // Unreachable in practice — the first fallback sets port=0 and OS ephemeral ports (>=32768) are
-  // never in FETCH_BLOCKED_PORTS (all <=10080), so iteration 2 always binds and returns. But do NOT
-  // fall through returning undefined with the server closed/unbound: the caller reads getBoundPort()
-  // and would throw the misleading "Daemon server is not listening on a TCP port." Fail clearly.
-  throw new Error(`Daemon could not bind a usable (non-browser-blocked) port after 5 attempts (requested port ${requestedPort}).`);
+  // Only reachable when MAX_BIND_ATTEMPTS binds in a row all landed on a blocked port: not on a machine whose
+  // ephemeral ports start at 32768 or more, but possible where the OS hands out low ports in sequence (see
+  // MAX_BIND_ATTEMPTS). Do NOT fall through returning undefined with the server closed/unbound: the caller reads
+  // getBoundPort() and would throw the misleading "Daemon server is not listening on a TCP port." Fail clearly.
+  throw new Error(`Daemon could not bind a usable (non-browser-blocked) port after ${MAX_BIND_ATTEMPTS} attempts (requested port ${requestedPort}).`);
 }
 
 function getBoundPort(server) {
