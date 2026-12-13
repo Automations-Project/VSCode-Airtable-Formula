@@ -255,6 +255,12 @@ export class AirtableAuth {
     return { mode, state: this._sessionCacheState.state, reason: this._sessionCacheState.reason };
   }
 
+  /** True when the saved-session path will check a saved copy of the session this process runs on. */
+  _runsOnSavedSession() {
+    const { state } = this.getSessionCacheState();
+    return state === 'saved' || state === 'restored';
+  }
+
   /**
    * Reset the dead-session circuit-breaker (e.g., after the user re-authenticates).
    * Deliberately does NOT touch the login guard: the records job calls this at the
@@ -1149,8 +1155,27 @@ export class AirtableAuth {
       // Direct-login mode has no browser to relaunch. Re-run the HTTP login
       // flow to mint fresh cookies/csrf.
       if (this._authMode === 'direct-login') {
+        // A request that got no answer says nothing about the session, so it must never cause a login by
+        // itself (frequent logins are what Airtable's bot protection challenges). Unless the saved-session
+        // path below is about to check a saved copy of it, ask ONCE whether Airtable still accepts the
+        // session this process runs on: accepted -> keep it, no login; refused -> log in, as for a 401;
+        // not answered -> fail this call, keep the session, attempt no login.
+        if (!refused && this._credentials?.cookieHeader && !this._runsOnSavedSession()) {
+          const current = this._credentials;
+          const verdict = await this._probeSavedSession(current);
+          if (verdict === 'ok') {
+            console.error('[auth] direct-login: the request got no answer from Airtable; the session was checked and is still accepted (no login).');
+            return;
+          }
+          if (verdict === 'unknown') {
+            throw new Error(
+              `SESSION_INVALID: the request got no answer and the session could not be checked (${this._probeDetail({ ...current, email: this._lastLoginEmail })}) — the session was kept and no login was attempted; try again shortly.`,
+            );
+          }
+          refused = true; // Airtable answered the check, and not with "accepted"
+        }
         console.error(refused
-          ? '[auth] direct-login session rejected. Re-running login for fresh cookies...'
+          ?'[auth] direct-login session rejected. Re-running login for fresh cookies...'
           : sessionCacheMode() === 'off'
             ? '[auth] direct-login: the request got no answer from Airtable. Re-running login for fresh cookies...'
             : '[auth] direct-login: the request got no answer from Airtable. Checking the saved session, or logging in again for fresh cookies...');
