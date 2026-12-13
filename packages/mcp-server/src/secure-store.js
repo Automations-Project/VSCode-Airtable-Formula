@@ -31,6 +31,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const TIMEOUT_GRACE_MS = 500;
 const MAX_REASON_CHARS = 200;
 const WINDOWS_FILE = 'credentials.secure';
+const SESSION_WINDOWS_FILE = 'session.secure';
 const SECURITY = '/usr/bin/security';
 const SECRET_TOOL_PATHS = ['/usr/bin/secret-tool', '/bin/secret-tool', '/usr/local/bin/secret-tool'];
 const PROBE_ACCOUNT = 'availability-probe';
@@ -229,13 +230,13 @@ function writeFileAtomic(file, data, rename) {
 const inFlightTemps = new Set();
 
 /**
- * A crash between the write and the rename leaves `credentials.secure.<pid>.<rand>.tmp` (ciphertext)
- * behind. Remove such files that are older than a minute. Best effort: never throws, never touches
+ * A crash between the write and the rename leaves `<file>.<pid>.<rand>.tmp` (ciphertext; `<file>` is the
+ * slot's own file name, so one slot never sweeps the other's) behind. Remove such files that are older than a minute. Best effort: never throws, never touches
  * anything else, never touches a file this process is writing.
  */
-function sweepStaleTemps(dir, now = Date.now()) {
+function sweepStaleTemps(dir, fileName = WINDOWS_FILE, now = Date.now()) {
   try {
-    const prefix = `${WINDOWS_FILE}.`;
+    const prefix = `${fileName}.`;
     for (const name of readdirSync(dir)) {
       if (!name.startsWith(prefix) || !name.endsWith('.tmp') || name.length <= prefix.length + 4) continue;
       const full = path.join(dir, name);
@@ -476,8 +477,20 @@ function powershellPath(env) {
   return path.win32.join(trustedSystemRoot(env), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
-function windowsFile(configDir) {
-  return path.join(configDir, WINDOWS_FILE);
+function windowsFile(configDir, fileName = WINDOWS_FILE) {
+  return path.join(configDir, fileName);
+}
+
+/**
+ * The item a call works on. `slot` absent: the credentials, exactly as before. `slot: 'session'`: the
+ * saved login session, a second item that never reads, changes or deletes the first. The slot is put
+ * into an OS tool's command line on macOS, so it comes from this closed set and nothing else is accepted
+ * (a TypeError, before anything runs).
+ */
+function resolveSlot(slot) {
+  if (slot === undefined) return { fileName: WINDOWS_FILE, accountPrefix: '' };
+  if (slot === 'session') return { fileName: SESSION_WINDOWS_FILE, accountPrefix: 'session-' };
+  throw new TypeError("slot must be undefined or 'session'");
 }
 
 /** { backend, file, available, reason } without running anything (Linux is probed separately). */
@@ -542,7 +555,8 @@ export async function describeSecureStore({ configDir, deps } = {}) {
 // Public: write
 // ---------------------------------------------------------------------------
 
-export async function writeSecureCredentials(credentials, { configDir, deps } = {}) {
+export async function writeSecureCredentials(credentials, { configDir, slot, deps } = {}) {
+  const sl = resolveSlot(slot);
   validateCredentials(credentials);
   const dir = configDir ?? getHomeDir();
   const d = resolveDeps(deps);
@@ -562,15 +576,15 @@ export async function writeSecureCredentials(credentials, { configDir, deps } = 
     ctx.add(blob);
     try {
       mkdirSync(dir, { recursive: true });
-      sweepStaleTemps(dir);
-      writeFileAtomic(windowsFile(dir), blob, d.rename);
+      sweepStaleTemps(dir, sl.fileName);
+      writeFileAtomic(windowsFile(dir, sl.fileName), blob, d.rename);
     } catch (e) {
-      throw ctx.error(FAILED, `could not write ${WINDOWS_FILE}: ${e && e.code ? e.code : 'I/O error'}`);
+      throw ctx.error(FAILED, `could not write ${sl.fileName}: ${e && e.code ? e.code : 'I/O error'}`);
     }
     return { backend: 'dpapi' };
   }
 
-  const account = secureStoreKey(dir);
+  const account = sl.accountPrefix + secureStoreKey(dir);
 
   if (loc.backend === 'keychain') {
     const kc = keychain(ctx, d, loc.file, account);
@@ -797,7 +811,8 @@ function interpretLookup(ctx, res, prefix) {
 // Public: read
 // ---------------------------------------------------------------------------
 
-export async function readSecureCredentials({ configDir, deps } = {}) {
+export async function readSecureCredentials({ configDir, slot, deps } = {}) {
+  const sl = resolveSlot(slot);
   const dir = configDir ?? getHomeDir();
   const d = resolveDeps(deps);
   const ctx = makeContext();
@@ -806,15 +821,15 @@ export async function readSecureCredentials({ configDir, deps } = {}) {
   if (backend === 'dpapi') {
     let blob;
     try {
-      blob = readFileSync(windowsFile(dir), 'utf8');
+      blob = readFileSync(windowsFile(dir, sl.fileName), 'utf8');
     } catch (e) {
       if (e && e.code === 'ENOENT') return null;
-      throw ctx.error(FAILED, `could not read ${WINDOWS_FILE}: ${e && e.code ? e.code : 'I/O error'}`);
+      throw ctx.error(FAILED, `could not read ${sl.fileName}: ${e && e.code ? e.code : 'I/O error'}`);
     }
     blob = blob.trim();
     ctx.add(blob);
     const loc = requireBackend(d, ctx);
-    if (!blob) throw ctx.error(UNREADABLE, `${WINDOWS_FILE} is empty`);
+    if (!blob) throw ctx.error(UNREADABLE, `${sl.fileName} is empty`);
     const res = await invoke(ctx, d, loc.file, powershellArgs(PS_UNPROTECT_SCRIPT), blob);
     if (res.code === PS_UNREADABLE_EXIT) {
       throw ctx.error(
@@ -830,7 +845,7 @@ export async function readSecureCredentials({ configDir, deps } = {}) {
   }
 
   const loc = requireBackend(d, ctx);
-  const account = secureStoreKey(dir);
+  const account = sl.accountPrefix + secureStoreKey(dir);
 
   if (backend === 'keychain') {
     const stored = await loadKeychainBase64(ctx, keychain(ctx, d, loc.file, account));
@@ -849,7 +864,8 @@ export async function readSecureCredentials({ configDir, deps } = {}) {
 // Public: delete
 // ---------------------------------------------------------------------------
 
-export async function deleteSecureCredentials({ configDir, deps } = {}) {
+export async function deleteSecureCredentials({ configDir, slot, deps } = {}) {
+  const sl = resolveSlot(slot);
   const dir = configDir ?? getHomeDir();
   const d = resolveDeps(deps);
   const ctx = makeContext();
@@ -857,19 +873,19 @@ export async function deleteSecureCredentials({ configDir, deps } = {}) {
 
   if (backend === 'dpapi') {
     // Removing a file needs no PowerShell.
-    const file = windowsFile(dir);
+    const file = windowsFile(dir, sl.fileName);
     try {
       const existed = existsSync(file);
       rmSync(file, { force: true });
-      sweepStaleTemps(dir);
+      sweepStaleTemps(dir, sl.fileName);
       return existed;
     } catch (e) {
-      throw ctx.error(FAILED, `could not remove ${WINDOWS_FILE}: ${e && e.code ? e.code : 'I/O error'}`);
+      throw ctx.error(FAILED, `could not remove ${sl.fileName}: ${e && e.code ? e.code : 'I/O error'}`);
     }
   }
 
   const loc = requireBackend(d, ctx);
-  const account = secureStoreKey(dir);
+  const account = sl.accountPrefix + secureStoreKey(dir);
 
   if (backend === 'keychain') {
     const kc = keychain(ctx, d, loc.file, account);
