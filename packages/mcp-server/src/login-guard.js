@@ -42,6 +42,7 @@
  * latched): unknown must be the safe case, not the unbounded one.
  */
 import crypto from 'node:crypto';
+import { challengeAdvice } from './challenge-advice.js';
 
 // ── Policy ──────────────────────────────────────────────────────────
 
@@ -202,7 +203,7 @@ export class LoginGuard {
             'LOGIN_CHALLENGED',
             `LOGIN_CHALLENGED: Airtable is challenging automated logins from this machine (${e.lastCode}). ` +
             `Next automatic attempt after ${new Date(e.retryAt).toISOString()}; no request was sent now. ` +
-            'Setting AIRTABLE_HTTP_CLIENT=impit or AIRTABLE_AUTH_MODE=browser may avoid the challenge.',
+            challengeAdvice(undefined, { command: false }),
           ),
         };
       }
@@ -225,10 +226,22 @@ export class LoginGuard {
       };
     }
 
-    // A wait that ANOTHER process on this config dir started (after a rate limit, an Airtable
-    // error or a challenge): this process has no memory of why, only of when it ends.
+    // A wait that ANOTHER process on this config dir started (or this one, before a restart),
+    // after a rate limit, an Airtable error or a challenge: this process has no memory of it,
+    // only the persisted time and the one word saying why.
     const notBefore = this._budget?.notBefore();
     if (notBefore != null && this._now() < notBefore) {
+      if (this._budget.notBeforeKind?.() === 'challenged') {
+        return {
+          allowed: false,
+          error: guardError(
+            'LOGIN_BACKOFF',
+            "LOGIN_BACKOFF: Airtable's bot protection challenged an earlier login attempt from this machine (by this process or another, possibly before a restart). " +
+            `Next automatic attempt after ${new Date(notBefore).toISOString()}; no request was sent now. ` +
+            challengeAdvice(undefined, { command: false }),
+          ),
+        };
+      }
       return {
         allowed: false,
         error: guardError(
@@ -336,10 +349,16 @@ export class LoginGuard {
 
     // Every failed attempt that sent the password spends the persisted budget; a rate limit, an
     // Airtable error or a challenge also persists the wait its schedule imposes, so a NEW process
-    // continues the wait instead of starting its own sequence.
-    if (spends && this._budget) {
+    // continues the wait instead of starting its own sequence. A CHALLENGE persists its wait even
+    // when no password went out (it answers GET /login, so that is the usual case): that spends
+    // nothing, because the hourly count is "failed password submissions", but it must outlive a
+    // restart, since asking a challenged address for /login again is what must not happen. A
+    // transient failure before the password stays in memory only (a fast, cheap retry).
+    if (this._budget) {
       const waits = kind === 'transient' || kind === 'challenged';
-      this._budget.record(waits ? { cooldownUntil: e.retryAt ?? at + CHALLENGED_MAX_MS } : {});
+      const cooldown = waits ? { cooldownUntil: e.retryAt ?? at + CHALLENGED_MAX_MS } : null;
+      if (spends) this._budget.record(cooldown ? { ...cooldown, cooldownKind: kind } : {});
+      else if (kind === 'challenged') this._budget.setCooldown({ ...cooldown, kind });
     }
   }
 

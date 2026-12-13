@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { manageDaemon, MANAGE_DAEMON_ACTIONS } from '../src/daemon/manage.js';
+import { challengeAdvice } from '../src/challenge-advice.js';
 
 const CONFIG_DIR = process.platform === 'win32' ? 'C:\\Users\\someone\\.airtable-user-mcp' : '/home/someone/.airtable-user-mcp';
 const ENTRY = process.platform === 'win32' ? 'C:\\ext\\dist\\mcp\\index.mjs' : '/ext/dist/mcp/index.mjs';
@@ -834,7 +835,8 @@ describe('manage_daemon doctor: a client that runs without the daemon by configu
 
 describe('manage_daemon doctor: the session fix matches the cause', () => {
   const NETWORK = 'This is a network problem (proxy, TLS inspection, DNS), not a login problem: check HTTPS_PROXY / NODE_EXTRA_CA_CERTS and the connection; the credentials do not need to be re-entered.';
-  const CHALLENGE = 'Airtable is challenging automated logins from this machine: tell the user; signing in to Airtable in a browser on the same network, or AIRTABLE_AUTH_MODE=browser, usually clears it.';
+  // The doctor's daemon in these rows reports httpClient "fetch"; the doctor spells no command line.
+  const CHALLENGE = `Airtable is challenging automated logins from this machine. ${challengeAdvice('fetch', { command: false })}`;
   const RETRY_AT = '2026-12-10T10:00:00.000Z';
   // No fix may carry a command line that re-saves credentials, or advise restarting for a login problem.
   const FORBIDDEN = /credentials set|npx airtable-user-mcp|action="restart"|restart the daemon/i;
@@ -926,6 +928,30 @@ describe('manage_daemon doctor: the persisted login budget', () => {
     const { check } = await run({ recentFailures: 2, exhaustedUntil: null, notBefore: soon });
     assert.equal(check('session').status, 'warn');
     assert.ok(check('session').detail.includes(soon));
+  });
+
+  it('notBefore from a CHALLENGE: warn naming the bot protection; the fix fits the HTTP client (fetch offers impit, impit does not)', async () => {
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    const state = { recentFailures: 0, exhaustedUntil: null, notBefore: soon, notBeforeKind: 'challenged' };
+    const fetchRun = await run(state);
+    const c1 = fetchRun.check('session');
+    assert.equal(c1.status, 'warn');
+    assert.match(c1.detail, /bot protection challenged a login attempt from this machine/);
+    assert.ok(c1.detail.includes(soon));
+    assert.match(c1.fix, /Options: AIRTABLE_HTTP_CLIENT=impit \(Chrome TLS impersonation\)/);
+    assert.match(c1.fix, /AIRTABLE_AUTH_MODE=byo/);
+    assert.match(c1.fix, /AIRTABLE_AUTH_MODE=browser/);
+    assert.match(c1.fix, /Report this to the user/);
+    assert.doesNotMatch(c1.fix, /credentials set|npx airtable-user-mcp|action="restart"|restart the daemon/i);
+    assert.doesNotMatch(c1.fix, /retry/i);
+    const impitRun = await run(state, { getDaemonStatus: async () => healthyDaemon({}, { httpClient: 'impit' }) });
+    const c2 = impitRun.check('session');
+    assert.match(c2.fix, /AIRTABLE_HTTP_CLIENT=impit is already in use and did not get past the challenge/);
+    assert.doesNotMatch(c2.fix, /Options: AIRTABLE_HTTP_CLIENT=impit/);
+    // An older kind of wait (or an old file without the word) keeps the generic wording.
+    const plain = await run({ ...state, notBeforeKind: null });
+    assert.match(plain.check('session').detail, /^The next login attempt is not allowed before /);
+    assert.match(plain.check('session').fix, /next one is allowed after/);
   });
 
   it('notBefore already past: not reported', async () => {

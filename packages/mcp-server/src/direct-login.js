@@ -35,6 +35,7 @@ import path from 'node:path';
 import { getHomeDir } from './paths.js';
 import { scrapeCsrf, PAGE_HEADERS, isBotChallenge, DAEMON_DELIVERY_HINT, storeUnreadableClause, noticePlaintextFile } from './byo-credentials.js';
 import { scrapeSessionUserId } from './session-user.js';
+import { challengeAdvice } from './challenge-advice.js';
 import { getInjectedCredentials, getStoredCredentials, primeStoredCredentials, waitForPushGrace } from './daemon/cred-store.js';
 import { getProxyDispatcher, describeFetchError } from './proxy.js';
 
@@ -61,9 +62,15 @@ function loginError(kind, code, message) {
   return err;
 }
 
+/**
+ * Which HTTP client the login flow uses, for advice only: impit exactly when makeHttpClient()
+ * builds it (AIRTABLE_HTTP_CLIENT=impit), else Node's fetch.
+ */
+const httpClientInUse = () => ((process.env.AIRTABLE_HTTP_CLIENT || '').toLowerCase() === 'impit' ? 'impit' : 'fetch');
+
 const CHALLENGED_MESSAGE = (status) =>
   `DIRECT_LOGIN_CHALLENGED: Airtable's bot protection answered the login request (status ${status}) instead of the application. ` +
-  'Retry later, set AIRTABLE_HTTP_CLIENT=impit (Chrome TLS impersonation), or use AIRTABLE_AUTH_MODE=browser.';
+  challengeAdvice(httpClientInUse());
 
 /**
  * Is this answer to the password POST or the 2FA POST Airtable's bot protection
@@ -161,7 +168,7 @@ async function loadOtpAuth() {
  */
 async function makeHttpClient(impitFactory) {
   if (impitFactory) return impitFactory();
-  if ((process.env.AIRTABLE_HTTP_CLIENT || '').toLowerCase() === 'impit') {
+  if (httpClientInUse() === 'impit') {
     const Impit = await loadImpit();
     // followRedirects:false — we read Location ourselves rather than chase redirects.
     return new Impit({ browser: 'chrome', followRedirects: false });
@@ -520,7 +527,7 @@ async function runDirectLogin({ email, password, totpSecret, impitFactory, otpFa
   let csrf = scrapeCsrf(loginHtml);
   if (!csrf) {
     throw isBotChallenge(loginHtml)
-      ? loginError('challenged', 'DIRECT_LOGIN_NO_CSRF', `DIRECT_LOGIN_NO_CSRF: Airtable's bot protection (PerimeterX) answered GET /login with a "Verify it’s you" challenge page (status ${loginPage.status}) instead of the sign-in page. Retry with AIRTABLE_HTTP_CLIENT=impit (Chrome TLS impersonation), or use AIRTABLE_AUTH_MODE=browser.`)
+      ? loginError('challenged', 'DIRECT_LOGIN_NO_CSRF', `DIRECT_LOGIN_NO_CSRF: Airtable's bot protection (PerimeterX) answered GET /login with a "Verify it’s you" challenge page (status ${loginPage.status}) instead of the sign-in page. ${challengeAdvice(httpClientInUse())}`)
       : loginError('transient', 'DIRECT_LOGIN_NO_CSRF', `DIRECT_LOGIN_NO_CSRF: could not scrape a csrfToken from GET /login (status ${loginPage.status}) — Airtable may have changed the login page.`);
   }
 

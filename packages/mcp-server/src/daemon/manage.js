@@ -30,6 +30,7 @@ import {
 } from './cred-store.js';
 import { takeHandOverSnapshot } from './credential-handoff.js';
 import { describeStopper } from './attach-proxy.js';
+import { challengeAdvice } from '../challenge-advice.js';
 import { readTunnelSettings } from './tunnel-providers/index.js';
 import { requestDaemonExit } from './exit-intent.js';
 import { clearStopSentinel, readStopSentinel, writeStopSentinel } from './stop-sentinel.js';
@@ -144,7 +145,7 @@ export async function manageDaemon(params = {}, deps = {}) {
   const status = await readDaemonState(configDir, deps);
 
   switch (action) {
-    case 'status':   return buildStatus(status, origin, deps);
+    case 'status':   return await buildStatus(status, origin, deps);
     case 'start':    return await doStart(status, deps);
     case 'stop':     return await doStop(status, params, deps);
     case 'restart':  return await doRestart(status, deps);
@@ -183,11 +184,15 @@ function uptimeMsFrom(startedAt) {
 
 // ─── status ───────────────────────────────────────────────────
 
-function buildStatus(state, origin, deps) {
+async function buildStatus(state, origin, deps) {
   const { record, isHolder, configDir } = state;
   const env = deps.env ?? process.env;
   const auth = deps.auth ?? null;
   const tunnelSettings = safe(() => readTunnelSettings(configDir), {});
+  // The persisted login state (direct-login only): one small file read, shared by every process
+  // on this config dir and kept across restarts, so it still shows a wait that this process's own
+  // memory (`session.login`) lost. Times and one word; no OS tool, nothing sent to Airtable.
+  const loginBudget = await readLoginBudgetForStatus(configDir, env, deps);
 
   const out = {
     action: 'status',
@@ -239,6 +244,9 @@ function buildStatus(state, origin, deps) {
       // Login guard (direct-login only): how the last logins went and when the next may
       // be tried. Carries no key and no secret. null in the other modes.
       login: safe(() => auth?.getLoginGuardState?.() ?? null, null),
+      // The same, as persisted: { recentFailures, exhaustedUntil, notBefore, notBeforeKind }. Shared by
+      // every process on this config dir and kept across restarts. null in the other modes.
+      loginBudget,
       // When a latched breaker will let one probe call through (ISO), else null.
       breakerRetryAt: safe(() => auth?.getBreakerRetryAt?.() ?? null, null),
       // Where this process's credentials come from, from facts that cost no OS tool (see
@@ -277,6 +285,19 @@ function redactForTunnel(status) {
   status.redactionNote =
     'Host-identifying fields are withheld from tunnel callers. Run manage_daemon on the machine hosting the daemon for the full picture.';
   return status;
+}
+
+/** `session.loginBudget`: what readLoginBudgetState returns for this config dir, or null (not direct-login, no reader, or it failed). */
+async function readLoginBudgetForStatus(configDir, env, deps) {
+  if (String(env.AIRTABLE_AUTH_MODE || 'browser').toLowerCase() !== 'direct-login') return null;
+  if (typeof deps.readLoginBudgetState !== 'function') return null;
+  try {
+    const now = (deps.now ?? Date.now)(); // epoch ms, as doctor passes it
+    const state = await deps.readLoginBudgetState({ configDir, now });
+    return state && typeof state === 'object' ? state : null;
+  } catch {
+    return null;
+  }
 }
 
 function safe(fn, fallback) {
@@ -598,8 +619,11 @@ function compareVersions(a, b) {
 
 const NETWORK_FIX =
   'This is a network problem (proxy, TLS inspection, DNS), not a login problem: check HTTPS_PROXY / NODE_EXTRA_CA_CERTS and the connection; the credentials do not need to be re-entered.';
-const CHALLENGE_FIX =
-  'Airtable is challenging automated logins from this machine: tell the user; signing in to Airtable in a browser on the same network, or AIRTABLE_AUTH_MODE=browser, usually clears it.';
+// The challenge fix is built per HTTP client from the text the login error and the guard share
+// (challenge-advice.js). It names the credentials command without spelling a command line: no fix
+// here is a command that saves credentials.
+const challengeFix = (httpClient) =>
+  `Airtable is challenging automated logins from this machine. ${challengeAdvice(httpClient, { command: false })}`;
 
 /**
  * What went wrong, from the error code in a message and/or the breaker's status and
@@ -626,11 +650,11 @@ function classifyCause({ status, reason, text } = {}) {
  * restarts anything: a login problem is never cured by a restart, and re-saving the
  * credentials is something the USER decides (it also resets the login guard).
  */
-function fixForCause(kind, authMode, until) {
+function fixForCause(kind, authMode, until, httpClient) {
   const when = until ? ` (until ${until})` : '';
   switch (kind) {
     case 'network': return NETWORK_FIX;
-    case 'challenge': return CHALLENGE_FIX;
+    case 'challenge': return challengeFix(httpClient);
     case 'throttle':
       return `Airtable is throttling or unavailable: wait for the limit to reset${when}. The next call after that retries by itself; nothing needs to be re-entered.`;
     case 'rejected':
@@ -1078,6 +1102,9 @@ async function checkSession(ctx) {
     : '';
   const auth = deps.auth ?? null;
   if (!auth) return { status: 'skip', detail: `This process has no session to inspect.${elsewhere}` };
+  // The client the advice must fit: the daemon's own when it reports one (it holds the session),
+  // else this process's environment.
+  const httpClient = state?.health?.httpClient || ctx.env?.AIRTABLE_HTTP_CLIENT || 'fetch';
 
   const parts = []; // { status, detail, fix? }
 
@@ -1091,7 +1118,7 @@ async function checkSession(ctx) {
         `The session breaker is latched${trip ? ` (HTTP ${trip.status ?? 'unknown'}, reason ${trip.reason ?? 'unknown'})` : ''}.` +
         (trip?.body ? ` Airtable's response: ${brief(trip.body, 300)}.` : '') +
         (retryAt ? ` The server tries again by itself after ${retryAt}.` : ''),
-      fix: fixForCause(classifyCause({ status: trip?.status, reason: trip?.reason, text: trip?.body }), authMode, retryAt),
+      fix: fixForCause(classifyCause({ status: trip?.status, reason: trip?.reason, text: trip?.body }), authMode, retryAt, httpClient),
     });
   }
   const guard = authMode === 'direct-login' ? auth.getLoginGuardState?.() ?? null : null;
@@ -1106,14 +1133,14 @@ async function checkSession(ctx) {
           detail:
             `The login guard reports "${guard.state}" after ${guard.failures ?? 0} failed login(s); last code ${guard.lastCode ?? 'unknown'}${guard.lastAt ? ` at ${guard.lastAt}` : ''}.` +
             (guard.retryAt ? ` The next attempt is allowed after ${guard.retryAt}.` : ''),
-          fix: fixForCause(kind, authMode, guard.retryAt),
+          fix: fixForCause(kind, authMode, guard.retryAt, httpClient),
         }
       : {
           status: 'warn',
           detail:
             `The login guard is ${guard.state}${guard.lastCode ? ` (last code ${guard.lastCode})` : ''}.` +
             (guard.retryAt ? ` The next login attempt is allowed after ${guard.retryAt}.` : ''),
-          fix: fixForCause(kind, authMode, guard.retryAt),
+          fix: fixForCause(kind, authMode, guard.retryAt, httpClient),
         });
   }
 
@@ -1131,10 +1158,13 @@ async function checkSession(ctx) {
           fix: fixForCause('budget', authMode, budget.exhaustedUntil),
         });
       } else if (budget?.notBefore && Date.parse(budget.notBefore) > now) {
+        const challenged = budget.notBeforeKind === 'challenged';
         parts.push({
           status: 'warn',
-          detail: `The next login attempt is not allowed before ${budget.notBefore}.`,
-          fix: fixForCause('backoff', authMode, budget.notBefore),
+          detail: challenged
+            ? `Airtable's bot protection challenged a login attempt from this machine; the next login attempt is not allowed before ${budget.notBefore}.`
+            : `The next login attempt is not allowed before ${budget.notBefore}.`,
+          fix: fixForCause(challenged ? 'challenge' : 'backoff', authMode, budget.notBefore, httpClient),
         });
       }
     } catch (error) {
@@ -1151,7 +1181,7 @@ async function checkSession(ctx) {
       : {
           status: 'fail',
           detail: `The session was tested just now and Airtable did not accept it: ${brief(reason, 300)}`,
-          fix: fixForCause(classifyCause({ status: result?.status, text: result?.error }), authMode, null),
+          fix: fixForCause(classifyCause({ status: result?.status, text: result?.error }), authMode, null, httpClient),
         });
   }
 
