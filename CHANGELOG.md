@@ -40,7 +40,8 @@ In `direct-login` mode a request that got no answer from Airtable (a timeout, a 
 log in again, up to three times for one call. Frequent logins are what Airtable's bot protection challenges. The server
 now checks the session it has with one request and logs in only when Airtable refuses that session; if that check gets
 no answer either, the call fails with `SESSION_INVALID: the request got no answer and the session could not be checked (…)`,
-the session is kept and no login is attempted. The login limits and waits are not touched.
+the session is kept and no login is attempted. This applies whatever the session-cache switch says: with the cache on,
+the saved copy is no longer read after such a request. The login limits and waits are not touched.
 
 ### Fixed — a login challenge now outlives a restart and shows in `manage_daemon status` (2026-12-13)
 

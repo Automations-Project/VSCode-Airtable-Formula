@@ -79,8 +79,10 @@ request that got no answer says nothing about the session. Now the server checks
 and logs in only when Airtable refuses that session (a 401, a repeated 403 or another 4xx other than 408 and 429); if
 the check is accepted the session is kept and the call is retried, and if the check gets no answer either, the call
 fails with `SESSION_INVALID: the request got no answer and the session could not be checked (…)`, the session is kept and
-no login is attempted. This applies when `AIRTABLE_SESSION_CACHE` is off and when it is on with nothing saved; with a
-saved session the opt-in cache already did exactly this and is unchanged. The login limits and waits are not touched.
+no login is attempted. This applies whatever `AIRTABLE_SESSION_CACHE` says: with the cache on, the saved copy is no
+longer read after such a request (it is used when a process starts without a session, and after Airtable refuses the
+session in use), so a locked keyring no longer turns a lost request into a login. The login limits and waits are not
+touched.
 
 ### Fixed — the daemon's port search no longer gives up after five browser-blocked ports (2026-12-13)
 
